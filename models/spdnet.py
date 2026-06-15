@@ -124,6 +124,14 @@ if SPDNET_AVAILABLE:
                                    if (use_batch_norm and BATCHNORM_AVAILABLE) else None),
                 }))
 
+            # The torch.Generator is only needed to initialize BiMap weights.
+            # Drop the reference afterwards so the model stays deepcopy-able:
+            # torch._C.Generator is not picklable on some torch versions (e.g.
+            # 2.2.x), which would break FLClient.set_model -> copy.deepcopy(model).
+            for _block in self.blocks:
+                if getattr(_block["bimap"], "generator", None) is not None:
+                    _block["bimap"].generator = None
+
             self.logeig = LogEig()
             self.vec = Vec()
             final_dim = self.hidden_dims[-1]
