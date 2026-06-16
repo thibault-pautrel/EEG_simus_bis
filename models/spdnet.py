@@ -9,7 +9,7 @@ Architecture (one block, by design — no configurable depth):
       -> BiMap(d -> hidden_dim)        Sigma -> W^T Sigma W,  W in St(d, hidden_dim)
       -> ReEig(epsilon)
       -> [optional BatchNormSPD]
-      -> LogEig -> Vec
+      -> LogEig -> Vech
       -> Dropout -> Linear(hidden_dim^2, n_classes)
 
 Stiefel-constraint strategy (Option B): the BiMap weight is an *unparametrized*
@@ -36,7 +36,7 @@ import torch
 import torch.nn as nn
 
 try:
-    from yetanotherspdnet.nn import BiMap, ReEig, LogEig, Vec
+    from yetanotherspdnet.nn import BiMap, ReEig, LogEig, Vech
     try:
         from yetanotherspdnet.nn import BatchNormSPDMean as BatchNormSPD
         BATCHNORM_AVAILABLE = True
@@ -46,7 +46,7 @@ try:
         warnings.warn("BatchNormSPDMean not found; SPD batch norm unavailable.")
     SPDNET_AVAILABLE = True
 except ImportError:
-    BiMap = ReEig = LogEig = Vec = None
+    BiMap = ReEig = LogEig = Vech = None
     BatchNormSPD = None
     SPDNET_AVAILABLE = False
     BATCHNORM_AVAILABLE = False
@@ -69,7 +69,7 @@ def _uf(W: torch.Tensor) -> torch.Tensor:
 if SPDNET_AVAILABLE:
 
     class SPDNet(nn.Module):
-        """Single-block SPDNet: BiMap -> ReEig -> [BN] -> LogEig -> Vec -> FC.
+        """Single-block SPDNet: BiMap -> ReEig -> [BN] -> LogEig -> Vech -> FC.
 
         Args:
             input_dim: Dimension d of the input SPD matrices.
@@ -131,7 +131,7 @@ if SPDNET_AVAILABLE:
             self.batch_norm = (BatchNormSPD(n_features=hidden_dim)
                                if (use_batch_norm and BATCHNORM_AVAILABLE) else None)
             self.logeig = LogEig()
-            self.vec = Vec()
+            self.vech = Vech()
             self.dropout = nn.Dropout(p=dropout)
             self.classifier = nn.Linear(hidden_dim * hidden_dim, n_classes, dtype=torch.float32)
 
@@ -159,7 +159,7 @@ if SPDNET_AVAILABLE:
             if self.batch_norm is not None:
                 x = self._f32(self.batch_norm(x))
             x = self._f32(self.logeig(x))
-            x = self._f32(self.vec(x))
+            x = self._f32(self.vech(x))
             x = self.dropout(x)
             return self.classifier(x)
 

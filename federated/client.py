@@ -142,6 +142,7 @@ class FLClient:
             'n_channels': n_channels,
             'n_timepoints': n_timepoints,
             'n_classes': len(np.unique(all_labels)) if len(all_labels) > 0 else 0,
+            'classes': sorted(int(c) for c in np.unique(all_labels)) if len(all_labels) > 0 else [],
             'n_train': len(train_dataset),
             'n_val': len(val_dataset),
             'n_test': len(test_dataset),

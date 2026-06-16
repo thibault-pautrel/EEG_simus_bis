@@ -1,0 +1,13 @@
+COVARIANCE ANALYSIS — scale & epsilon calibration
+generated 2026-06-16T11:55:38.663610
+frame: trace-normalized;  epsilon clamps ~15.0% of eigenvalues (ReEig as rectifier)
+==============================================================================================================
+dataset               dim    T/C   SPD%  log10cond    mean_eig     max_eig  rec_scale  cur_scale    rec_eps
+--------------------------------------------------------------------------------------------------------------
+BNCI2014_001           22   45.5  100.0        4.3    3.84e+01    7.21e+02        n/a          1      8e-05
+==============================================================================================================
+Apply: pass the chosen epsilon(s) to spdnet_hparam_sweep.py via --epsilons.
+Epsilon is set so ReEig rectifies the bottom ~P% of the spectrum (the frame the
+model feeds ReEig). With trace-normalization cov_scale is not needed and epsilon
+is transferable across datasets; without it, also set cov_scale in data/registry.py.
+Use the clamp table in covariance_analysis.json to pick a softer/harder floor.

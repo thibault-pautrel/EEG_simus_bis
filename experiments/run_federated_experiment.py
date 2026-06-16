@@ -100,14 +100,25 @@ def run_federated_experiment(
     if len(clients) == 0:
         raise ValueError("No clients created. Check subject list.")
     
-    # Get data info from first client
+    # Get data info from first client (n_channels/n_timepoints/sampling_rate are
+    # shared across clients). n_classes, however, must be the GLOBAL label-space
+    # size: under label skew a single client may be missing a class, so deriving
+    # it from one client would build too small a head and crash training. Take
+    # the union of classes seen across all clients.
     data_info = clients[0].info
+    _seen = set()
+    for c in clients:
+        _seen.update(c.info.get('classes') or range(c.info['n_classes']))
+    n_classes = (max(_seen) + 1) if _seen else data_info['n_classes']
+    if n_classes != data_info['n_classes'] and verbose:
+        print(f"[info] global n_classes={n_classes} (client 0 saw "
+              f"{data_info['n_classes']}); using the union across clients.")
     
     # Create global model
     if is_spdnet:
         spdnet_params = config.get_model_params()   # may contain hidden_dim (else create_spdnet defaults)
         global_model = create_spdnet(
-            n_classes=data_info['n_classes'],
+            n_classes=n_classes,
             n_channels=data_info['n_channels'],
             seed=config.seed,
             **spdnet_params
@@ -119,7 +130,7 @@ def run_federated_experiment(
         fix_batch_norm_dtype(global_model, device)
     else:
         global_model = create_eegnet(
-            n_classes=data_info['n_classes'],
+            n_classes=n_classes,
             n_channels=data_info['n_channels'],
             n_timepoints=data_info['n_timepoints'],
             sampling_rate=data_info['sampling_rate'],
@@ -225,3 +236,113 @@ def run_federated_experiment(
         print(f"{'='*70}\n")
     
     return results
+
+def _build_arg_parser():
+    import argparse
+    from data.registry import DATASET_CONFIGS
+    p = argparse.ArgumentParser(
+        description="Run a federated SPDNet/EEGNet experiment (real EEG or synthetic SPD clients).",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+
+    # Data source: exactly one of --dataset / --synthetic-clients
+    p.add_argument("--dataset", type=str, default=None, choices=sorted(DATASET_CONFIGS),
+                   help="MOABB dataset (real EEG); clients = groups of subjects.")
+    p.add_argument("--synthetic-clients", type=str, default=None,
+                   help="Path to a synthetic SPD .npz; each stored client becomes an FL client. "
+                        "Mutually exclusive with --dataset.")
+    p.add_argument("--subjects", type=int, nargs="+", default=None,
+                   help="Subject IDs (real EEG). Default: all subjects of the dataset.")
+    p.add_argument("--task", type=str, default="all_classes",
+                   choices=["binary", "all_classes", "no_rest"])
+
+    # Federated
+    p.add_argument("--aggregation", type=str, default="fedavg",
+                   choices=["fedavg", "projavg", "rlavg"])
+    p.add_argument("--subjects-per-client", type=int, default=5,
+                   help="Real EEG only; subjects grouped per client.")
+    p.add_argument("--rounds", type=int, default=50)
+    p.add_argument("--local-epochs", type=int, default=6)
+    p.add_argument("--client-fraction", type=float, default=1.0)
+    p.add_argument("--weight-by-samples", action="store_true",
+                   help="Weight aggregation by client sample count (default: uniform).")
+    p.add_argument("--local-val-size", type=float, default=0.10)
+    p.add_argument("--local-test-size", type=float, default=0.15)
+
+    # Model
+    p.add_argument("--model", type=str, default="spdnet", choices=["spdnet", "eegnet"])
+    p.add_argument("--hidden-dim", type=int, default=None,
+                   help="SPDNet BiMap output dim (<= n_channels). Default: n_channels//2.")
+    p.add_argument("--epsilon", type=float, default=1e-4)
+    p.add_argument("--use-batch-norm", action="store_true")
+    p.add_argument("--dropout", type=float, default=0.0)
+    tn = p.add_mutually_exclusive_group()
+    tn.add_argument("--trace-normalize", dest="trace_normalize", action="store_true")
+    tn.add_argument("--no-trace-normalize", dest="trace_normalize", action="store_false")
+    p.set_defaults(trace_normalize=True)
+
+    # Covariance (real EEG, SPDNet)
+    p.add_argument("--cov-estimator", type=str, default="scm", choices=["scm", "lwf"])
+    p.add_argument("--cov-shrinkage", type=float, default=0.0)
+    p.add_argument("--cov-regularization", type=float, default=0.0)
+
+    # Training
+    p.add_argument("--batch-size", type=int, default=64)
+    p.add_argument("--learning-rate", type=float, default=1e-3)
+    p.add_argument("--weight-decay", type=float, default=0.0)
+    p.add_argument("--lr-schedule", type=str, default="none")
+    p.add_argument("--lr-min", type=float, default=1e-4)
+
+    # Misc / output
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--device", type=str, default="cuda")
+    p.add_argument("--experiment-name", type=str, default="federated")
+    p.add_argument("--run-name", type=str, default=None)
+    p.add_argument("--save-root", type=str, default="./experiments")
+    p.add_argument("--save-dir", type=str, default=None,
+                   help="Explicit output dir; default <save-root>/<experiment>/<run-name>.")
+    return p
+
+
+def main():
+    p = _build_arg_parser()
+    args = p.parse_args()
+
+    if (args.dataset is None) == (args.synthetic_clients is None):
+        p.error("provide exactly one of --dataset or --synthetic-clients")
+    is_syn = args.synthetic_clients is not None
+
+    if not is_syn and args.subjects is None:
+        from data.registry import get_subjects
+        args.subjects = get_subjects(args.dataset)
+    subjects = [] if is_syn else args.subjects
+
+    src = "synthetic" if is_syn else args.dataset
+    if args.run_name is None:
+        args.run_name = f"{args.model}_{args.aggregation}_{src}_seed{args.seed}"
+    save_dir = args.save_dir or os.path.join(args.save_root, args.experiment_name, args.run_name)
+
+    data_type = "raw" if args.model == "eegnet" else ("spd" if is_syn else "covariance")
+
+    config = FLConfig(
+        experiment_name=args.experiment_name, run_name=args.run_name,
+        dataset=src, subjects=subjects, data_type=data_type, task=args.task,
+        cov_estimator=args.cov_estimator, cov_shrinkage=args.cov_shrinkage,
+        cov_regularization=args.cov_regularization,
+        model_type=args.model, spdnet_hidden_dim=args.hidden_dim,
+        spdnet_use_batch_norm=args.use_batch_norm, spdnet_epsilon=args.epsilon,
+        spdnet_dropout=args.dropout, spdnet_trace_normalize=args.trace_normalize,
+        batch_size=args.batch_size, learning_rate=args.learning_rate,
+        weight_decay=args.weight_decay, seed=args.seed, data_split_seed=args.seed,
+        device=args.device, save_root=args.save_root,
+        fl_aggregation=args.aggregation, fl_subjects_per_client=args.subjects_per_client,
+        fl_rounds=args.rounds, fl_local_epochs=args.local_epochs,
+        fl_client_fraction=args.client_fraction, fl_weight_by_samples=args.weight_by_samples,
+        fl_local_val_size=args.local_val_size, fl_local_test_size=args.local_test_size,
+        lr_schedule=args.lr_schedule, lr_min=args.lr_min,
+    )
+    run_federated_experiment(config, src, subjects, save_dir,
+                             synthetic_clients=args.synthetic_clients)
+
+
+if __name__ == "__main__":
+    main()

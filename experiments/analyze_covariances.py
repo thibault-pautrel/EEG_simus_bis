@@ -112,15 +112,25 @@ def recommend_scale(stats: Dict[str, Any], target: str) -> float:
     return _pow10(ref)
 
 
-def recommend_epsilon(eigs_scaled: np.ndarray) -> float:
-    """Power-of-ten floor near the 1st percentile of the post-scale spectrum.
+def _round_1sig(x: float) -> float:
+    """Round to 1 significant figure for a clean hyperparameter value."""
+    if not np.isfinite(x) or x <= 0:
+        return float(x)
+    from math import floor, log10
+    return float(round(x, -int(floor(log10(x)))))
 
-    Floored at 1e-6: below that, the floor is meaningless in float32, and a
-    near-singular spectrum (rank deficiency) is better addressed with lwf
-    shrinkage than with a tiny epsilon.
+
+def recommend_epsilon(eigs_cal: np.ndarray, percentile: float) -> float:
+    """ReEig floor that clamps ~`percentile`% of the eigenvalues.
+
+    ReEig is treated as a rectifying nonlinearity, so epsilon is set to the
+    `percentile`-th percentile of the calibration-frame spectrum (the spectrum
+    the model actually feeds ReEig): eigenvalues below it get lifted to epsilon.
+    Calibrate on the trace-normalized spectrum when the model trace-normalizes,
+    since that is what ReEig sees and it makes epsilon transferable across
+    datasets (the scale is fixed at trace = 1).
     """
-    p1 = np.percentile(eigs_scaled.reshape(-1), 1)
-    return _pow10(max(p1, 1e-6))
+    return float(np.percentile(eigs_cal.reshape(-1), percentile))
 
 
 # --------------------------------------------------------------------------- #
@@ -168,11 +178,24 @@ def analyze_one(dataset_name: str, args) -> Optional[Dict[str, Any]]:
     eigs = np.clip(eigs, 0.0, None)                          # tiny negatives -> 0 (numerical)
     raw = spectrum_stats(eigs)
 
-    scale = recommend_scale(raw, args.scale_target)
-    eigs_scaled = eigs / scale
-    scaled = spectrum_stats(eigs_scaled)
-    eps = recommend_epsilon(eigs_scaled)
-    table = epsilon_clamp_table(eigs_scaled, args.epsilon_candidates)
+    # Calibration frame = the spectrum the model actually feeds ReEig.
+    # With trace-normalization each matrix is divided by its trace (eigenvalues
+    # sum to 1), so cov_scale is irrelevant; otherwise we apply the recommended
+    # power-of-ten cov_scale.
+    if args.trace_normalize:
+        cal = eigs / eigs.sum(axis=1, keepdims=True)
+        scale = 1.0
+        frame = "trace-normalized"
+    else:
+        scale = recommend_scale(raw, args.scale_target)
+        cal = eigs / scale
+        frame = f"cov_scale={scale:g}"
+    cal_stats = spectrum_stats(cal)
+
+    pct = args.epsilon_clamp_percentile
+    eps_exact = recommend_epsilon(cal, pct)
+    eps = _round_1sig(eps_exact)
+    table = epsilon_clamp_table(cal, args.epsilon_candidates)
 
     C, T = loaded["n_channels"], loaded["n_timepoints"]
     res = {
@@ -180,9 +203,15 @@ def analyze_one(dataset_name: str, args) -> Optional[Dict[str, Any]]:
         "n_classes": loaded["n_classes"], "tc_ratio": float(T / C),
         "sampling_rate": get_sampling_rate(dataset_name),
         "estimator": args.estimator, "regularization": args.regularization,
-        "raw_spectrum": raw, "recommended_cov_scale": scale,
+        "trace_normalize": args.trace_normalize, "calibration_frame": frame,
+        "raw_spectrum": raw,
+        "recommended_cov_scale": scale,
+        "cov_scale_needed": (not args.trace_normalize),
         "current_registry_cov_scale": get_cov_scale(dataset_name, 1.0),
-        "post_scale_spectrum": scaled, "recommended_epsilon": eps,
+        "calibration_spectrum": cal_stats,
+        "epsilon_clamp_percentile": pct,
+        "recommended_epsilon": eps,
+        "recommended_epsilon_exact": eps_exact,
         "epsilon_clamp_table": table,
     }
     _print_one(res)
@@ -190,7 +219,7 @@ def analyze_one(dataset_name: str, args) -> Optional[Dict[str, Any]]:
 
 
 def _print_one(r: Dict[str, Any]) -> None:
-    raw, sc = r["raw_spectrum"], r["post_scale_spectrum"]
+    raw, cal = r["raw_spectrum"], r["calibration_spectrum"]
     print(f"  dim={r['n_channels']}  T/C={r['tc_ratio']:.1f}  SPD={raw['spd_percentage']:.1f}%  "
           f"log10(cond) mean={raw['log10_cond_mean']:.1f} p99={raw['log10_cond_p99']:.1f}")
     print(f"  raw   eig: mean={raw['eig_mean']:.2e} median={raw['eig_median']:.2e} "
@@ -199,11 +228,17 @@ def _print_one(r: Dict[str, Any]) -> None:
         print("  [warn] T/C < 4: covariances likely rank-deficient -> consider lwf shrinkage")
     elif r["tc_ratio"] < 10:
         print("  [note] T/C < 10: mild ill-conditioning; lwf shrinkage may help")
-    print(f"  recommended cov_scale = {r['recommended_cov_scale']:g}  "
-          f"(registry currently {r['current_registry_cov_scale']:g})")
-    print(f"  post-scale eig: mean={sc['eig_mean']:.2e} median={sc['eig_median']:.2e} "
-          f"p1={sc['eig_percentiles']['p1']:.2e}")
-    print(f"  recommended epsilon = {r['recommended_epsilon']:g}")
+    if r["cov_scale_needed"]:
+        print(f"  recommended cov_scale = {r['recommended_cov_scale']:g}  "
+              f"(registry currently {r['current_registry_cov_scale']:g})")
+    else:
+        print(f"  cov_scale: not needed (trace-normalized; registry "
+              f"{r['current_registry_cov_scale']:g} is ignored by the model)")
+    print(f"  calibration frame: {r['calibration_frame']}  "
+          f"-> eig mean={cal['eig_mean']:.2e} median={cal['eig_median']:.2e}")
+    print(f"  recommended epsilon = {r['recommended_epsilon']:g} "
+          f"(exact {r['recommended_epsilon_exact']:.2e}; clamps ~{r['epsilon_clamp_percentile']:g}% "
+          f"of eigenvalues, ReEig as rectifier)")
     print(f"  {'epsilon':>10}{'%eig clamped':>16}{'%matrices clamped':>20}")
     for row in r["epsilon_clamp_table"]:
         print(f"  {row['epsilon']:>10.0e}{100*row['frac_eigenvalues_clamped']:>15.2f}%"
@@ -216,23 +251,28 @@ def write_outputs(results: List[Dict[str, Any]], output_dir: str, meta: Dict[str
         json.dump({"meta": meta, "datasets": results}, f, indent=2, cls=NumpyEncoder)
 
     lines = ["COVARIANCE ANALYSIS — scale & epsilon calibration",
-             f"generated {datetime.now().isoformat()}", "=" * 110,
+             f"generated {datetime.now().isoformat()}",
+             f"frame: {'trace-normalized' if meta.get('trace_normalize') else 'cov_scale'};  "
+             f"epsilon clamps ~{meta.get('epsilon_clamp_percentile')}% of eigenvalues (ReEig as rectifier)",
+             "=" * 110,
              f"{'dataset':<20}{'dim':>5}{'T/C':>7}{'SPD%':>7}{'log10cond':>11}"
-             f"{'mean_eig':>12}{'max_eig':>12}{'rec_scale':>11}{'cur_scale':>11}{'rec_eps':>10}",
+             f"{'mean_eig':>12}{'max_eig':>12}{'rec_scale':>11}{'cur_scale':>11}{'rec_eps':>11}",
              "-" * 110]
     for r in results:
         raw = r["raw_spectrum"]
+        scale_col = f"{r['recommended_cov_scale']:g}" if r["cov_scale_needed"] else "n/a"
         lines.append(
             f"{r['dataset']:<20}{r['n_channels']:>5}{r['tc_ratio']:>7.1f}"
             f"{raw['spd_percentage']:>7.1f}{raw['log10_cond_mean']:>11.1f}"
             f"{raw['eig_mean']:>12.2e}{raw['max_eig_mean']:>12.2e}"
-            f"{r['recommended_cov_scale']:>11g}{r['current_registry_cov_scale']:>11g}"
-            f"{r['recommended_epsilon']:>10g}")
+            f"{scale_col:>11}{r['current_registry_cov_scale']:>11g}"
+            f"{r['recommended_epsilon']:>11g}")
     lines += ["=" * 110,
-              "Apply: set cov_scale per dataset in data/registry.py; pass the chosen",
-              "epsilon(s) to spdnet_hparam_sweep.py via --epsilons. Recommended epsilon",
-              "floors ~the 1st percentile of the post-scale spectrum; widen via the",
-              "clamp table in covariance_analysis.json if you want a softer/harder floor."]
+              "Apply: pass the chosen epsilon(s) to spdnet_hparam_sweep.py via --epsilons.",
+              "Epsilon is set so ReEig rectifies the bottom ~P% of the spectrum (the frame the",
+              "model feeds ReEig). With trace-normalization cov_scale is not needed and epsilon",
+              "is transferable across datasets; without it, also set cov_scale in data/registry.py.",
+              "Use the clamp table in covariance_analysis.json to pick a softer/harder floor."]
     report = "\n".join(lines)
     with open(os.path.join(output_dir, "covariance_analysis.txt"), "w") as f:
         f.write(report + "\n")
@@ -259,13 +299,27 @@ def main():
     p.add_argument("--resample", type=float, default=None,
                    help="Resample rate (Hz); None keeps native rate.")
     p.add_argument("--scale-target", type=str, default="mean", choices=["mean", "max"],
-                   help="Bring this eigenvalue stat near 1 when recommending cov_scale.")
+                   help="Bring this eigenvalue stat near 1 when recommending cov_scale "
+                        "(only used without trace-normalization).")
+    tn = p.add_mutually_exclusive_group()
+    tn.add_argument("--trace-normalize", dest="trace_normalize", action="store_true",
+                    help="Calibrate on the trace-normalized spectrum (matches SPDNet "
+                         "trace_normalize=True; cov_scale then irrelevant).")
+    tn.add_argument("--no-trace-normalize", dest="trace_normalize", action="store_false",
+                    help="Calibrate on the cov_scale-scaled spectrum instead.")
+    p.set_defaults(trace_normalize=True)
+    p.add_argument("--epsilon-clamp-percentile", type=float, default=15.0,
+                   help="Target ReEig clamp fraction: epsilon = this percentile of the "
+                        "calibration spectrum (rectifies the bottom ~P%%). Try 10-25.")
     p.add_argument("--epsilon-candidates", type=float, nargs="+",
-                   default=[1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6])
+                   default=[1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6],
+                   help="Round epsilons to tabulate clamp fractions for.")
     p.add_argument("--output-dir", type=str, default="./covariance_analysis")
     args = p.parse_args()
 
-    print(f"Analyzing {len(args.datasets)} dataset(s): {args.datasets}")
+    print(f"Analyzing {len(args.datasets)} dataset(s): {args.datasets}  "
+          f"(frame: {'trace-normalized' if args.trace_normalize else 'cov_scale'}, "
+          f"epsilon clamp ~{args.epsilon_clamp_percentile:g}%)")
     results = [r for r in (analyze_one(d, args) for d in args.datasets) if r is not None]
     if not results:
         print("No datasets analyzed successfully.")
@@ -273,7 +327,8 @@ def main():
     meta = {"task": args.task, "estimator": args.estimator, "shrinkage": args.shrinkage,
             "regularization": args.regularization, "resample": args.resample,
             "max_subjects": args.max_subjects, "max_samples": args.max_samples,
-            "scale_target": args.scale_target}
+            "scale_target": args.scale_target, "trace_normalize": args.trace_normalize,
+            "epsilon_clamp_percentile": args.epsilon_clamp_percentile}
     write_outputs(results, args.output_dir, meta)
 
 

@@ -366,27 +366,101 @@ def run_centralized_experiment(
     return final_results
 
 
-if __name__ == "__main__":
-    # Example usage
-    from utils.config import ExperimentConfig
-    
-    # Configure experiment
+def _build_arg_parser():
+    import argparse
+    from data.registry import DATASET_CONFIGS
+    p = argparse.ArgumentParser(
+        description="Run a centralized SPDNet/EEGNet experiment (real EEG or synthetic SPD).",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+
+    # Data source: exactly one of --dataset / --synthetic
+    p.add_argument("--dataset", type=str, default=None, choices=sorted(DATASET_CONFIGS),
+                   help="MOABB dataset (real EEG).")
+    p.add_argument("--synthetic", type=str, default=None,
+                   help="Path to a synthetic SPD .npz (from data/synthetic.py). "
+                        "Mutually exclusive with --dataset.")
+    p.add_argument("--subjects", type=int, nargs="+", default=None,
+                   help="Subject IDs (real EEG). Default: all subjects of the dataset.")
+    p.add_argument("--task", type=str, default="all_classes",
+                   choices=["binary", "all_classes", "no_rest"])
+    p.add_argument("--split-type", type=str, default="random",
+                   help="create_splits strategy for real EEG (centralized default 'random').")
+
+    # Model
+    p.add_argument("--model", type=str, default="spdnet", choices=["spdnet", "eegnet"])
+    p.add_argument("--hidden-dim", type=int, default=None,
+                   help="SPDNet BiMap output dim (<= n_channels). Default: n_channels//2.")
+    p.add_argument("--epsilon", type=float, default=1e-4, help="SPDNet ReEig floor.")
+    p.add_argument("--use-batch-norm", action="store_true", help="SPDNet SPD BatchNorm.")
+    p.add_argument("--dropout", type=float, default=0.0)
+    tn = p.add_mutually_exclusive_group()
+    tn.add_argument("--trace-normalize", dest="trace_normalize", action="store_true")
+    tn.add_argument("--no-trace-normalize", dest="trace_normalize", action="store_false")
+    p.set_defaults(trace_normalize=True)
+
+    # Covariance estimation (real EEG, SPDNet)
+    p.add_argument("--cov-estimator", type=str, default="scm", choices=["scm", "lwf"])
+    p.add_argument("--cov-shrinkage", type=float, default=0.0)
+    p.add_argument("--cov-regularization", type=float, default=0.0)
+
+    # Training
+    p.add_argument("--batch-size", type=int, default=64)
+    p.add_argument("--epochs", type=int, default=300)
+    p.add_argument("--learning-rate", type=float, default=1e-3)
+    p.add_argument("--weight-decay", type=float, default=0.0)
+    p.add_argument("--early-stopping-patience", type=int, default=75)
+    p.add_argument("--val-size", type=float, default=0.1)
+    p.add_argument("--test-size", type=float, default=0.15)
+
+    # Misc / output
+    p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--device", type=str, default="cuda")
+    p.add_argument("--experiment-name", type=str, default="centralized")
+    p.add_argument("--run-name", type=str, default=None)
+    p.add_argument("--save-root", type=str, default="./experiments")
+    p.add_argument("--save-dir", type=str, default=None,
+                   help="Explicit output dir; default <save-root>/<experiment>/<run-name>.")
+    return p
+
+
+def main():
+    p = _build_arg_parser()
+    args = p.parse_args()
+
+    if (args.dataset is None) == (args.synthetic is None):
+        p.error("provide exactly one of --dataset or --synthetic")
+    is_syn = args.synthetic is not None
+
+    if not is_syn and args.subjects is None:
+        from data.registry import get_subjects
+        args.subjects = get_subjects(args.dataset)
+
+    src = "synthetic" if is_syn else args.dataset
+    if args.run_name is None:
+        args.run_name = f"{args.model}_{src}_seed{args.seed}"
+    save_dir = args.save_dir or os.path.join(args.save_root, args.experiment_name, args.run_name)
+
+    # raw for EEGNet; spd for synthetic SPDNet; covariance for real SPDNet
+    data_type = "raw" if args.model == "eegnet" else ("spd" if is_syn else "covariance")
+
     config = ExperimentConfig(
-        run_name="eegnet_centralized_test",
-        model_type="eegnet",
-        data_type="raw",
-        epochs=200,
-        batch_size=64,
-        learning_rate=0.001,
-        seed=42
+        experiment_name=args.experiment_name, run_name=args.run_name,
+        dataset=src, subjects=[] if is_syn else args.subjects,
+        data_type=data_type, task=args.task, split_type=args.split_type,
+        cov_estimator=args.cov_estimator, cov_shrinkage=args.cov_shrinkage,
+        cov_regularization=args.cov_regularization,
+        model_type=args.model, spdnet_hidden_dim=args.hidden_dim,
+        spdnet_use_batch_norm=args.use_batch_norm, spdnet_epsilon=args.epsilon,
+        spdnet_dropout=args.dropout, spdnet_trace_normalize=args.trace_normalize,
+        batch_size=args.batch_size, epochs=args.epochs, learning_rate=args.learning_rate,
+        weight_decay=args.weight_decay, early_stopping_patience=args.early_stopping_patience,
+        val_size=args.val_size, test_size=args.test_size,
+        seed=args.seed, data_split_seed=args.seed, device=args.device,
+        save_root=args.save_root,
     )
-    
-    # Run experiment
-    results = run_centralized_experiment(
-        config=config,
-        dataset_name="BNCI2014_001",
-        subjects=[1, 2, 3],  # Test with 3 subjects
-        save_dir="./experiments/centralized_test"
-    )
-    
-    print("Test complete!")
+    run_centralized_experiment(config, src, config.subjects, save_dir,
+                               synthetic_dataset=args.synthetic)
+
+
+if __name__ == "__main__":
+    main()
