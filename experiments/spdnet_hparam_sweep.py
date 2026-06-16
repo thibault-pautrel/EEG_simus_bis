@@ -98,6 +98,7 @@ def build_config(
     learning_rate: float,
     dropout: float,
     trace_normalize: bool,
+    resample: float,
     task: str,
     save_root: str,
     run_name: str,
@@ -120,6 +121,7 @@ def build_config(
         spdnet_epsilon=epsilon,
         spdnet_dropout=dropout,
         spdnet_trace_normalize=trace_normalize,
+        resample=resample,
         batch_size=batch_size,
         epochs=epochs,
         learning_rate=learning_rate,
@@ -151,6 +153,7 @@ def run_one(
     learning_rate: float,
     dropout: float,
     trace_normalize: bool,
+    resample: float,
     task: str,
     output_dir: str,
 ) -> Dict[str, Any]:
@@ -169,7 +172,7 @@ def run_one(
         subjects=subjects, is_synthetic=is_synthetic,
         hidden_dim=hidden_dim, batch_size=batch_size, epsilon=epsilon, seed=seed,
         epochs=epochs, learning_rate=learning_rate, dropout=dropout,
-        trace_normalize=trace_normalize, task=task, save_root=output_dir,
+        trace_normalize=trace_normalize, resample=resample, task=task, save_root=output_dir,
         run_name=run_name,
     )
 
@@ -313,6 +316,9 @@ def main():
     trace.add_argument("--trace-normalize", dest="trace_normalize", action="store_true")
     trace.add_argument("--no-trace-normalize", dest="trace_normalize", action="store_false")
     p.set_defaults(trace_normalize=True)
+    p.add_argument("--resample", type=float, default=128.0,
+                   help="Target sampling rate (Hz) for real EEG; 0 keeps native. "
+                        "Never upsamples. Ignored for synthetic.")
 
     p.add_argument("--output-dir", type=str, default="./spdnet_sweep_results")
     p.add_argument("--dry-run", action="store_true",
@@ -371,7 +377,8 @@ def main():
             dataset_name=args.dataset, subjects=subjects, synthetic_path=args.synthetic,
             hidden_dim=h, batch_size=bs, epsilon=eps, seed=sd,
             epochs=args.epochs, learning_rate=args.learning_rate, dropout=args.dropout,
-            trace_normalize=args.trace_normalize, task=args.task, output_dir=args.output_dir,
+            trace_normalize=args.trace_normalize, resample=args.resample,
+            task=args.task, output_dir=args.output_dir,
         ))
         # checkpoint after every run so a crash doesn't lose progress
         save_and_report(all_results, summarize(all_results), info, meta, args.output_dir)

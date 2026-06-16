@@ -10,7 +10,7 @@ Architecture (one block, by design — no configurable depth):
       -> ReEig(epsilon)
       -> [optional BatchNormSPD]
       -> LogEig -> Vech
-      -> Dropout -> Linear(hidden_dim^2, n_classes)
+      -> Dropout -> Linear(hidden_dim*(hidden_dim+1)/2, n_classes)
 
 Stiefel-constraint strategy (Option B): the BiMap weight is an *unparametrized*
 Stiefel-valued parameter (``BiMap(parametrized=False)``).  Orthonormality is
@@ -133,7 +133,17 @@ if SPDNET_AVAILABLE:
             self.logeig = LogEig()
             self.vech = Vech()
             self.dropout = nn.Dropout(p=dropout)
-            self.classifier = nn.Linear(hidden_dim * hidden_dim, n_classes, dtype=torch.float32)
+            # Size the classifier from the ACTUAL flattened width rather than a
+            # hardcoded formula. After LogEig the matrix is symmetric, so Vech
+            # (half-vectorization) yields hidden_dim*(hidden_dim+1)/2 features, not
+            # hidden_dim**2. Probing the layers keeps the classifier correct for
+            # either vectorization (Vec or Vech). LogEig/ReEig/BN are all
+            # dimension-preserving (SPD -> SPD), so only logeig+vech matter here;
+            # BN is skipped to avoid touching its running statistics at init.
+            with torch.no_grad():
+                _probe = torch.eye(hidden_dim, dtype=torch.float32).unsqueeze(0)
+                self.feature_dim = int(self.vech(self.logeig(_probe)).shape[-1])
+            self.classifier = nn.Linear(self.feature_dim, n_classes, dtype=torch.float32)
 
         @staticmethod
         def _f32(x: torch.Tensor) -> torch.Tensor:

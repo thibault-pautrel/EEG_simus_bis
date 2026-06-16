@@ -51,7 +51,7 @@ class ExperimentConfig:
     task: str = 'all_classes'  # 'binary' (left vs right) or 'all_classes' (all classes)
     
     # Preprocessing
-    resample: Optional[float] = None  # Resampling frequency (Hz), None = keep original
+    resample: Optional[float] = 128.0  # Resampling frequency (Hz); <=0 or None = native rate
     fmin: float = 8.0  # High-pass filter cutoff (Hz)
     fmax: float = 32.0  # Low-pass filter cutoff (Hz)
     

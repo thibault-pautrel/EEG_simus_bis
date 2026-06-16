@@ -142,10 +142,11 @@ def load_covariances(
     max_samples: Optional[int], seed: int = 0,
 ) -> Dict[str, Any]:
     """Estimate covariances (scale=1.0) the same way the training pipeline does."""
-    from data.data_utils import load_moabb_dataset, filter_binary_task
+    from data.data_utils import load_moabb_dataset, filter_binary_task, resolve_resample
     from data.datasets import build_dataset
 
-    X, y, meta = load_moabb_dataset(dataset_name, subjects, resample=resample,
+    target = resolve_resample(resample, get_sampling_rate(dataset_name))
+    X, y, meta = load_moabb_dataset(dataset_name, subjects, resample=target,
                                     fmin=8.0, fmax=32.0, verbose=False)
     X, y, meta = filter_binary_task(X=X, y=y, meta=meta, task=task,
                                     dataset_name=dataset_name, verbose=False)
@@ -296,8 +297,10 @@ def main():
     p.add_argument("--shrinkage", type=float, default=0.0, help="lwf shrinkage intensity.")
     p.add_argument("--regularization", type=float, default=0.0,
                    help="Diagonal floor added before analysis (training default is 0.0).")
-    p.add_argument("--resample", type=float, default=None,
-                   help="Resample rate (Hz); None keeps native rate.")
+    p.add_argument("--resample", type=float, default=128.0,
+                   help="Target sampling rate (Hz) to analyze at; 0 keeps native. Never "
+                        "upsamples. Default 128 matches the training default so the spectrum "
+                        "(and epsilon) reflect what the model will actually see.")
     p.add_argument("--scale-target", type=str, default="mean", choices=["mean", "max"],
                    help="Bring this eigenvalue stat near 1 when recommending cov_scale "
                         "(only used without trace-normalization).")

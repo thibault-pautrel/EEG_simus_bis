@@ -291,6 +291,8 @@ def _build_arg_parser():
     p.add_argument("--weight-decay", type=float, default=0.0)
     p.add_argument("--lr-schedule", type=str, default="none")
     p.add_argument("--lr-min", type=float, default=1e-4)
+    p.add_argument("--resample", type=float, default=128.0,
+                   help="Target sampling rate (Hz); 0 keeps native. Never upsamples.")
 
     # Misc / output
     p.add_argument("--seed", type=int, default=42)
@@ -338,7 +340,7 @@ def main():
         fl_rounds=args.rounds, fl_local_epochs=args.local_epochs,
         fl_client_fraction=args.client_fraction, fl_weight_by_samples=args.weight_by_samples,
         fl_local_val_size=args.local_val_size, fl_local_test_size=args.local_test_size,
-        lr_schedule=args.lr_schedule, lr_min=args.lr_min,
+        lr_schedule=args.lr_schedule, lr_min=args.lr_min, resample=args.resample,
     )
     run_federated_experiment(config, src, subjects, save_dir,
                              synthetic_clients=args.synthetic_clients)

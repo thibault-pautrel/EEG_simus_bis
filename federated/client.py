@@ -112,7 +112,11 @@ class FLClient:
         verbose: bool = True
     ) -> Dict[str, Any]:
         """Prepare local data from pre-split arrays."""
+        from data.data_utils import resolve_resample
         native_sfreq = get_sampling_rate(self.dataset_name)  # None for synthetic
+        # Match the rate the server actually loaded at (config.resample, default
+        # 128 Hz; None for synthetic) so the EEGNet temporal kernel is sized right.
+        native_sfreq = resolve_resample(getattr(self.config, 'resample', None), native_sfreq)
 
         # data_type: 'raw' (EEGNet) | 'covariance' (SPDNet from EEG) | 'spd' (SPDNet precomputed)
         kind = self.config.data_type.lower()

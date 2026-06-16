@@ -140,6 +140,22 @@ def _get_eeg_channel_names(dataset, subj: int, session=None) -> list:
     return []
 
 
+def resolve_resample(requested: Optional[float], native: Optional[float]) -> Optional[float]:
+    """Resolve the effective sampling rate for loading.
+
+    - requested is None or <= 0  -> native (no resampling)
+    - never upsample: requested >= native -> native
+    - otherwise                  -> requested
+
+    Returns `requested` unchanged when `native` is unknown (e.g. synthetic).
+    """
+    if native is None:
+        return requested
+    if requested is None or requested <= 0:
+        return native
+    return float(requested) if requested < native else native
+
+
 def load_moabb_dataset(
     dataset_name: str,
     subjects: Optional[List[int]] = None,

@@ -25,7 +25,7 @@ import json
 # Add parent to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from data.data_utils import load_moabb_dataset, create_splits, filter_binary_task
+from data.data_utils import load_moabb_dataset, create_splits, filter_binary_task, resolve_resample
 from data.datasets import build_dataset, make_loader
 from data.registry import get_sampling_rate, get_cov_scale, is_known_dataset
 from models.eegnet import create_eegnet
@@ -69,12 +69,15 @@ def prepare_centralized_data(
         raise ValueError(f"Unknown dataset: {dataset_name}.")
     
     native_sfreq = get_sampling_rate(dataset_name)
-    
+    target_sfreq = resolve_resample(getattr(config, 'resample', None), native_sfreq)
+    if target_sfreq != native_sfreq:
+        print(f"Resampling: {native_sfreq} Hz (native) -> {target_sfreq} Hz")
+
     # Load data for all subjects at once
     X, y, meta = load_moabb_dataset(
         dataset_name=dataset_name,
         subjects=subjects,
-        resample=native_sfreq,  # Use native sampling rate
+        resample=target_sfreq,  # effective rate (config.resample, default 128 Hz)
         fmin=8.0,
         fmax=32.0,
         verbose=True
@@ -136,7 +139,7 @@ def prepare_centralized_data(
     else:
         class_names = [f"Class_{i}" for i in range(n_classes)]
     
-    sampling_rate = native_sfreq
+    sampling_rate = target_sfreq
     
     info = {
         'n_channels': n_channels,
@@ -383,6 +386,10 @@ def _build_arg_parser():
                    help="Subject IDs (real EEG). Default: all subjects of the dataset.")
     p.add_argument("--task", type=str, default="all_classes",
                    choices=["binary", "all_classes", "no_rest"])
+    p.add_argument("--resample", type=float, default=128.0,
+                   help="Target sampling rate (Hz); 0 keeps each dataset's native rate. "
+                        "Never upsamples. For SPDNet only affects cov estimation/T-C and "
+                        "load speed; for EEGNet it sets input length and the temporal kernel.")
     p.add_argument("--split-type", type=str, default="random",
                    help="create_splits strategy for real EEG (centralized default 'random').")
 
@@ -454,7 +461,7 @@ def main():
         spdnet_dropout=args.dropout, spdnet_trace_normalize=args.trace_normalize,
         batch_size=args.batch_size, epochs=args.epochs, learning_rate=args.learning_rate,
         weight_decay=args.weight_decay, early_stopping_patience=args.early_stopping_patience,
-        val_size=args.val_size, test_size=args.test_size,
+        val_size=args.val_size, test_size=args.test_size, resample=args.resample,
         seed=args.seed, data_split_seed=args.seed, device=args.device,
         save_root=args.save_root,
     )

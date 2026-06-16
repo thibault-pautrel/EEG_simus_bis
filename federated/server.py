@@ -667,11 +667,15 @@ def create_fl_clients_by_subject(
         print(f"\n[Data Loading] Loading all subjects at once...")
     
     native_sfreq = DATASET_SAMPLING_RATES[dataset_name]
-    
+    from data.data_utils import resolve_resample
+    target_sfreq = resolve_resample(getattr(config, 'resample', None), native_sfreq)
+    if target_sfreq != native_sfreq and verbose:
+        print(f"[Data Loading] Resampling: {native_sfreq} Hz (native) -> {target_sfreq} Hz")
+
     X_all, y_all, meta_all = load_moabb_dataset(
         dataset_name=dataset_name,
         subjects=all_subjects,
-        resample=native_sfreq,
+        resample=target_sfreq,
         fmin=8.0,
         fmax=32.0,
         verbose=verbose
