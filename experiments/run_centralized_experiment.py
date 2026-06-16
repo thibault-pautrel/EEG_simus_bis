@@ -39,51 +39,6 @@ from utils.reproducibility import set_seed, log_environment
 
 # Dataset sampling rates / cov scales come from data.registry (single source).
 
-def compute_progressive_dims(
-    input_dim: int,
-    n_blocks: int,
-    reduction_factor: float = 0.5
-) -> Tuple[int, ...]:
-    """
-    Compute progressive dimension reduction for SPDNet.
-    
-    Args:
-        input_dim: Initial dimension (number of channels)
-        n_blocks: Number of BiMap blocks
-        reduction_factor: Reduction factor per block (default: 0.5 = halving)
-        
-    Returns:
-        Tuple of dimensions for each block
-        
-    Examples:
-        >>> compute_progressive_dims(22, 3, 0.5)
-        (11, 11, 11)  # First reduces to 11, then maintains
-        
-        >>> compute_progressive_dims(64, 3, 0.5)
-        (32, 16, 16)  # Progressive halving with minimum
-    """
-    dims = []
-    current_dim = input_dim
-    
-    for i in range(n_blocks):
-        # Reduce dimension
-        next_dim = max(8, int(current_dim * reduction_factor))  # Minimum dimension = 8
-        
-        # Round to nearest even number for better matrix operations
-        if next_dim % 2 == 1 and next_dim > 8:
-            next_dim += 1
-        
-        dims.append(next_dim)
-        current_dim = next_dim
-        
-        # If we've hit minimum, maintain it for remaining blocks
-        if current_dim == 8:
-            dims.extend([8] * (n_blocks - i - 1))
-            break
-    
-    return tuple(dims)
-
-
 def prepare_centralized_data(
     dataset_name: str,
     subjects: List[int],
@@ -291,42 +246,14 @@ def run_centralized_experiment(
     
     # Create model
     if is_spdnet:
-        # Get SPDNet params from config
-        spdnet_params = config.get_model_params()
-        
-        # Handle hidden_dims configuration
-        hidden_dims = spdnet_params.get('hidden_dims')
-        
-        if hidden_dims is not None and hidden_dims == (-1,):
-            # Special marker for progressive reduction
-            n_blocks = spdnet_params.get('n_blocks', 3)
-            spdnet_params['hidden_dims'] = compute_progressive_dims(
-                input_dim=info['n_channels'],
-                n_blocks=n_blocks,
-                reduction_factor=0.5
-            )
-            print(f"[SPDNet] Auto-configured progressive reduction:")
-            print(f"         {info['n_channels']} -> {' -> '.join(map(str, spdnet_params['hidden_dims']))}")
-        elif hidden_dims is not None:
-            # User specified custom dimensions - use as-is
-            print(f"[SPDNet] Using custom dimensions:")
-            print(f"         {info['n_channels']} -> {' -> '.join(map(str, hidden_dims))}")
-        else:
-            # Default: Use progressive reduction (yetanotherspdnet requires dimension reduction)
-            n_blocks = spdnet_params.get('n_blocks', 3)
-            spdnet_params['hidden_dims'] = compute_progressive_dims(
-                input_dim=info['n_channels'],
-                n_blocks=n_blocks,
-                reduction_factor=0.6  # More conservative reduction
-            )
-            print(f"[SPDNet] Using DEFAULT progressive reduction (yetanotherspdnet requires dimension reduction):")
-            print(f"         {info['n_channels']} -> {' -> '.join(map(str, spdnet_params['hidden_dims']))}")
+        spdnet_params = config.get_model_params()   # may contain hidden_dim (else create_spdnet defaults)
         model = create_spdnet(
             n_classes=info['n_classes'],
             n_channels=info['n_channels'],
-            seed=spdnet_params.get('seed', 42),
+            seed=config.seed,
             **spdnet_params
         )
+        print(f"[SPDNet] single layer: {info['n_channels']} -> {model.hidden_dim}")
     else:
         model = create_eegnet(
             n_classes=info['n_classes'],

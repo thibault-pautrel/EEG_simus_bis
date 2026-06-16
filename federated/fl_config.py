@@ -3,9 +3,8 @@
 Federated Learning configuration for EEG motor imagery experiments.
 Extends ExperimentConfig with FL-specific parameters.
 
-NEW: Supports two client creation modes:
-- 'subject': Non-IID partitioning by grouping subjects (default)
-- 'iid': IID partitioning by pooling all data and distributing uniformly
+Clients are formed by grouping subjects (subject-based, non-IID); the number of
+clients is ceil(n_subjects / fl_subjects_per_client).
 """
 
 from dataclasses import dataclass, field
@@ -25,38 +24,19 @@ from utils.config import ExperimentConfig
 class FLConfig(ExperimentConfig):
     """
     Configuration class for Federated Learning experiments.
-    
+
     Extends ExperimentConfig with FL-specific parameters for:
-    - Client creation mode (subject-based vs IID)
-    - Client creation (subjects per client or number of clients)
+    - Subject-based client partitioning (subjects per client)
     - Communication rounds
     - Local training epochs
     - Aggregation strategy
-    - BatchNorm aggregation mode
-    
-    Client Modes:
-        - 'subject': Each client gets data from specific subjects (non-IID).
-                     Number of clients = ceil(n_subjects / fl_subjects_per_client)
-        - 'iid': Pool all data and distribute uniformly across clients.
-                 Number of clients = fl_n_clients (must be specified)
-                 Useful as a baseline to assess impact of client heterogeneity.
-    
+
     Example:
-        >>> # Non-IID: clients grouped by subjects
         >>> config = FLConfig(
-        ...     experiment_name='fl_eegnet_noniid',
-        ...     model_type='EEGNet',
-        ...     fl_client_mode='subject',
+        ...     experiment_name='fl_spdnet',
+        ...     model_type='SPDNet',
         ...     fl_subjects_per_client=5,
-        ...     fl_rounds=50,
-        ... )
-        
-        >>> # IID baseline: pooled data distributed uniformly
-        >>> config = FLConfig(
-        ...     experiment_name='fl_eegnet_iid',
-        ...     model_type='EEGNet',
-        ...     fl_client_mode='iid',
-        ...     fl_n_clients=4,
+        ...     fl_aggregation='projavg',
         ...     fl_rounds=50,
         ... )
     """
@@ -84,39 +64,28 @@ class FLConfig(ExperimentConfig):
     # Default: 1e-4 = 10 % of the canonical base lr 1e-3.
     lr_min: float = 1e-4
 
-    # Client creation mode
-    # 'subject': Group subjects into clients (non-IID, default)
-    # 'iid': Pool all data and distribute uniformly (IID baseline)
-    fl_client_mode: Literal['subject', 'iid'] = 'subject'
-    
-    # For 'subject' mode: number of subjects per client
+    # Number of subjects grouped into each client (subject-based non-IID
+    # partitioning is the only supported scheme).
     fl_subjects_per_client: int = 5
-    
-    # For 'iid' mode: number of clients to create
-    # If None in 'iid' mode, will default to same number as 'subject' mode would create
-    fl_n_clients: Optional[int] = None
-    
+
     # Aggregation strategy
-    # 'fedavg': Standard FedAvg (Euclidean averaging)
-    # 'projavg': Projection averaging for Stiefel matrices (SPDNet)
-    # 'rlavg': Retraction-Lifting averaging for Stiefel matrices (SPDNet)
+    # Aggregation strategy (see federated/aggregation.py):
+    # 'fedavg' : extrinsic Euclidean average, NO Stiefel projection. For SPDNet
+    #            the averaged BiMap weight is left off-manifold (naive baseline);
+    #            for EEGNet this is plain FedAvg. BatchNorm is never aggregated.
+    # 'projavg': uf( average of client BiMap weights ) — RFedProj (SPDNet only).
+    # 'rlavg'  : retraction at W_t of the averaged tangent — RFedRL (SPDNet only).
     fl_aggregation: Literal['fedavg', 'projavg', 'rlavg'] = 'fedavg'
 
     # RFedProj/RFedRL weighting: False = uniform 1/k (paper-faithful);
     # True = sample-size weights. FedAvg always uses sample-size weights.
     fl_weight_by_samples: bool = False
-    
-    # BatchNorm aggregation mode (for FedAvg)
-    # 'skip': FedBN - BatchNorm parameters stay local to each client
-    # 'simple': Simple arithmetic average of all BN parameters
-    # 'aggregate': Proper BN aggregation using law of total variance:
-    #   - running_mean: weighted arithmetic mean
-    #   - running_var: within-client var + between-client var (law of total variance)
-    #   - weight (γ): RMS aggregation = sqrt(Σ w_k γ_k²)
-    #   - bias (β): weighted arithmetic mean
-    #   - num_batches_tracked: sum across clients
-    fl_bn_mode: Literal['skip', 'simple', 'aggregate'] = 'aggregate'
-    
+
+    # NOTE: BatchNorm parameters/buffers are never aggregated under any strategy;
+    # they are kept strictly local to each client (FedBN). There is no BN-mode
+    # knob — global aggregation of heterogeneous BN running stats caused class
+    # collapse, so it was removed.
+
     # Client participation (for partial participation scenarios)
     fl_client_fraction: float = 1.0  # Fraction of clients participating each round
     
@@ -154,70 +123,21 @@ class FLConfig(ExperimentConfig):
                 "Cosine decay will have no effect — lr will stay flat at learning_rate."
             )
         
-        # Validate client mode
-        valid_client_modes = ['subject', 'iid']
-        if self.fl_client_mode not in valid_client_modes:
-            raise ValueError(
-                f"fl_client_mode must be one of {valid_client_modes}, got '{self.fl_client_mode}'"
-            )
-        
-        # Validate mode-specific parameters
-        if self.fl_client_mode == 'subject':
-            if self.fl_subjects_per_client < 1:
-                raise ValueError("fl_subjects_per_client must be at least 1")
-        elif self.fl_client_mode == 'iid':
-            if self.fl_n_clients is not None and self.fl_n_clients < 1:
-                raise ValueError("fl_n_clients must be at least 1")
-        
-        # Validate aggregation strategy based on model type
+        # Validate subject partitioning
+        if self.fl_subjects_per_client < 1:
+            raise ValueError("fl_subjects_per_client must be at least 1")
+
+        # Aggregation strategy vs model type.
+        # EEGNet must use fedavg (projavg/rlavg are Stiefel-only).
         if self.model_type.lower() == 'eegnet' and self.fl_aggregation != 'fedavg':
             import warnings
             warnings.warn(
                 f"EEGNet should use 'fedavg' aggregation, got '{self.fl_aggregation}'. "
-                "Riemannian aggregations (projavg, rlavg) are for SPDNet only."
-            )
-
-        if self.model_type.lower() == 'spdnet' and self.fl_aggregation == 'fedavg':
-            import warnings
-            warnings.warn(
-                "SPDNet with 'fedavg' uses Euclidean averaging which may not be optimal. "
-                "Consider using 'projavg' or 'rlavg' for Riemannian aggregation."
-            )
-
-        valid_bn_modes = ['skip', 'simple', 'aggregate']
-
-        # Validate BN mode — including EEGNet-specific guard.
-        # fl_bn_mode='aggregate' (the default) aggregates BN running statistics
-        # globally.  For non-IID EEGNet this is harmful: heterogeneous clients'
-        # running stats produce a corrupted global mean/variance that does not
-        # match any client's data distribution, causing class collapse by ~round
-        # 100.  fl_bn_mode='skip' (FedBN) keeps running stats strictly local and
-        # is mandatory for EEGNet with subject-partitioned data.
-        # SyntheticConfig hard-codes fl_bn_mode='skip' for this reason; any
-        # FLConfig-based EEGNet experiment must also set it explicitly.
-        if self.model_type.lower() == 'eegnet' and self.fl_bn_mode != 'skip':
-            import warnings
-            warnings.warn(
-                f"EEGNet with fl_bn_mode='{self.fl_bn_mode}' will aggregate BN running "
-                "statistics globally.  For non-IID (subject-partitioned) data this causes "
-                "class collapse by ~round 100.  Set fl_bn_mode='skip' to enable FedBN, "
-                "which keeps running_mean / running_var / num_batches_tracked strictly "
-                "local to each client.  This is the only supported EEGNet mode for "
-                "non-IID federated experiments.",
+                "Riemannian aggregations (projavg, rlavg) are for SPDNet only; "
+                "they will fall back to fedavg at runtime.",
                 stacklevel=2,
             )
-        if self.fl_bn_mode not in valid_bn_modes:
-            raise ValueError(
-                f"fl_bn_mode must be one of {valid_bn_modes}, got '{self.fl_bn_mode}'"
-            )
-        
-        # Note: bn_mode only applies to fedavg for now
-        if self.fl_aggregation != 'fedavg' and self.fl_bn_mode != 'skip':
-            import warnings
-            warnings.warn(
-                f"fl_bn_mode='{self.fl_bn_mode}' only applies to 'fedavg' aggregation. "
-                f"For '{self.fl_aggregation}', BN handling follows the skip_bn parameter."
-            )
+        # SPDNet 'fedavg' is the intended naive (off-manifold) baseline — no warning.
     
     def get_hash(self) -> str:
         """Generate unique hash including FL parameters."""
@@ -232,18 +152,14 @@ class FLConfig(ExperimentConfig):
         """Print FL-specific configuration summary."""
         print("\n" + "-"*70)
         print("Federated Learning Settings:")
-        print(f"  Client mode: {self.fl_client_mode}")
-        if self.fl_client_mode == 'subject':
-            print(f"  Subjects per client: {self.fl_subjects_per_client}")
-        else:
-            print(f"  Number of clients: {self.fl_n_clients}")
+        print(f"  Subjects per client: {self.fl_subjects_per_client}")
         print(f"  Communication rounds: {self.fl_rounds}")
         print(f"  Local epochs per round: {self.fl_local_epochs}")
         print(f"  LR schedule: {self.lr_schedule}"
               + (f"  (lr_min={self.lr_min})" if self.lr_schedule == 'cosine' else ""))
         print(f"  Client fraction: {self.fl_client_fraction}")
         print(f"  Aggregation strategy: {self.fl_aggregation}")
-        print(f"  BatchNorm mode: {self.fl_bn_mode}")
+        print(f"  BatchNorm: local to each client (FedBN, never aggregated)")
         print(f"  Local val/test split: {self.fl_local_val_size}/{self.fl_local_test_size}")
         print("-"*70)
 
@@ -283,24 +199,3 @@ def create_client_subject_mapping(
         idx = end_idx
     
     return client_mapping
-
-
-def compute_n_clients_for_subjects(
-    n_subjects: int,
-    subjects_per_client: int
-) -> int:
-    """
-    Compute number of clients that would be created in 'subject' mode.
-    
-    Useful for setting fl_n_clients in 'iid' mode to match the number
-    of clients that would be created in 'subject' mode.
-    
-    Args:
-        n_subjects: Total number of subjects
-        subjects_per_client: Number of subjects per client
-        
-    Returns:
-        Number of clients
-    """
-    import math
-    return math.ceil(n_subjects / subjects_per_client)

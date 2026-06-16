@@ -2,19 +2,17 @@
 """
 Federated Learning Client for EEG motor imagery classification.
 
-CORRECTED VERSION: Proper BatchNorm handling per specification:
-- Training: Use batch statistics (μ_b, σ²_b), update running stats
-- Validation/Test: Use running statistics (μ, σ²)
-- Aggregation: μ_global, σ²_global (average), γ_global (RMS), β_global (average)
-- Broadcast: ALL parameters including aggregated BN
+BatchNorm handling (FedBN — BN is kept strictly local, never aggregated):
+- Training: use batch statistics, update running stats
+- Validation/Test: use the client's own running statistics
+- Aggregation/Broadcast: BN params/buffers are never sent or overwritten
 
-Changes from original:
-1. Added use_fedbn flag (default=False to match specification)
-2. Added use_local_fc flag: classifier head kept strictly local (never sent to
-   server, never overwritten by server's stale random-init FC).
-3. receive_global_model: skips local-FC keys AND BN keys when appropriate
-4. evaluate_global_model: same skip logic as receive_global_model
-5. train_local: strips FC params from returned state_dict when use_local_fc=True
+Flags:
+1. use_fedbn: keep BN params/buffers local (the server always enables this).
+2. use_local_fc: classifier head kept strictly local (never sent to the server,
+   never overwritten by the server's stale random-init FC).
+   - receive_global_model / evaluate_global_model skip local-FC (and BN) keys.
+   - train_local strips FC params from the returned state_dict.
 """
 
 import torch
@@ -36,12 +34,11 @@ from data.registry import get_sampling_rate, get_cov_scale
 from training.evaluation import Evaluator
 
 
-# Dataset-specific configurations
-# Re-exported from the registry (single source of truth). Kept as module-level
-# names because server.py / run_federated_experiment.py import them from here.
+# Dataset-specific sampling rates, re-exported from the registry (single source
+# of truth). Kept as a module-level name because server.py /
+# run_federated_experiment.py import it from here.
 from data.registry import DATASET_CONFIGS as _META
 DATASET_SAMPLING_RATES = {n: c['sampling_rate'] for n, c in _META.items()}
-DATASET_COV_SCALES     = {n: c.get('cov_scale', 1.0) for n, c in _META.items()}
 
 
 class FLClient:

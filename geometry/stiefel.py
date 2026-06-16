@@ -43,12 +43,23 @@ def polar_projection(X: torch.Tensor) -> torch.Tensor:
     paper's ``uf(.)`` and the solution of the orthogonal Procrustes problem
     ``argmin_{Q^T Q = I} ||Q - X||_F``.  Idempotent on orthonormal input.
 
+    Convention: this module assumes a TALL matrix ``W`` of shape ``(n, p)`` with
+    ``n >= p`` and ``W^T W = I_p`` (column-orthonormal), matching the BiMap
+    weight ``W in St(n_in, n_out)`` with forward ``Sigma -> W^T Sigma W``.  The
+    tangent / lifting / retraction routines below all rely on this column-
+    orthonormal convention; a wide matrix would silently use the wrong tangent
+    algebra, so we assert ``n >= p`` here to fail loudly instead.
+
     Args:
-        X: Matrix of shape ``(n, p)`` (``n >= p`` recommended).
+        X: Matrix of shape ``(n, p)`` with ``n >= p``.
 
     Returns:
         Column-orthonormal matrix of the same shape as ``X``.
     """
+    if X.shape[0] < X.shape[1]:
+        raise ValueError(
+            f"polar_projection expects a tall (n >= p) matrix, got {tuple(X.shape)}. "
+            "BiMap Stiefel weights are (n_in, n_out) with n_out <= n_in.")
     X = X.clone()
     U, _S, Vh = torch.linalg.svd(X, full_matrices=False)
     return U @ Vh

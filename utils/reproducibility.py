@@ -10,7 +10,6 @@ import os
 import sys
 import json
 import random
-import hashlib
 import platform
 import subprocess
 from datetime import datetime
@@ -82,37 +81,6 @@ def set_seed(seed: int, deterministic: bool = True, warn: bool = True):
         if warn:
             print(f"Seed set to {seed}")
             print("Note: cuDNN benchmark enabled for better performance")
-
-
-def get_random_states() -> Dict[str, Any]:
-    """
-    Get current random states from all libraries.
-    
-    Useful for checkpointing random states during training.
-    
-    Returns:
-        Dictionary containing random states for Python, NumPy, and PyTorch
-    """
-    return {
-        'python': random.getstate(),
-        'numpy': np.random.get_state(),
-        'torch': torch.get_rng_state(),
-        'torch_cuda': torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
-    }
-
-
-def set_random_states(states: Dict[str, Any]):
-    """
-    Restore random states from a dictionary.
-    
-    Args:
-        states: Dictionary containing random states (from get_random_states())
-    """
-    random.setstate(states['python'])
-    np.random.set_state(states['numpy'])
-    torch.set_rng_state(states['torch'])
-    if states['torch_cuda'] is not None and torch.cuda.is_available():
-        torch.cuda.set_rng_state_all(states['torch_cuda'])
 
 
 # ======================== Environment Logging ========================
@@ -278,52 +246,6 @@ def log_environment(save_dir: str, filename: str = 'environment.json') -> Dict[s
 
 # ======================== Verification ========================
 
-def verify_reproducibility(
-    seed: int = 42,
-    deterministic: bool = True,
-    num_trials: int = 3
-) -> bool:
-    """
-    Verify that the seed produces reproducible results.
-    
-    Runs the same random operations multiple times with the same seed
-    and checks if results are identical.
-    
-    Args:
-        seed: Random seed to test
-        deterministic: Whether to use deterministic mode
-        num_trials: Number of trials to run
-    
-    Returns:
-        True if reproducible, False otherwise
-    """
-    print(f"Verifying reproducibility with {num_trials} trials...")
-    
-    results = []
-    for trial in range(num_trials):
-        set_seed(seed, deterministic=deterministic, warn=False)
-        
-        # Perform some random operations
-        np_random = np.random.randn(100)
-        torch_random = torch.randn(100)
-        
-        # Compute hash of results
-        combined = np.concatenate([np_random, torch_random.numpy()])
-        result_hash = hashlib.md5(combined.tobytes()).hexdigest()
-        results.append(result_hash)
-    
-    # Check if all results are identical
-    is_reproducible = len(set(results)) == 1
-    
-    if is_reproducible:
-        print("Reproducibility verified!")
-    else:
-        print("Reproducibility check failed!")
-        print(f"Got {len(set(results))} different results across {num_trials} trials")
-    
-    return is_reproducible
-
-
 # ======================== Example Usage ========================
 
 if __name__ == '__main__':
@@ -333,10 +255,6 @@ if __name__ == '__main__':
     # Test seed setting
     print("Setting seed to 42...")
     set_seed(42, deterministic=True)
-    
-    # Verify reproducibility
-    print("\n" + "="*70)
-    verify_reproducibility(seed=42, num_trials=5)
     
     # Log environment
     print("\n" + "="*70)

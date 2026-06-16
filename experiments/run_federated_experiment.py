@@ -3,13 +3,12 @@
 Run federated learning experiment for EEG motor imagery classification.
 
 This trains a global model using federated learning across multiple clients,
-where each client represents a group of subjects (subject mode) or an IID
-partition of pooled data (iid mode).
+where each client holds the data of a group of subjects (subject-based non-IID
+partitioning).
 
 Key features:
 - Supports both EEGNet (Euclidean) and SPDNet (Riemannian) models
-- Multiple aggregation strategies: FedAvg, ProjAvg, RLAvg
-- Two client partitioning modes: subject (non-IID) and iid (baseline)
+- Aggregation strategies: fedavg, projavg, rlavg
 - Per-round evaluation on each client's test set
 - Tracks metrics across communication rounds
 """
@@ -29,44 +28,11 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from models.eegnet import create_eegnet
 from models.spdnet import create_spdnet, fix_batch_norm_dtype, SPDNET_AVAILABLE
-from federated.fl_config import FLConfig, create_client_subject_mapping
+from federated.fl_config import FLConfig
 from federated.client import FLClient, DATASET_SAMPLING_RATES
 from federated.server import FLServer, create_fl_clients
 from utils.reproducibility import set_seed, log_environment
 from data.data_utils import DATASET_CONFIGS
-
-
-def compute_progressive_dims(
-    input_dim: int,
-    n_blocks: int,
-    reduction_factor: float = 0.5
-) -> tuple:
-    """
-    Compute progressive dimension reduction for SPDNet.
-    
-    Args:
-        input_dim: Initial dimension (number of channels)
-        n_blocks: Number of BiMap blocks
-        reduction_factor: Reduction factor per block
-        
-    Returns:
-        Tuple of dimensions for each block
-    """
-    dims = []
-    current_dim = input_dim
-    
-    for i in range(n_blocks):
-        next_dim = max(8, int(current_dim * reduction_factor))
-        if next_dim % 2 == 1 and next_dim > 8:
-            next_dim += 1
-        dims.append(next_dim)
-        current_dim = next_dim
-        
-        if current_dim == 8:
-            dims.extend([8] * (n_blocks - i - 1))
-            break
-    
-    return tuple(dims)
 
 
 def run_federated_experiment(
@@ -96,10 +62,7 @@ def run_federated_experiment(
     
     device = torch.device(config.device if torch.cuda.is_available() else 'cpu')
     is_spdnet = config.model_type.lower() == 'spdnet'
-    
-    # Get client mode
-    client_mode = getattr(config, 'fl_client_mode', 'subject')
-    
+
     if verbose:
         print(f"\n{'='*70}")
         print("FEDERATED LEARNING EXPERIMENT")
@@ -107,12 +70,7 @@ def run_federated_experiment(
         print(f"Dataset: {dataset_name}")
         print(f"Subjects: {subjects}")
         print(f"Model: {config.model_type}")
-        print(f"Client mode: {client_mode}")
-        if client_mode == 'subject':
-            print(f"Subjects per client: {config.fl_subjects_per_client}")
-        else:
-            n_clients = getattr(config, 'fl_n_clients', None)
-            print(f"Number of clients: {n_clients if n_clients else 'auto'}")
+        print(f"Subjects per client: {config.fl_subjects_per_client}")
         print(f"Aggregation: {config.fl_aggregation}")
         print(f"Rounds: {config.fl_rounds}")
         print(f"Local epochs: {config.fl_local_epochs}")
@@ -147,38 +105,15 @@ def run_federated_experiment(
     
     # Create global model
     if is_spdnet:
-        spdnet_params = config.get_model_params()
-        hidden_dims = spdnet_params.get('hidden_dims')
-        
-        if hidden_dims is not None and hidden_dims == (-1,):
-            n_blocks = spdnet_params.get('n_blocks', 3)
-            spdnet_params['hidden_dims'] = compute_progressive_dims(
-                input_dim=data_info['n_channels'],
-                n_blocks=n_blocks,
-                reduction_factor=0.5
-            )
-            print(f"[SPDNet] Progressive reduction: "
-                  f"{data_info['n_channels']} -> {' -> '.join(map(str, spdnet_params['hidden_dims']))}")
-        elif hidden_dims is not None:
-            print(f"[SPDNet] Custom dimensions: "
-                  f"{data_info['n_channels']} -> {' -> '.join(map(str, hidden_dims))}")
-        else:
-            n_blocks = spdnet_params.get('n_blocks', 1)
-            spdnet_params['hidden_dims'] = compute_progressive_dims(
-                input_dim=data_info['n_channels'],
-                n_blocks=n_blocks,
-                reduction_factor=0.6
-            )
-            print(f"[SPDNet] Default progressive: "
-                  f"{data_info['n_channels']} -> {' -> '.join(map(str, spdnet_params['hidden_dims']))}")
-        
+        spdnet_params = config.get_model_params()   # may contain hidden_dim (else create_spdnet defaults)
         global_model = create_spdnet(
             n_classes=data_info['n_classes'],
             n_channels=data_info['n_channels'],
-            seed=spdnet_params.get('seed', config.seed),
+            seed=config.seed,
             **spdnet_params
         )
-        
+        print(f"[SPDNet] single layer: {data_info['n_channels']} -> {global_model.hidden_dim}")
+
         # Fix BatchNorm dtype if needed
         global_model.to(device)
         fix_batch_norm_dtype(global_model, device)
@@ -242,31 +177,17 @@ def run_federated_experiment(
     with open(history_path, 'w') as f:
         json.dump(server.round_history, f, indent=2)
     
-    # Compile FL info based on client mode
-    if client_mode == 'subject':
-        fl_info = {
-            'client_mode': 'subject',
-            'n_clients': len(clients),
-            'subjects_per_client': config.fl_subjects_per_client,
-            'total_rounds': config.fl_rounds,
-            'local_epochs': config.fl_local_epochs,
-            'aggregation': config.fl_aggregation,
-            'client_subjects': [c.subjects for c in clients],
-            'client_train_samples': [c.n_samples for c in clients]
-        }
-    else:  # iid mode
-        fl_info = {
-            'client_mode': 'iid',
-            'n_clients': len(clients),
-            'subjects_per_client': None,  # Not applicable for IID
-            'total_rounds': config.fl_rounds,
-            'local_epochs': config.fl_local_epochs,
-            'aggregation': config.fl_aggregation,
-            'client_subjects': ['iid_pooled'] * len(clients),  # All pooled
-            'client_train_samples': [c.n_samples for c in clients],
-            'iid_distribution': 'stratified_uniform'
-        }
-    
+    # Compile FL info
+    fl_info = {
+        'n_clients': len(clients),
+        'subjects_per_client': config.fl_subjects_per_client,
+        'total_rounds': config.fl_rounds,
+        'local_epochs': config.fl_local_epochs,
+        'aggregation': config.fl_aggregation,
+        'client_subjects': [c.subjects for c in clients],
+        'client_train_samples': [c.n_samples for c in clients]
+    }
+
     # Compile results
     results = {
         'config': config.to_dict(),
@@ -295,7 +216,6 @@ def run_federated_experiment(
         print(f"\n{'='*70}")
         print("Federated Learning Experiment Complete!")
         print(f"{'='*70}")
-        print(f"Client mode: {client_mode}")
         print(f"Best Round: {best_round}")
         print(f"Best Test Accuracy: {best_acc:.4f}")
         print(f"Best Test F1 (macro): {best_f1:.4f}")

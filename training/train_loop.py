@@ -23,8 +23,10 @@ except ModuleNotFoundError:
     from models.spdnet import fix_batch_norm_dtype
 
 
-# Note: SPDNet now uses regular Adam with Euclidean remapping
-# Riemannian optimization is no longer required
+# SPDNet is trained with ordinary (Euclidean) Adam; the Stiefel constraint on
+# the BiMap weight is enforced by an explicit polar projection after every
+# optimizer step (model.project_stiefel() in train_epoch). That is a projected-
+# gradient / retraction scheme, NOT a Riemannian optimizer.
 
 
 def setup_training(
@@ -40,7 +42,7 @@ def setup_training(
         model: Model to train
         config: ExperimentConfig with training hyperparameters
         device: Device for training
-        is_spdnet: Whether model is SPDNet (uses Riemannian optimizer)
+        is_spdnet: Whether model is SPDNet (Euclidean Adam + Stiefel projection)
     
     Returns:
         Tuple of (optimizer, scheduler)
@@ -50,15 +52,16 @@ def setup_training(
     
     # Select optimizer based on model type
     if is_spdnet:
-        # Use regular Adam with Euclidean remapping (as recommended by anotherspdnet)
-        # This avoids the need for Riemannian optimization
+        # Ordinary Adam; the Stiefel constraint is enforced by an explicit
+        # polar projection after each optimizer step (project_stiefel), not by
+        # a Riemannian optimizer.
         optimizer = torch.optim.Adam(
             model.parameters(),
             lr=lr,
             weight_decay=weight_decay,
             eps=1e-8  # Standard epsilon for numerical stability
         )
-        print("Using Adam optimizer for SPDNet (with Euclidean remapping)")
+        print("Using Adam optimizer for SPDNet (Stiefel weights projected after each step)")
 
         # Fix BatchNormSPD dtype issues
         fix_batch_norm_dtype(model, device)

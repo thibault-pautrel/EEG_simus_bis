@@ -1,19 +1,28 @@
 # file: models/spdnet.py
 """
-SPDNet for EEG motor-imagery / synthetic-SPD classification.
+Single-layer SPDNet for EEG motor-imagery / synthetic-SPD classification.
 
-Stiefel-constraint strategy (Option B): BiMap weights are *unparametrized*
-Stiefel-valued parameters (``BiMap(parametrized=False)``).  The orthonormality
-constraint is enforced explicitly by projecting each BiMap weight back onto the
-Stiefel manifold with the polar factor ``uf`` after every optimizer step
-(``SPDNet.project_stiefel()``), and federated aggregation reads/writes these
-raw weights directly under the state-dict key ``...bimap.weight``.
+Architecture (one block, by design — no configurable depth):
 
-This avoids depending on library parametrization internals (which changed:
-``StiefelProjectionPolarParametrization`` no longer exists, and neither current
-BiMap parametrization is idempotent on orthonormal input, which would corrupt
-ProjAvg/RLAvg write-back).  Explicit projection keeps the geometry visible and
-makes Riemannian aggregation provably correct.
+    SPD input (d x d)
+      -> [trace-normalize]
+      -> BiMap(d -> hidden_dim)        Sigma -> W^T Sigma W,  W in St(d, hidden_dim)
+      -> ReEig(epsilon)
+      -> [optional BatchNormSPD]
+      -> LogEig -> Vec
+      -> Dropout -> Linear(hidden_dim^2, n_classes)
+
+Stiefel-constraint strategy (Option B): the BiMap weight is an *unparametrized*
+Stiefel-valued parameter (``BiMap(parametrized=False)``).  Orthonormality is
+enforced explicitly by projecting the weight back onto the Stiefel manifold with
+the polar factor ``uf`` after every optimizer step (``SPDNet.project_stiefel()``),
+and federated aggregation reads/writes the raw weight under the state-dict key
+``bimap.weight``.  This keeps the geometry visible and makes the projavg / rlavg
+aggregation rules provably correct (the library parametrizations are not
+idempotent on orthonormal input, which would corrupt ProjAvg/RLAvg write-back).
+
+Convention (verified against yetanotherspdnet): the BiMap weight is TALL,
+shape ``(d, hidden_dim)`` with ``hidden_dim <= d`` and ``W^T W = I``.
 
 Reference: https://github.com/Yet-Another-Research-Organisation/yetanotherspdnet
 """
@@ -60,14 +69,14 @@ def _uf(W: torch.Tensor) -> torch.Tensor:
 if SPDNET_AVAILABLE:
 
     class SPDNet(nn.Module):
-        """N-block SPDNet: (BiMap -> ReEig -> [BatchNorm]) x N -> LogEig -> Vec -> FC.
+        """Single-block SPDNet: BiMap -> ReEig -> [BN] -> LogEig -> Vec -> FC.
 
         Args:
-            input_dim: Dimension of input SPD matrices (n_channels / d).
+            input_dim: Dimension d of the input SPD matrices.
             n_classes: Number of output classes.
-            hidden_dims: BiMap output dimensions per block.
+            hidden_dim: BiMap output dimension (must be <= input_dim).
             use_batch_norm: Use SPD batch norm if available.
-            epsilon: ReEig threshold(s); float or per-block list/tuple.
+            epsilon: ReEig eigenvalue threshold.
             dropout: Dropout before the classifier.
             seed: Seed for reproducible BiMap initialization.
             trace_normalize: Normalize inputs to unit trace (scale invariance).
@@ -77,28 +86,24 @@ if SPDNET_AVAILABLE:
             self,
             input_dim: int,
             n_classes: int,
-            hidden_dims: Tuple[int, ...] = (16,),
+            hidden_dim: int = 16,
             use_batch_norm: bool = False,
-            epsilon: Union[float, List[float], Tuple[float, ...]] = 1e-4,
-            dropout: float = 0.3,
+            epsilon: float = 1e-4,
+            dropout: float = 0.5,
             seed: Optional[int] = 42,
             trace_normalize: bool = True,
         ):
             super().__init__()
+            if hidden_dim > input_dim:
+                raise ValueError(
+                    f"hidden_dim ({hidden_dim}) must be <= input_dim ({input_dim}) "
+                    "(BiMap requires n_out <= n_in).")
             self.input_dim = input_dim
             self.n_classes = n_classes
-            self.hidden_dims = tuple(hidden_dims)
-            self.n_blocks = len(self.hidden_dims)
+            self.hidden_dim = hidden_dim
+            self.epsilon = epsilon
             self.seed = seed
             self.trace_normalize = trace_normalize
-
-            if isinstance(epsilon, (list, tuple)):
-                if len(epsilon) != self.n_blocks:
-                    raise ValueError(
-                        f"epsilon length ({len(epsilon)}) must match n_blocks ({self.n_blocks})")
-                self.epsilon = list(epsilon)
-            else:
-                self.epsilon = [epsilon] * self.n_blocks
 
             if use_batch_norm and not BATCHNORM_AVAILABLE:
                 warnings.warn("BatchNormSPDMean requested but unavailable; disabling.")
@@ -109,34 +114,26 @@ if SPDNET_AVAILABLE:
                 generator = torch.Generator()
                 generator.manual_seed(seed)
 
-            self.blocks = nn.ModuleList()
-            dims = [input_dim] + list(self.hidden_dims)
-            for i in range(self.n_blocks):
-                self.blocks.append(nn.ModuleDict({
-                    "bimap": BiMap(
-                        n_in=dims[i], n_out=dims[i + 1],
-                        parametrized=False,            # Option B: raw Stiefel weight
-                        dtype=torch.float32,
-                        generator=generator,
-                    ),
-                    "reig": ReEig(eps=self.epsilon[i], dim=dims[i + 1]),
-                    "batch_norm": (BatchNormSPD(n_features=dims[i + 1])
-                                   if (use_batch_norm and BATCHNORM_AVAILABLE) else None),
-                }))
+            self.bimap = BiMap(
+                n_in=input_dim, n_out=hidden_dim,
+                parametrized=False,                 # Option B: raw Stiefel weight
+                dtype=torch.float32,
+                generator=generator,
+            )
+            # The torch.Generator is only needed to initialize the BiMap weight.
+            # Drop the reference afterwards so the model stays deepcopy-able
+            # (torch._C.Generator is not picklable on some torch versions, which
+            # would break FLClient.set_model -> copy.deepcopy(model)).
+            if getattr(self.bimap, "generator", None) is not None:
+                self.bimap.generator = None
 
-            # The torch.Generator is only needed to initialize BiMap weights.
-            # Drop the reference afterwards so the model stays deepcopy-able:
-            # torch._C.Generator is not picklable on some torch versions (e.g.
-            # 2.2.x), which would break FLClient.set_model -> copy.deepcopy(model).
-            for _block in self.blocks:
-                if getattr(_block["bimap"], "generator", None) is not None:
-                    _block["bimap"].generator = None
-
+            self.reig = ReEig(eps=epsilon, dim=hidden_dim)
+            self.batch_norm = (BatchNormSPD(n_features=hidden_dim)
+                               if (use_batch_norm and BATCHNORM_AVAILABLE) else None)
             self.logeig = LogEig()
             self.vec = Vec()
-            final_dim = self.hidden_dims[-1]
             self.dropout = nn.Dropout(p=dropout)
-            self.classifier = nn.Linear(final_dim * final_dim, n_classes, dtype=torch.float32)
+            self.classifier = nn.Linear(hidden_dim * hidden_dim, n_classes, dtype=torch.float32)
 
         @staticmethod
         def _f32(x: torch.Tensor) -> torch.Tensor:
@@ -144,78 +141,48 @@ if SPDNET_AVAILABLE:
 
         @torch.no_grad()
         def project_stiefel(self) -> None:
-            """Project every BiMap weight back onto the Stiefel manifold (uf).
+            """Project the BiMap weight back onto the Stiefel manifold (uf).
 
             Call after each optimizer step (local training) to enforce the
-            orthonormality constraint, since the BiMap weights are unparametrized.
+            orthonormality constraint, since the BiMap weight is unparametrized.
             """
-            for block in self.blocks:
-                W = block["bimap"].weight
-                W.data.copy_(_uf(W.data))
+            W = self.bimap.weight
+            W.data.copy_(_uf(W.data))
 
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             x = self._f32(x)
             if self.trace_normalize:
                 trace = x.diagonal(dim1=-2, dim2=-1).sum(-1).clamp(min=1e-8)
                 x = x / trace.unsqueeze(-1).unsqueeze(-1)
-            for block in self.blocks:
-                x = self._f32(block["bimap"](x))
-                x = self._f32(block["reig"](x))
-                if block["batch_norm"] is not None:
-                    x = self._f32(block["batch_norm"](x))
+            x = self._f32(self.bimap(x))
+            x = self._f32(self.reig(x))
+            if self.batch_norm is not None:
+                x = self._f32(self.batch_norm(x))
             x = self._f32(self.logeig(x))
             x = self._f32(self.vec(x))
             x = self.dropout(x)
             return self.classifier(x)
 
-    def _compute_progressive_dims(n_channels: int, n_blocks: int) -> List[int]:
-        """Geometric dimension reduction toward a floor of max(8, n_channels//4).
-
-        Returns a non-increasing list of length n_blocks. Once the floor is
-        reached the tail repeats it (strict decrease is impossible past the
-        floor).
-        """
-        min_dim = max(8, n_channels // 4)
-        if n_blocks <= 0:
-            return []
-        reduction = (n_channels / min_dim) ** (1.0 / n_blocks) if n_channels > min_dim else 1.0
-
-        dims: List[int] = []
-        current = float(n_channels)
-        for _ in range(n_blocks):
-            current = current / reduction
-            dims.append(max(min_dim, int(round(current))))
-
-        # Enforce non-increasing with a hard floor (no equal-then-larger artifacts).
-        for i in range(len(dims) - 1):
-            if dims[i + 1] > dims[i]:
-                dims[i + 1] = dims[i]
-            dims[i + 1] = max(min_dim, dims[i + 1])
-        return dims
-
     def create_spdnet(
         n_classes: int,
         n_channels: int,
-        n_blocks: int = 3,
-        hidden_dims: Optional[Tuple[int, ...]] = None,
+        hidden_dim: Optional[int] = None,
         use_batch_norm: bool = False,
-        epsilon: Union[float, List[float], Tuple[float, ...]] = 1e-4,
+        epsilon: float = 1e-4,
         dropout: float = 0.5,
         seed: Optional[int] = 42,
         trace_normalize: bool = True,
     ) -> "SPDNet":
-        """Factory for SPDNet; auto-computes progressive dims if not given."""
-        if hidden_dims is None:
-            hidden_dims = tuple(_compute_progressive_dims(n_channels, n_blocks))
-            print(f"[SPDNet] progressive dims: {n_channels} -> "
-                  + " -> ".join(map(str, hidden_dims)))
-        else:
-            hidden_dims = tuple(hidden_dims)
-        if len(hidden_dims) != n_blocks:
-            raise ValueError(
-                f"hidden_dims length ({len(hidden_dims)}) must match n_blocks ({n_blocks})")
+        """Factory for the single-layer SPDNet.
+
+        If ``hidden_dim`` is None it defaults to ``max(2, n_channels // 2)`` (a
+        single dimension reduction; always <= n_channels as BiMap requires).
+        """
+        if hidden_dim is None:
+            hidden_dim = max(2, n_channels // 2)
+            print(f"[SPDNet] hidden_dim not given; using {n_channels} -> {hidden_dim}")
         return SPDNet(
-            input_dim=n_channels, n_classes=n_classes, hidden_dims=hidden_dims,
+            input_dim=n_channels, n_classes=n_classes, hidden_dim=hidden_dim,
             use_batch_norm=use_batch_norm, epsilon=epsilon, dropout=dropout,
             seed=seed, trace_normalize=trace_normalize,
         )
@@ -243,16 +210,17 @@ else:
 if __name__ == "__main__":
     if not SPDNET_AVAILABLE:
         print("yetanotherspdnet unavailable"); raise SystemExit
-    m = create_spdnet(n_classes=4, n_channels=22, hidden_dims=(16,), n_blocks=1, seed=0)
+    m = create_spdnet(n_classes=4, n_channels=22, hidden_dim=11, seed=0)
     x = torch.randn(4, 22, 22); x = x @ x.transpose(-2, -1) + 0.1 * torch.eye(22)
     out = m(x)
     assert out.shape == (4, 4)
+    # state-dict key stays aggregation-compatible
+    assert any(k.endswith("bimap.weight") for k in m.state_dict()), "missing bimap.weight key"
     # constraint check after a perturbation + projection
     with torch.no_grad():
-        for b in m.blocks:
-            b["bimap"].weight.add_(0.1 * torch.randn_like(b["bimap"].weight))
+        m.bimap.weight.add_(0.1 * torch.randn_like(m.bimap.weight))
     m.project_stiefel()
-    W = m.blocks[0]["bimap"].weight.detach()
+    W = m.bimap.weight.detach()
     err = torch.norm(W.T @ W - torch.eye(W.shape[1])).item()
     assert err < 1e-4, err
     print(f"models/spdnet.py: ok (forward {tuple(out.shape)}, post-projection ortho_err={err:.2e})")

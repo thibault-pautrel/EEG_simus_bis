@@ -82,8 +82,9 @@ class ExperimentConfig:
     eegnet_dropout_type: str = 'Dropout'  # 'Dropout' or 'SpatialDropout2d'
     
     # SPDNet parameters
-    spdnet_n_blocks: int = 1  # Number of BiMap-ReEig blocks (1, 2, or 3)
-    spdnet_hidden_dims: Optional[List[int]] = None  # Hidden dimensions (auto if None)
+    # Single-layer SPDNet: one BiMap(d -> hidden_dim) block. hidden_dim <= n_channels;
+    # None lets create_spdnet default to n_channels // 2.
+    spdnet_hidden_dim: Optional[int] = None
     spdnet_use_batch_norm: bool = False
     spdnet_epsilon: float = 1e-4
     spdnet_dropout: float = 0.0
@@ -219,7 +220,14 @@ class ExperimentConfig:
         # Remove computed fields that will be regenerated
         config_dict.pop('experiment_dir', None)
         config_dict.pop('config_hash', None)
-        
+
+        # Drop keys no longer defined on the dataclass (e.g. removed
+        # spdnet_n_blocks / spdnet_hidden_dims / fl_bn_mode) so that configs
+        # saved by older code still load.
+        import dataclasses
+        known = {f.name for f in dataclasses.fields(cls)}
+        config_dict = {k: v for k, v in config_dict.items() if k in known}
+
         return cls(**config_dict)
     
     def update(self, **kwargs):
@@ -265,14 +273,13 @@ class ExperimentConfig:
         
         elif self.model_type.lower() == 'spdnet':
             params = {
-                'n_blocks': self.spdnet_n_blocks,
-                'hidden_dims': tuple(self.spdnet_hidden_dims) if self.spdnet_hidden_dims else None,
+                'hidden_dim': self.spdnet_hidden_dim,
                 'use_batch_norm': self.spdnet_use_batch_norm,
                 'epsilon': self.spdnet_epsilon,
                 'dropout': self.spdnet_dropout,
                 'trace_normalize': self.spdnet_trace_normalize
             }
-            # Remove None values
+            # Remove None values (so hidden_dim=None falls back to create_spdnet default)
             return {k: v for k, v in params.items() if v is not None}
         
         else:
@@ -307,8 +314,7 @@ class ExperimentConfig:
             print(f"  F1: {self.eegnet_F1}, D: {self.eegnet_D}, F2: {self.eegnet_F2}")
             print(f"  Dropout: {self.eegnet_dropout} ({self.eegnet_dropout_type})")
         elif self.model_type.lower() == 'spdnet':
-            print(f"  Blocks: {self.spdnet_n_blocks}")
-            print(f"  Hidden dims: {self.spdnet_hidden_dims}")
+            print(f"  Hidden dim: {self.spdnet_hidden_dim if self.spdnet_hidden_dim is not None else 'auto (n_channels//2)'}")
             print(f"  Batch norm: {self.spdnet_use_batch_norm}")
             print(f"  Dropout: {self.spdnet_dropout}")
             print(f"  Seed: {self.spdnet_seed if self.spdnet_seed is not None else self.seed}") 
@@ -333,26 +339,3 @@ class ExperimentConfig:
         print(f"  Device: {self.device}")
         
         print("="*70 + "\n")
-
-
-def create_experiment_structure(base_dir: str) -> Dict[str, str]:
-    """
-    Create a standard experiment directory structure.
-    
-    Args:
-        base_dir: Base directory for the experiment
-    
-    Returns:
-        Dictionary with paths to different subdirectories
-    """
-    structure = {
-        'root': base_dir,
-        'checkpoints': os.path.join(base_dir, 'checkpoints'),
-        'metrics': os.path.join(base_dir, 'metrics'),
-        'logs': os.path.join(base_dir, 'logs'),
-    }
-    
-    for path in structure.values():
-        os.makedirs(path, exist_ok=True)
-    
-    return structure
