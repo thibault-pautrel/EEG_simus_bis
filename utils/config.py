@@ -89,7 +89,7 @@ class ExperimentConfig:
     spdnet_epsilon: float = 1e-4
     spdnet_dropout: float = 0.0
     spdnet_seed: Optional[int] = None  # Seed for BiMap initialization (uses main seed if None)
-    spdnet_trace_normalize: bool = False
+    spdnet_trace_normalize: bool = True
     # ==================== Training Settings ====================
     epochs: int = 300
     learning_rate: float = 1e-3  # Typical range: 1e-4 to 1e-2

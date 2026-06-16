@@ -73,10 +73,11 @@ def setup_training(
         )
         print("Using Adam optimizer")
     
-    # ReduceLROnPlateau scheduler (monitor val_loss, patience 20, factor 0.5)
+    # ReduceLROnPlateau scheduler. Tracks the SAME metric used for selection /
+    # early stopping (validation accuracy), maximizing it (patience 20, factor 0.5).
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer,
-        mode='min',  # Minimize validation loss
+        mode='max',  # Maximize validation accuracy
         factor=0.5,
         patience=20,
         threshold=0.0001,
@@ -94,8 +95,6 @@ def train_epoch(
     device: torch.device,
     apply_constraints: bool = False,
     desc: str = "Training",
-    is_spdnet: bool = False,
-    grad_clip: float = 1.0
 ) -> Tuple[float, float]:
     """
     Train model for one epoch.
@@ -108,8 +107,6 @@ def train_epoch(
         device: Device to train on
         apply_constraints: Whether to apply max-norm constraints (for EEGNet)
         desc: Description for progress bar
-        is_spdnet: Whether model is SPDNet (applies gradient clipping)
-        grad_clip: Maximum gradient norm for clipping (SPDNet only)
     
     Returns:
         Tuple of (average_loss, accuracy)
@@ -213,8 +210,8 @@ def train_model(
     }
     
     best_val_loss = float('inf')
-    best_val_acc = -float('inf')  # Track for logging
-    best_val_f1 = -float('inf')   # selection + early stopping criterion
+    best_val_acc = -float('inf')  # selection + early stopping criterion
+    best_val_f1 = -float('inf')   # tracked for logging/reporting only
     patience_counter = 0
     early_stopping_patience = getattr(config, 'early_stopping_patience', 75)
     
@@ -257,8 +254,6 @@ def train_model(
             device=device,
             apply_constraints=(not is_spdnet),
             desc=f"Epoch {epoch} [Train]",
-            is_spdnet=is_spdnet,
-            grad_clip=1.0  # Gradient clipping for SPDNet stability
         )
 
         # Validation
@@ -279,8 +274,8 @@ def train_model(
         history['val_f1_macro'].append(val_metrics['f1_macro'])
         history['learning_rate'].append(optimizer.param_groups[0]['lr'])
         
-        # Learning rate scheduling (monitor val_loss)
-        scheduler.step(val_loss)
+        # Learning rate scheduling (track validation accuracy, the selection metric)
+        scheduler.step(val_acc)
         
         # Print epoch summary
         print(f"Train - Loss: {train_loss:.4f}, Acc: {train_acc:.4f}")
@@ -288,21 +283,22 @@ def train_model(
               f"F1: {val_metrics['f1_macro']:.4f}")
         print(f"LR: {optimizer.param_groups[0]['lr']:.6f}")
         
-        # Selection + early stopping on validation macro-F1 (unified policy;
-        # see training/selection.py). val_loss/acc still tracked for logging.
+        # Selection + early stopping on validation accuracy (unified policy;
+        # see training/selection.py). val_loss and macro-F1 are still tracked
+        # and reported, but never drive selection.
         val_f1 = val_metrics['f1_macro']
-        is_best = val_f1 > best_val_f1
+        is_best = val_acc > best_val_acc
         if is_best:
-            best_val_f1 = val_f1
-            best_val_loss = val_loss
             best_val_acc = val_acc
+            best_val_loss = val_loss
+            best_val_f1 = val_f1
             patience_counter = 0
-            print(f"✓ New best model! Val F1: {val_f1:.4f} (Acc {val_acc:.4f}, Loss {val_loss:.4f})")
+            print(f"✓ New best model! Val Acc: {val_acc:.4f} (F1 {val_f1:.4f}, Loss {val_loss:.4f})")
         else:
             patience_counter += 1
             print(f"No improvement for {patience_counter}/{early_stopping_patience} epochs")
 
-        # Early stopping (monitor val_loss with patience 75)
+        # Early stopping (monitor validation accuracy with patience 75)
         if patience_counter >= early_stopping_patience:
             print(f"\nEarly stopping triggered after {epoch} epochs")
             print(f"Best validation loss: {best_val_loss:.4f}")
@@ -366,8 +362,8 @@ if __name__ == "__main__":
     # Run tests
     try:
         test_scheduler_reduces_lr()
-        print("✅ All tests passed!")
+        print("All tests passed!")
     except AssertionError as e:
-        print(f"❌ Test failed: {e}")
+        print(f"Test failed: {e}")
         import sys
         sys.exit(1)

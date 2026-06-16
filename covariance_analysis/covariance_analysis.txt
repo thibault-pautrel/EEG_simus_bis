@@ -1,13 +1,17 @@
-COVARIANCE ANALYSIS — scale & epsilon calibration
-generated 2026-06-16T11:55:38.663610
+COVARIANCE ANALYSIS — epsilon calibration
+generated 2026-06-16T18:36:36.657342
 frame: trace-normalized;  epsilon clamps ~15.0% of eigenvalues (ReEig as rectifier)
-==============================================================================================================
-dataset               dim    T/C   SPD%  log10cond    mean_eig     max_eig  rec_scale  cur_scale    rec_eps
---------------------------------------------------------------------------------------------------------------
-BNCI2014_001           22   45.5  100.0        4.3    3.84e+01    7.21e+02        n/a          1      8e-05
-==============================================================================================================
+============================================================================================
+dataset               dim    T/C   SPD%  log10cond    mean_eig     max_eig    rec_eps
+--------------------------------------------------------------------------------------------
+BNCI2014_001           22   23.3  100.0        4.3    3.84e+01    7.21e+02      8e-05
+Cho2017                64    6.0  100.0        4.5    2.44e+04    9.37e+05      6e-05
+Schirrmeister2017     128    4.0  100.0        5.7    2.46e+01    1.64e+03      4e-06
+PhysionetMI            64    6.0  100.0        5.1    2.73e+02    1.11e+04      6e-05
+Weibo2014              60    8.6  100.0        5.6    6.08e+01    2.33e+03      2e-05
+============================================================================================
 Apply: pass the chosen epsilon(s) to spdnet_hparam_sweep.py via --epsilons.
 Epsilon is set so ReEig rectifies the bottom ~P% of the spectrum (the frame the
-model feeds ReEig). With trace-normalization cov_scale is not needed and epsilon
-is transferable across datasets; without it, also set cov_scale in data/registry.py.
+model feeds ReEig). With trace-normalization epsilon is transferable across
+datasets (the scale is fixed at trace = 1).
 Use the clamp table in covariance_analysis.json to pick a softer/harder floor.

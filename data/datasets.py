@@ -83,19 +83,16 @@ class CovarianceDataset(Dataset):
         estimator: 'scm' (sample covariance) or 'lwf' (Ledoit-Wolf shrinkage).
         shrinkage: shrinkage intensity for 'lwf'.
         regularization: diagonal floor for strict PD (default 1e-6).
-        scale: divide covariances by this (numerical stability for LogEig).
     """
 
     def __init__(self, X: np.ndarray, y: np.ndarray,
                  estimator: str = "scm", shrinkage: float = 0.0,
-                 regularization: float = 1e-6, scale: float = 1.0):
+                 regularization: float = 1e-6):
         X = np.asarray(X, dtype=np.float32)
         if X.ndim != 3:
             raise ValueError(f"CovarianceDataset expects raw (N, C, T), got {X.shape}. "
                              "For precomputed SPD matrices use SPDMatrixDataset / kind='spd'.")
         self.covs = self._compute(X, estimator, shrinkage, regularization)
-        if scale != 1.0:
-            self.covs = (self.covs / np.float32(scale)).astype(np.float32)
         self.y = np.asarray(y, dtype=np.int64)
 
     @staticmethod
@@ -139,18 +136,15 @@ class SPDMatrixDataset(Dataset):
         y: (N,) labels.
         regularization: optional diagonal floor (default 0.0; the synthetic
             generator already adds its own floor).
-        scale: optional divisor for parity with CovarianceDataset.
     """
 
     def __init__(self, X: np.ndarray, y: np.ndarray,
-                 regularization: float = 0.0, scale: float = 1.0):
+                 regularization: float = 0.0):
         X = np.asarray(X, dtype=np.float32)
         if X.ndim != 3 or X.shape[1] != X.shape[2]:
             raise ValueError(f"SPDMatrixDataset expects (N, d, d) SPD input, got {X.shape}")
         if regularization and regularization > 0.0:
             X = X + np.float32(regularization) * np.eye(X.shape[1], dtype=np.float32)[None]
-        if scale != 1.0:
-            X = (X / np.float32(scale)).astype(np.float32)
         self.covs = X
         self.y = np.asarray(y, dtype=np.int64)
 
@@ -173,7 +167,6 @@ def build_dataset(
     estimator: str = "scm",
     shrinkage: float = 0.0,
     regularization: Optional[float] = None,
-    scale: float = 1.0,
 ) -> Dataset:
     """Construct the right Dataset for the given data `kind`.
 
@@ -191,10 +184,10 @@ def build_dataset(
     if kind == "covariance":
         reg = 1e-6 if regularization is None else regularization
         return CovarianceDataset(X, y, estimator=estimator, shrinkage=shrinkage,
-                                 regularization=reg, scale=scale)
+                                 regularization=reg)
     if kind in ("spd", "spd_precomputed"):
         reg = 0.0 if regularization is None else regularization
-        return SPDMatrixDataset(X, y, regularization=reg, scale=scale)
+        return SPDMatrixDataset(X, y, regularization=reg)
     raise ValueError(f"Unknown data kind {kind!r}. Use 'raw', 'covariance', or 'spd'.")
 
 

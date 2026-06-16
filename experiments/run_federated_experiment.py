@@ -175,7 +175,7 @@ def run_federated_experiment(
     # Get final results
     final_metrics = server.get_final_metrics()
     best_round, _sel = server.get_selected_round(
-        select_metric='avg_val_f1', report_metrics=('avg_test_acc', 'avg_test_f1')
+        select_metric='avg_val_acc', report_metrics=('avg_test_acc', 'avg_test_f1')
     )
     best_acc, best_f1 = _sel['avg_test_acc'], _sel['avg_test_f1']
     
@@ -265,8 +265,11 @@ def _build_arg_parser():
     p.add_argument("--client-fraction", type=float, default=1.0)
     p.add_argument("--weight-by-samples", action="store_true",
                    help="Weight aggregation by client sample count (default: uniform).")
-    p.add_argument("--local-val-size", type=float, default=0.10)
-    p.add_argument("--local-test-size", type=float, default=0.15)
+    p.add_argument("--local-val-size", type=float, default=0.10,
+                   help="Validation fraction of the global split (shared with centralized "
+                        "val_size; keep equal across runs for a fair comparison).")
+    p.add_argument("--local-test-size", type=float, default=0.15,
+                   help="Test fraction of the global split (shared with centralized test_size).")
 
     # Model
     p.add_argument("--model", type=str, default="spdnet", choices=["spdnet", "eegnet"])
@@ -339,7 +342,7 @@ def main():
         fl_aggregation=args.aggregation, fl_subjects_per_client=args.subjects_per_client,
         fl_rounds=args.rounds, fl_local_epochs=args.local_epochs,
         fl_client_fraction=args.client_fraction, fl_weight_by_samples=args.weight_by_samples,
-        fl_local_val_size=args.local_val_size, fl_local_test_size=args.local_test_size,
+        val_size=args.local_val_size, test_size=args.local_test_size,
         lr_schedule=args.lr_schedule, lr_min=args.lr_min, resample=args.resample,
     )
     run_federated_experiment(config, src, subjects, save_dir,

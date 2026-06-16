@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
 # file: experiments/analyze_covariances.py
 """
-Covariance spectrum analysis for the real MOABB datasets, to calibrate the two
-SPDNet pre-processing knobs:
+Covariance spectrum analysis for the real MOABB datasets, to calibrate the
+SPDNet ReEig floor:
 
-  * cov_scale  -- a global divisor applied to every covariance (CovarianceDataset
-                  divides by it). Brings eigenvalues into a numerically
-                  comfortable range for LogEig/ReEig.
   * epsilon    -- the ReEig eigenvalue floor (lambda -> max(lambda, epsilon)).
                   Should sit just above the noise floor of the spectrum.
 
 For each dataset it estimates covariances exactly as the training pipeline does
-(build_dataset(..., 'covariance')), at scale=1.0, then reports the raw spectrum,
-a recommended power-of-ten cov_scale, the resulting post-scale spectrum, and an
-epsilon-clamping table so you can pick the floor with the clamped fraction in
-view. Nothing is mutated -- recommendations are printed/saved for you to copy
-into the registry (data/registry.py: cov_scale) and the sweep (--epsilons).
+(build_dataset(..., 'covariance')), then reports the raw spectrum, the
+calibration-frame spectrum (trace-normalized by default, matching the model),
+and an epsilon-clamping table so you can pick the floor with the clamped
+fraction in view. Nothing is mutated -- the recommended epsilon is printed/saved
+for you to copy into the sweep (--epsilons).
+
+Numerical scaling is handled entirely by trace-normalization inside SPDNet, so
+there is no covariance scale to tune.
 
 This is a diagnostic; it never trains.
 
@@ -42,7 +42,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 # Lightweight imports only; moabb / data_utils are imported lazily in load_covariances.
-from data.registry import DATASET_CONFIGS, get_subjects, get_cov_scale, get_sampling_rate
+from data.registry import DATASET_CONFIGS, get_subjects, get_sampling_rate
 
 
 class NumpyEncoder(json.JSONEncoder):
@@ -61,13 +61,6 @@ class NumpyEncoder(json.JSONEncoder):
 # --------------------------------------------------------------------------- #
 #  Pure analysis (no moabb) -- unit-testable
 # --------------------------------------------------------------------------- #
-def _pow10(x: float) -> float:
-    """Nearest power of ten to a positive number (1.0 for non-positive)."""
-    if not np.isfinite(x) or x <= 0:
-        return 1.0
-    return float(10.0 ** round(np.log10(x)))
-
-
 def spectrum_stats(eigs: np.ndarray) -> Dict[str, Any]:
     """Summarise an (N, C) array of per-matrix ascending eigenvalues."""
     N, C = eigs.shape
@@ -106,12 +99,6 @@ def epsilon_clamp_table(eigs_scaled: np.ndarray, candidates: List[float]) -> Lis
     return table
 
 
-def recommend_scale(stats: Dict[str, Any], target: str) -> float:
-    """Power-of-ten cov_scale that brings the chosen eigenvalue stat near 1."""
-    ref = stats["max_eig_mean"] if target == "max" else stats["eig_mean"]
-    return _pow10(ref)
-
-
 def _round_1sig(x: float) -> float:
     """Round to 1 significant figure for a clean hyperparameter value."""
     if not np.isfinite(x) or x <= 0:
@@ -141,7 +128,7 @@ def load_covariances(
     shrinkage: float, regularization: float, resample: Optional[float],
     max_samples: Optional[int], seed: int = 0,
 ) -> Dict[str, Any]:
-    """Estimate covariances (scale=1.0) the same way the training pipeline does."""
+    """Estimate covariances the same way the training pipeline does."""
     from data.data_utils import load_moabb_dataset, filter_binary_task, resolve_resample
     from data.datasets import build_dataset
 
@@ -151,8 +138,8 @@ def load_covariances(
     X, y, meta = filter_binary_task(X=X, y=y, meta=meta, task=task,
                                     dataset_name=dataset_name, verbose=False)
     ds = build_dataset(X, y, "covariance", estimator=estimator, shrinkage=shrinkage,
-                       regularization=regularization, scale=1.0)
-    covs = np.asarray(ds.covs, dtype=np.float64)            # (N, C, C), scale=1.0
+                       regularization=regularization)
+    covs = np.asarray(ds.covs, dtype=np.float64)            # (N, C, C)
     if max_samples is not None and covs.shape[0] > max_samples:
         idx = np.random.RandomState(seed).choice(covs.shape[0], max_samples, replace=False)
         covs = covs[idx]
@@ -181,16 +168,16 @@ def analyze_one(dataset_name: str, args) -> Optional[Dict[str, Any]]:
 
     # Calibration frame = the spectrum the model actually feeds ReEig.
     # With trace-normalization each matrix is divided by its trace (eigenvalues
-    # sum to 1), so cov_scale is irrelevant; otherwise we apply the recommended
-    # power-of-ten cov_scale.
+    # sum to 1), which is what ReEig sees and makes epsilon transferable across
+    # datasets. Without trace-normalization the model feeds raw covariances to
+    # ReEig (there is no covariance pre-scaling any more), so epsilon is
+    # calibrated directly on the raw spectrum.
     if args.trace_normalize:
         cal = eigs / eigs.sum(axis=1, keepdims=True)
-        scale = 1.0
         frame = "trace-normalized"
     else:
-        scale = recommend_scale(raw, args.scale_target)
-        cal = eigs / scale
-        frame = f"cov_scale={scale:g}"
+        cal = eigs
+        frame = "raw (no trace-normalization)"
     cal_stats = spectrum_stats(cal)
 
     pct = args.epsilon_clamp_percentile
@@ -206,9 +193,6 @@ def analyze_one(dataset_name: str, args) -> Optional[Dict[str, Any]]:
         "estimator": args.estimator, "regularization": args.regularization,
         "trace_normalize": args.trace_normalize, "calibration_frame": frame,
         "raw_spectrum": raw,
-        "recommended_cov_scale": scale,
-        "cov_scale_needed": (not args.trace_normalize),
-        "current_registry_cov_scale": get_cov_scale(dataset_name, 1.0),
         "calibration_spectrum": cal_stats,
         "epsilon_clamp_percentile": pct,
         "recommended_epsilon": eps,
@@ -229,12 +213,6 @@ def _print_one(r: Dict[str, Any]) -> None:
         print("  [warn] T/C < 4: covariances likely rank-deficient -> consider lwf shrinkage")
     elif r["tc_ratio"] < 10:
         print("  [note] T/C < 10: mild ill-conditioning; lwf shrinkage may help")
-    if r["cov_scale_needed"]:
-        print(f"  recommended cov_scale = {r['recommended_cov_scale']:g}  "
-              f"(registry currently {r['current_registry_cov_scale']:g})")
-    else:
-        print(f"  cov_scale: not needed (trace-normalized; registry "
-              f"{r['current_registry_cov_scale']:g} is ignored by the model)")
     print(f"  calibration frame: {r['calibration_frame']}  "
           f"-> eig mean={cal['eig_mean']:.2e} median={cal['eig_median']:.2e}")
     print(f"  recommended epsilon = {r['recommended_epsilon']:g} "
@@ -251,28 +229,26 @@ def write_outputs(results: List[Dict[str, Any]], output_dir: str, meta: Dict[str
     with open(os.path.join(output_dir, "covariance_analysis.json"), "w") as f:
         json.dump({"meta": meta, "datasets": results}, f, indent=2, cls=NumpyEncoder)
 
-    lines = ["COVARIANCE ANALYSIS — scale & epsilon calibration",
+    lines = ["COVARIANCE ANALYSIS — epsilon calibration",
              f"generated {datetime.now().isoformat()}",
-             f"frame: {'trace-normalized' if meta.get('trace_normalize') else 'cov_scale'};  "
+             f"frame: {'trace-normalized' if meta.get('trace_normalize') else 'raw'};  "
              f"epsilon clamps ~{meta.get('epsilon_clamp_percentile')}% of eigenvalues (ReEig as rectifier)",
-             "=" * 110,
+             "=" * 92,
              f"{'dataset':<20}{'dim':>5}{'T/C':>7}{'SPD%':>7}{'log10cond':>11}"
-             f"{'mean_eig':>12}{'max_eig':>12}{'rec_scale':>11}{'cur_scale':>11}{'rec_eps':>11}",
-             "-" * 110]
+             f"{'mean_eig':>12}{'max_eig':>12}{'rec_eps':>11}",
+             "-" * 92]
     for r in results:
         raw = r["raw_spectrum"]
-        scale_col = f"{r['recommended_cov_scale']:g}" if r["cov_scale_needed"] else "n/a"
         lines.append(
             f"{r['dataset']:<20}{r['n_channels']:>5}{r['tc_ratio']:>7.1f}"
             f"{raw['spd_percentage']:>7.1f}{raw['log10_cond_mean']:>11.1f}"
             f"{raw['eig_mean']:>12.2e}{raw['max_eig_mean']:>12.2e}"
-            f"{scale_col:>11}{r['current_registry_cov_scale']:>11g}"
             f"{r['recommended_epsilon']:>11g}")
-    lines += ["=" * 110,
+    lines += ["=" * 92,
               "Apply: pass the chosen epsilon(s) to spdnet_hparam_sweep.py via --epsilons.",
               "Epsilon is set so ReEig rectifies the bottom ~P% of the spectrum (the frame the",
-              "model feeds ReEig). With trace-normalization cov_scale is not needed and epsilon",
-              "is transferable across datasets; without it, also set cov_scale in data/registry.py.",
+              "model feeds ReEig). With trace-normalization epsilon is transferable across",
+              "datasets (the scale is fixed at trace = 1).",
               "Use the clamp table in covariance_analysis.json to pick a softer/harder floor."]
     report = "\n".join(lines)
     with open(os.path.join(output_dir, "covariance_analysis.txt"), "w") as f:
@@ -283,7 +259,7 @@ def write_outputs(results: List[Dict[str, Any]], output_dir: str, meta: Dict[str
 
 def main():
     p = argparse.ArgumentParser(
-        description="Covariance spectrum analysis -> cov_scale & epsilon calibration",
+        description="Covariance spectrum analysis -> epsilon calibration",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     p.add_argument("--datasets", type=str, nargs="+", default=sorted(DATASET_CONFIGS),
                    choices=sorted(DATASET_CONFIGS), help="Datasets to analyze.")
@@ -301,15 +277,12 @@ def main():
                    help="Target sampling rate (Hz) to analyze at; 0 keeps native. Never "
                         "upsamples. Default 128 matches the training default so the spectrum "
                         "(and epsilon) reflect what the model will actually see.")
-    p.add_argument("--scale-target", type=str, default="mean", choices=["mean", "max"],
-                   help="Bring this eigenvalue stat near 1 when recommending cov_scale "
-                        "(only used without trace-normalization).")
     tn = p.add_mutually_exclusive_group()
     tn.add_argument("--trace-normalize", dest="trace_normalize", action="store_true",
                     help="Calibrate on the trace-normalized spectrum (matches SPDNet "
-                         "trace_normalize=True; cov_scale then irrelevant).")
+                         "trace_normalize=True; epsilon transferable across datasets).")
     tn.add_argument("--no-trace-normalize", dest="trace_normalize", action="store_false",
-                    help="Calibrate on the cov_scale-scaled spectrum instead.")
+                    help="Calibrate on the raw (un-normalized) spectrum instead.")
     p.set_defaults(trace_normalize=True)
     p.add_argument("--epsilon-clamp-percentile", type=float, default=15.0,
                    help="Target ReEig clamp fraction: epsilon = this percentile of the "
@@ -321,7 +294,7 @@ def main():
     args = p.parse_args()
 
     print(f"Analyzing {len(args.datasets)} dataset(s): {args.datasets}  "
-          f"(frame: {'trace-normalized' if args.trace_normalize else 'cov_scale'}, "
+          f"(frame: {'trace-normalized' if args.trace_normalize else 'raw'}, "
           f"epsilon clamp ~{args.epsilon_clamp_percentile:g}%)")
     results = [r for r in (analyze_one(d, args) for d in args.datasets) if r is not None]
     if not results:
@@ -330,7 +303,7 @@ def main():
     meta = {"task": args.task, "estimator": args.estimator, "shrinkage": args.shrinkage,
             "regularization": args.regularization, "resample": args.resample,
             "max_subjects": args.max_subjects, "max_samples": args.max_samples,
-            "scale_target": args.scale_target, "trace_normalize": args.trace_normalize,
+            "trace_normalize": args.trace_normalize,
             "epsilon_clamp_percentile": args.epsilon_clamp_percentile}
     write_outputs(results, args.output_dir, meta)
 

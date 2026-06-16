@@ -396,28 +396,24 @@ class FLServer:
                 )
                 gc.collect()
             
-            # Validation metrics
-            val_metrics = client.validate_local(criterion, verbose=False)
-            
             train_losses.append(train_metrics['train_loss'])
             train_accs.append(train_metrics['train_acc'])
-            val_losses.append(val_metrics['val_loss'])
-            val_accs.append(val_metrics['val_acc'])
-            val_f1s.append(val_metrics.get('val_f1_macro', 0.0))
             
             if verbose:
                 print(f"  [Client {client.client_id}] Train: loss={train_metrics['train_loss']:.4f}, "
-                      f"acc={train_metrics['train_acc']:.4f} | "
-                      f"Val: loss={val_metrics['val_loss']:.4f}, acc={val_metrics['val_acc']:.4f}")
+                      f"acc={train_metrics['train_acc']:.4f}")
         
         # 4. Aggregate updates
-        # Paper-faithful RFedProj/RFedRL use uniform 1/k weights; FedAvg keeps
-        # sample-size weights unless fl_weight_by_samples=True.
-        if (self.aggregation_strategy in ('projavg', 'rlavg')
-                and not getattr(self.config, 'fl_weight_by_samples', False)):
-            agg_weights = [1.0] * len(client_state_dicts)
-        else:
+        # Single global weighting switch, applied IDENTICALLY to all three
+        # aggregation strategies so the comparison isolates the aggregation
+        # geometry (extrinsic average / projavg / rlavg) rather than the
+        # weighting scheme:
+        #   fl_weight_by_samples=False -> uniform 1/k for ALL strategies
+        #   fl_weight_by_samples=True  -> sample-size weights for ALL strategies
+        if getattr(self.config, 'fl_weight_by_samples', False):
             agg_weights = client_weights
+        else:
+            agg_weights = [1.0] * len(client_state_dicts)
         aggregated_state = self.aggregate_updates(
             client_state_dicts,
             client_stiefel_matrices,
@@ -451,12 +447,22 @@ class FLServer:
         per_client_test_f1 = []
         
         for client in clients:  # Evaluate on ALL clients, not just participating
+            # Validation + test of the SAME aggregated global model (global shared
+            # weights + each client's local BN). Selection uses avg_val_acc from
+            # this pass, so the selected model is exactly the one we report on test.
+            val_metrics = client.validate_global_model(
+                self.global_state_dict, criterion, use_global_bn=False
+            )
             test_metrics = client.evaluate_global_model(
                 self.global_state_dict,
                 criterion,
                 use_global_bn=False  # BN is always local (FedBN)
             )
-            
+
+            val_losses.append(val_metrics['val_loss'])
+            val_accs.append(val_metrics['val_acc'])
+            val_f1s.append(val_metrics['val_f1_macro'])
+
             test_losses.append(test_metrics['test_loss'])
             test_accs.append(test_metrics['test_acc'])
             test_f1s.append(test_metrics['test_f1_macro'])
@@ -536,7 +542,7 @@ class FLServer:
         
         return round_metrics
     
-    def get_selected_round(self, select_metric: str = 'avg_val_f1',
+    def get_selected_round(self, select_metric: str = 'avg_val_acc',
                            report_metrics=('avg_test_acc', 'avg_test_f1')):
         """Pick the round by a VALIDATION metric; report that round's test metrics.
 
@@ -694,8 +700,11 @@ def create_fl_clients_by_subject(
         print(f"[Data Loading] Total loaded: {X_all.shape[0]} samples")
     
     # Create ONE global split (same as centralized)
-    val_size = getattr(config, 'fl_local_val_size', 0.1)
-    test_size = getattr(config, 'fl_local_test_size', 0.15)
+    # Use the SAME split-size fields as centralized (utils.config: val_size /
+    # test_size) so the FL global split is identical to the centralized split
+    # for a given data_split_seed — this is what makes the comparison fair.
+    val_size = getattr(config, 'val_size', 0.1)
+    test_size = getattr(config, 'test_size', 0.15)
     data_split_seed = getattr(config, 'data_split_seed', 42)
     
     if verbose:

@@ -9,7 +9,8 @@ biases the headline numbers upward).
 
 This module defines one policy — best = argmax of a validation metric — used by
 both the centralized loop and the federated server.  Default metric is
-validation macro-F1, matching the headline test metric reported in the paper.
+validation accuracy.  (Macro-F1 is still computed and reported as a test metric,
+but it never drives model selection.)
 
 `SELECTION_METRIC` is the validation key; `select_best` works on either:
   * an epoch history dict of lists (centralized), or
@@ -27,8 +28,8 @@ __all__ = [
     "select_best",
 ]
 
-# Centralized loops typically log 'val_f1'; the FL server logs 'avg_val_f1'.
-SELECTION_METRIC = "val_f1"
+# Centralized loops log 'val_acc'; the FL server logs 'avg_val_acc'.
+SELECTION_METRIC = "val_acc"
 
 
 def is_loss_metric(metric: str) -> bool:

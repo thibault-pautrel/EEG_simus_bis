@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from data.data_utils import load_moabb_dataset, create_splits, filter_binary_task, resolve_resample
 from data.datasets import build_dataset, make_loader
-from data.registry import get_sampling_rate, get_cov_scale, is_known_dataset
+from data.registry import get_sampling_rate, is_known_dataset
 from models.eegnet import create_eegnet
 from models.spdnet import create_spdnet
 from training.train_loop import train_model
@@ -187,7 +187,7 @@ def run_centralized_experiment(
     """
     # Setup
     os.makedirs(save_dir, exist_ok=True)
-    set_seed(config.seed)
+    set_seed(config.seed, deterministic=getattr(config, 'deterministic', True))
     log_environment(save_dir)
     
     # Save config
@@ -221,13 +221,11 @@ def run_centralized_experiment(
     # Create datasets via the unified factory (raw | covariance | spd)
     is_spdnet = config.model_type.lower() == 'spdnet'
     kind = config.data_type.lower()
-    cov_scale = get_cov_scale(dataset_name, 1.0) if synthetic_dataset is None else 1.0
     ds_kwargs = dict(
         normalization_type=config.normalization_type,
         estimator=config.cov_estimator,
         shrinkage=config.cov_shrinkage,
         regularization=getattr(config, 'cov_regularization', None),
-        scale=cov_scale,
     )
     train_dataset = build_dataset(split_data['train'][0], split_data['train'][1], kind, **ds_kwargs)
     val_dataset   = build_dataset(split_data['val'][0],   split_data['val'][1],   kind, **ds_kwargs)

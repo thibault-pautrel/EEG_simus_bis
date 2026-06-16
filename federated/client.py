@@ -30,7 +30,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from data.data_utils import load_moabb_dataset, create_splits, filter_binary_task
 from data.datasets import build_dataset, make_loader
-from data.registry import get_sampling_rate, get_cov_scale
+from data.registry import get_sampling_rate
 from training.evaluation import Evaluator
 
 
@@ -125,7 +125,6 @@ class FLClient:
             estimator=getattr(self.config, 'cov_estimator', 'scm'),
             shrinkage=getattr(self.config, 'cov_shrinkage', 0.0),
             regularization=getattr(self.config, 'cov_regularization', None),
-            scale=get_cov_scale(self.dataset_name, 1.0),
         )
         train_dataset = build_dataset(X_train, y_train, kind, **ds_kwargs)
         val_dataset   = build_dataset(X_val,   y_val,   kind, **ds_kwargs)
@@ -508,4 +507,64 @@ class FLClient:
             'n_test_samples':  total,
             'predictions':     all_preds,
             'labels':          all_labels
+        }
+
+    def validate_global_model(
+        self,
+        global_state_dict: Dict[str, torch.Tensor],
+        criterion: nn.Module,
+        use_global_bn: Optional[bool] = None
+    ) -> Dict[str, float]:
+        """
+        Validate the AGGREGATED global model on this client's validation set.
+
+        Identical selective-load semantics to evaluate_global_model (local BN and
+        local-FC are preserved), but run on the val set. The server uses this for
+        round selection so that the model being SELECTED (global shared weights +
+        local BN) is the same model whose TEST metrics are reported — unlike
+        validate_local, which measures the pre-aggregation locally-trained model.
+        """
+        if self.local_model is None or self.val_loader is None:
+            raise RuntimeError("Model or data not prepared")
+
+        use_global_bn = use_global_bn if use_global_bn is not None else (not self.use_fedbn)
+
+        skip = self._build_skip_set()
+        if not use_global_bn and not self._bn_param_names:
+            bn_suffixes = ('running_mean', 'running_var', 'num_batches_tracked',
+                           '.weight', '.bias')
+            skip |= {
+                k for k in global_state_dict
+                if any(k.endswith(s) and 'batchnorm' in k.lower()
+                       for s in bn_suffixes)
+            }
+
+        self._selective_load(global_state_dict, skip)
+        self.local_model.eval()
+
+        total_loss = 0.0
+        correct = 0
+        total = 0
+        all_preds, all_labels = [], []
+
+        with torch.no_grad():
+            for inputs, labels in self.val_loader:
+                inputs = inputs.to(self.device, non_blocking=True)
+                labels = labels.to(self.device, non_blocking=True)
+                outputs = self.local_model(inputs)
+                loss = criterion(outputs, labels)
+                _, predicted = outputs.max(1)
+                batch_size = labels.size(0)
+                correct += predicted.eq(labels).sum().item()
+                total += batch_size
+                total_loss += loss.item() * batch_size
+                all_preds.extend(predicted.cpu().numpy())
+                all_labels.extend(labels.cpu().numpy())
+
+        from sklearn.metrics import f1_score
+        val_f1 = f1_score(all_labels, all_preds, average='macro', zero_division=0) if total else 0.0
+        return {
+            'val_loss': total_loss / total if total > 0 else 0,
+            'val_acc':  correct / total if total > 0 else 0,
+            'val_f1_macro': val_f1,
         }

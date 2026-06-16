@@ -77,8 +77,10 @@ class FLConfig(ExperimentConfig):
     # 'rlavg'  : retraction at W_t of the averaged tangent — RFedRL (SPDNet only).
     fl_aggregation: Literal['fedavg', 'projavg', 'rlavg'] = 'fedavg'
 
-    # RFedProj/RFedRL weighting: False = uniform 1/k (paper-faithful);
-    # True = sample-size weights. FedAvg always uses sample-size weights.
+    # Aggregation weighting, applied IDENTICALLY to fedavg / projavg / rlavg so
+    # the comparison isolates the aggregation geometry, not the weighting:
+    #   False -> uniform 1/k for ALL strategies (default; clean ablation)
+    #   True  -> sample-size weights for ALL strategies (standard FedAvg-style)
     fl_weight_by_samples: bool = False
 
     # NOTE: BatchNorm parameters/buffers are never aggregated under any strategy;
@@ -88,11 +90,12 @@ class FLConfig(ExperimentConfig):
 
     # Client participation (for partial participation scenarios)
     fl_client_fraction: float = 1.0  # Fraction of clients participating each round
-    
-    # Local data split (within each client)
-    fl_local_val_size: float = 0.10  # Validation size for each client
-    fl_local_test_size: float = 0.15  # Test size for each client
-    
+
+    # NOTE: train/val/test split sizes are taken from the base ExperimentConfig
+    # fields `val_size` / `test_size` (NOT FL-specific knobs) so the federated
+    # global split is identical to the centralized split for the same
+    # data_split_seed. This guarantees a fair centralized-vs-federated comparison.
+
     def __post_init__(self):
         """Validate FL-specific parameters after initialization."""
         super().__post_init__()
@@ -160,7 +163,8 @@ class FLConfig(ExperimentConfig):
         print(f"  Client fraction: {self.fl_client_fraction}")
         print(f"  Aggregation strategy: {self.fl_aggregation}")
         print(f"  BatchNorm: local to each client (FedBN, never aggregated)")
-        print(f"  Local val/test split: {self.fl_local_val_size}/{self.fl_local_test_size}")
+        print(f"  Train/val/test split: {1 - self.val_size - self.test_size:.2f}/"
+              f"{self.val_size}/{self.test_size} (shared with centralized)")
         print("-"*70)
 
 
