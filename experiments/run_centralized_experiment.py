@@ -26,7 +26,7 @@ import json
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from data.data_utils import load_moabb_dataset, create_splits, filter_binary_task, resolve_resample
-from data.datasets import build_dataset, make_loader
+from data.datasets import build_dataset
 from data.registry import get_sampling_rate, is_known_dataset
 from models.eegnet import create_eegnet
 from models.spdnet import create_spdnet
@@ -99,7 +99,7 @@ def prepare_centralized_data(
     )
     
     # Create train/val/test splits
-    # Use 'random' for centralized training (all subjects combined) to get standard 70/15/15 split
+    # Use 'random' for centralized training (all subjects combined) to get standard 75/10/15 split
     # Use 'session' only for single-subject experiments where temporal structure matters
     split_type = getattr(config, 'split_type', 'random') if config else 'random'
     val_size = getattr(config, 'val_size', 0.1) if config else 0.1

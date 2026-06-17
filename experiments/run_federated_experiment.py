@@ -175,9 +175,9 @@ def run_federated_experiment(
     # Get final results
     final_metrics = server.get_final_metrics()
     best_round, _sel = server.get_selected_round(
-        select_metric='avg_val_acc', report_metrics=('avg_test_acc', 'avg_test_f1')
+        select_metric='avg_val_acc', report_metrics=('global_test_acc', 'avg_test_f1')
     )
-    best_acc, best_f1 = _sel['avg_test_acc'], _sel['avg_test_f1']
+    best_acc, best_f1 = _sel['global_test_acc'], _sel['avg_test_f1']
     
     # Save global model
     model_path = os.path.join(save_dir, 'global_model_final.pt')
@@ -230,7 +230,7 @@ def run_federated_experiment(
         print(f"Best Round: {best_round}")
         print(f"Best Test Accuracy: {best_acc:.4f}")
         print(f"Best Test F1 (macro): {best_f1:.4f}")
-        print(f"Final Test Accuracy: {final_metrics.get('avg_test_acc', 0):.4f}")
+        print(f"Final Test Accuracy: {final_metrics.get('global_test_acc', 0):.4f}")
         print(f"Final Test F1: {final_metrics.get('avg_test_f1', 0):.4f}")
         print(f"Results saved to: {save_dir}")
         print(f"{'='*70}\n")

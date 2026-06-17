@@ -8,6 +8,16 @@ Changes:
 2. Explicit cleanup of client_state_dicts and client_models after use
 3. torch.cuda.empty_cache() calls to prevent GPU memory fragmentation
 
+METRIC FIX (test accuracy estimator):
+- The PRIMARY reported test accuracy is now `global_test_acc`, a sample-pooled
+  accuracy (correct/total over the union of all clients' test predictions).
+  This matches the centralized estimator AND matches `global_test_f1`, which is
+  already computed on the pooled predictions.
+- The previous client-uniform mean (`avg_test_acc` = mean over clients of each
+  client's accuracy) is retained as a SECONDARY pFL-style statistic. It weights
+  every client equally regardless of test-set size, so it is NOT directly
+  comparable to centralized accuracy when clients have unequal test sizes.
+
 Coordinates federated training by:
 1. Initializing and broadcasting global model
 2. Collecting client updates each round
@@ -130,9 +140,9 @@ def compute_round_lr(
 class FLServer:
     """
     Federated Learning Server.
-    
+
     Manages the global model and coordinates with clients for federated training.
-    
+
     Aggregation Strategies:
         - 'fedavg': Extrinsic Euclidean average of all (non-BN) parameters, with
                     NO Stiefel projection. For SPDNet the averaged BiMap weight
@@ -156,7 +166,7 @@ class FLServer:
         round_history: Dictionary tracking metrics per round
         aggregation_strategy: One of 'fedavg', 'projavg', 'rlavg'
     """
-    
+
     def __init__(
         self,
         global_model: nn.Module,
@@ -166,10 +176,10 @@ class FLServer:
         self.global_model = copy.deepcopy(global_model)
         self.global_model.to(device)
         self.global_state_dict = copy.deepcopy(self.global_model.state_dict())
-        
+
         self.config = config
         self.device = device
-        
+
         # Identify aggregation strategy
         self.aggregation_strategy = getattr(config, 'fl_aggregation', 'fedavg').lower()
         self.is_spdnet = config.model_type.lower() == 'spdnet'
@@ -196,8 +206,14 @@ class FLServer:
                 print(f"[Server] ProjAvg: uf( average of BiMap weights )  [RFedProj]")
             elif self.aggregation_strategy == 'rlavg':
                 print(f"[Server] RLAvg: retraction at W_t of averaged tangent  [RFedRL]")
-        
-        # Training history
+
+        # Training history.
+        # Test-accuracy keys:
+        #   'global_test_acc' — PRIMARY. Sample-pooled accuracy over all clients'
+        #                       test predictions; matches centralized + pooled F1.
+        #   'avg_test_acc'    — SECONDARY. Client-uniform mean of per-client
+        #                       accuracies (pFL-style; not comparable to
+        #                       centralized when client test sizes differ).
         self.round_history = {
             'round': [],
             'current_lr': [],           # effective lr used this round (after decay)
@@ -212,7 +228,8 @@ class FLServer:
             'std_val_acc': [],
             'std_val_f1': [],
             'avg_test_loss': [],
-            'avg_test_acc': [],
+            'avg_test_acc': [],          # client-uniform mean (secondary; pFL-style)
+            'global_test_acc': [],       # sample-pooled accuracy (PRIMARY; matches centralized)
             'avg_test_f1': [],
             'std_test_loss': [],
             'std_test_acc': [],
@@ -220,16 +237,16 @@ class FLServer:
             'per_client_test_acc': [],
             'per_client_test_f1': []
         }
-    
+
     def get_global_state(self) -> Dict[str, torch.Tensor]:
         """Get current global model state dictionary."""
         return copy.deepcopy(self.global_state_dict)
-    
+
     def broadcast_global_model(self, clients: List[FLClient]):
         """Broadcast global model to all clients."""
         for client in clients:
             client.receive_global_model(self.global_state_dict)
-    
+
     def aggregate_updates(
         self,
         client_state_dicts: List[Dict[str, torch.Tensor]],
@@ -279,19 +296,19 @@ class FLServer:
 
         else:
             raise ValueError(f"Unknown aggregation strategy: {self.aggregation_strategy}")
-    
+
     def update_global_model(self, aggregated_state: Dict[str, torch.Tensor]):
         """Update global model with aggregated state (FedBN: preserve server BN)."""
         # Get current state to preserve BN parameters not in aggregated_state
         current_state = self.global_model.state_dict()
-        
+
         # Update only keys present in aggregated state
         for key in aggregated_state:
             current_state[key] = copy.deepcopy(aggregated_state[key])
-        
+
         self.global_state_dict = current_state
         self.global_model.load_state_dict(self.global_state_dict)
-        
+
     def run_round(
         self,
         round_num: int,
@@ -301,9 +318,9 @@ class FLServer:
     ) -> Dict[str, float]:
         """
         Execute one round of federated training.
-        
+
         FIXED VERSION: Includes explicit memory cleanup to prevent corruption.
-        
+
         Steps:
         1. Broadcast global model to participating clients
         2. Each client performs local training
@@ -312,13 +329,13 @@ class FLServer:
         5. Clean up intermediate data (FIXED)
         6. Update global model
         7. Evaluate on client test sets
-        
+
         Args:
             round_num: Current round number
             clients: List of FL clients
             criterion: Loss function
             verbose: Whether to print progress
-            
+
         Returns:
             Dictionary of round metrics
         """
@@ -326,11 +343,11 @@ class FLServer:
             print(f"\n{'='*70}")
             print(f"ROUND {round_num}/{self.config.fl_rounds}")
             print(f"{'='*70}")
-        
+
         # Select participating clients (for partial participation)
         client_fraction = getattr(self.config, 'fl_client_fraction', 1.0)
         n_participating = max(1, int(len(clients) * client_fraction))
-        
+
         if n_participating < len(clients):
             participating_indices = np.random.choice(
                 len(clients), n_participating, replace=False
@@ -340,17 +357,17 @@ class FLServer:
                 print(f"[Round {round_num}] Participating clients: {participating_indices.tolist()}")
         else:
             participating_clients = clients
-        
+
         # 1. Broadcast global model
         self.broadcast_global_model(participating_clients)
-        
+
         # 2 & 3. Local training and collecting updates
         client_state_dicts = []
-        # FIX FOR 106+ CLIENTS: Extract Stiefel matrices immediately instead of 
+        # FIX FOR 106+ CLIENTS: Extract Stiefel matrices immediately instead of
         # storing full model copies. This prevents 'none_dealloc' memory corruption.
         client_stiefel_matrices = [] if self.needs_model_access else None
         client_weights = []
-        
+
         train_losses = []
         train_accs = []
         val_losses = []
@@ -372,7 +389,7 @@ class FLServer:
             schedule=_schedule,
             lr_min=_lr_min,
         )
-        
+
         for client in participating_clients:
             # Local training
             state_dict, train_metrics = client.train_local(
@@ -383,11 +400,11 @@ class FLServer:
                 apply_constraints=True,
                 verbose=False
             )
-            
+
             # Collect state dict (already a copy from train_local)
             client_state_dicts.append(state_dict)
             client_weights.append(client.n_samples)
-            
+
             # Extract BiMap weights immediately rather than retaining full client
             # models (keeps memory bounded with many clients).
             if self.needs_model_access:
@@ -395,14 +412,14 @@ class FLServer:
                     extract_stiefel_matrices_from_model(client.local_model)
                 )
                 gc.collect()
-            
+
             train_losses.append(train_metrics['train_loss'])
             train_accs.append(train_metrics['train_acc'])
-            
+
             if verbose:
                 print(f"  [Client {client.client_id}] Train: loss={train_metrics['train_loss']:.4f}, "
                       f"acc={train_metrics['train_acc']:.4f}")
-        
+
         # 4. Aggregate updates
         # Single global weighting switch, applied IDENTICALLY to all three
         # aggregation strategies so the comparison isolates the aggregation
@@ -419,7 +436,7 @@ class FLServer:
             client_stiefel_matrices,
             agg_weights
         )
-        
+
         # FIXED: Explicit cleanup to prevent memory corruption
         # This is critical for long-running experiments with many clients
         del client_state_dicts
@@ -429,14 +446,14 @@ class FLServer:
         gc.collect()
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-        
+
         # 5. Update global model
         self.update_global_model(aggregated_state)
-        
+
         # FIXED: Clean up aggregated state after updating
         del aggregated_state
         gc.collect()
-        
+
         # 6. Evaluate global model on all clients' test sets
         test_losses = []
         test_accs = []
@@ -445,7 +462,7 @@ class FLServer:
         all_labels = []
         per_client_test_acc = []
         per_client_test_f1 = []
-        
+
         for client in clients:  # Evaluate on ALL clients, not just participating
             # Validation + test of the SAME aggregated global model (global shared
             # weights + each client's local BN). Selection uses avg_val_acc from
@@ -468,33 +485,46 @@ class FLServer:
             test_f1s.append(test_metrics['test_f1_macro'])
             per_client_test_acc.append(test_metrics['test_acc'])
             per_client_test_f1.append(test_metrics['test_f1_macro'])
-            
+
             all_preds.extend(test_metrics['predictions'])
             all_labels.extend(test_metrics['labels'])
-        
-        # Compute global F1 from all predictions
-        from sklearn.metrics import f1_score
+
+        # ------------------------------------------------------------------ #
+        # Pooled (sample-weighted) test metrics over ALL clients' predictions.
+        #
+        # These are the estimators that match centralized training (correct /
+        # total over the pooled test set) and match each other (accuracy and
+        # macro-F1 computed on the SAME pooled population). They are the values
+        # to report and to use for round selection / paper tables.
+        #
+        # `avg_test_acc` below is a client-UNIFORM mean (each client weighted
+        # 1/k regardless of test size); it is kept only as a secondary pFL-style
+        # statistic and is NOT comparable to centralized accuracy when client
+        # test sizes differ.
+        # ------------------------------------------------------------------ #
+        from sklearn.metrics import f1_score, accuracy_score
         global_test_f1 = f1_score(all_labels, all_preds, average='macro', zero_division=0)
-        
+        global_test_acc = accuracy_score(all_labels, all_preds)
+
         # Compute aggregated metrics
         avg_train_loss = np.mean(train_losses)
         avg_train_acc = np.mean(train_accs)
         std_train_loss = np.std(train_losses)
         std_train_acc = np.std(train_accs)
-        
+
         avg_val_loss = np.mean(val_losses)
         avg_val_acc = np.mean(val_accs)
         avg_val_f1 = float(np.mean(val_f1s))
         std_val_loss = np.std(val_losses)
         std_val_acc = np.std(val_accs)
         std_val_f1 = float(np.std(val_f1s))
-        
+
         avg_test_loss = np.mean(test_losses)
-        avg_test_acc = np.mean(test_accs)
+        avg_test_acc = np.mean(test_accs)        # client-uniform mean (secondary)
         std_test_loss = np.std(test_losses)
         std_test_acc = np.std(test_accs)
         std_test_f1 = np.std(test_f1s)
-        
+
         # Update history
         self.round_history['round'].append(round_num)
         self.round_history['current_lr'].append(current_lr)
@@ -509,14 +539,15 @@ class FLServer:
         self.round_history['std_val_acc'].append(std_val_acc)
         self.round_history['std_val_f1'].append(std_val_f1)
         self.round_history['avg_test_loss'].append(avg_test_loss)
-        self.round_history['avg_test_acc'].append(avg_test_acc)
+        self.round_history['avg_test_acc'].append(avg_test_acc)          # client-mean (secondary)
+        self.round_history['global_test_acc'].append(global_test_acc)    # pooled (primary)
         self.round_history['avg_test_f1'].append(global_test_f1)
         self.round_history['std_test_loss'].append(std_test_loss)
         self.round_history['std_test_acc'].append(std_test_acc)
         self.round_history['std_test_f1'].append(std_test_f1)
         self.round_history['per_client_test_acc'].append(per_client_test_acc)
         self.round_history['per_client_test_f1'].append(per_client_test_f1)
-        
+
         round_metrics = {
             'round': round_num,
             'avg_train_loss': avg_train_loss,
@@ -527,27 +558,30 @@ class FLServer:
             'avg_val_f1': avg_val_f1,
             'std_val_acc': std_val_acc,
             'avg_test_loss': avg_test_loss,
-            'avg_test_acc': avg_test_acc,
-            'avg_test_f1': global_test_f1,  # Global F1, not weighted avg
+            'avg_test_acc': avg_test_acc,            # client-mean (secondary)
+            'global_test_acc': global_test_acc,      # pooled, matches centralized (primary)
+            'avg_test_f1': global_test_f1,           # macro-F1 over pooled preds
             'std_test_acc': std_test_acc,
             'std_test_f1': std_test_f1
         }
-        
+
         if verbose:
             print(f"\n[Round {round_num}] Results:")
             print(f"         Avg Train Loss: {avg_train_loss:.4f}, Acc: {avg_train_acc:.4f} ± {std_train_acc:.4f}")
             print(f"         Avg Val Loss: {avg_val_loss:.4f}, Acc: {avg_val_acc:.4f} ± {std_val_acc:.4f}")
-            print(f"         Avg Test Loss: {avg_test_loss:.4f}, Acc: {avg_test_acc:.4f} ± {std_test_acc:.4f}, "
-                  f"F1 (global): {global_test_f1:.4f}")
-        
+            print(f"         Test (pooled): Acc {global_test_acc:.4f}, F1 {global_test_f1:.4f}  |  "
+                  f"per-client Acc {avg_test_acc:.4f} ± {std_test_acc:.4f}")
+
         return round_metrics
-    
+
     def get_selected_round(self, select_metric: str = 'avg_val_acc',
-                           report_metrics=('avg_test_acc', 'avg_test_f1')):
+                           report_metrics=('global_test_acc', 'avg_test_f1')):
         """Pick the round by a VALIDATION metric; report that round's test metrics.
 
-        Avoids selecting on the test set. Falls back to selecting on the first
-        reported metric if `select_metric` was never logged.
+        Avoids selecting on the test set. The default reported test accuracy is
+        the sample-pooled 'global_test_acc' (comparable to centralized). Falls
+        back to selecting on the first reported metric if `select_metric` was
+        never logged.
         """
         from training.selection import select_best
         try:
@@ -556,17 +590,17 @@ class FLServer:
             pos, _ = select_best(self.round_history, report_metrics[0])
         rnd = self.round_history['round'][pos]
         return rnd, {m: self.round_history[m][pos] for m in report_metrics}
-    
+
     def get_final_metrics(self) -> Dict[str, float]:
         """Get metrics from the final round."""
         if len(self.round_history['round']) == 0:
             return {}
-        
+
         return {
             key: values[-1]
             for key, values in self.round_history.items()
         }
-    
+
     def save_global_model(self, path: str):
         """Save global model state."""
         torch.save({
@@ -575,16 +609,16 @@ class FLServer:
             'config_hash': getattr(self.config, 'config_hash', None)
         }, path)
         print(f"[Server] Global model saved to: {path}")
-    
+
     def load_global_model(self, path: str):
         """Load global model state."""
         checkpoint = torch.load(path, map_location=self.device)
         self.global_state_dict = checkpoint['model_state_dict']
         self.global_model.load_state_dict(self.global_state_dict)
-        
+
         if 'round_history' in checkpoint:
             self.round_history = checkpoint['round_history']
-        
+
         print(f"[Server] Global model loaded from: {path}")
 
 
@@ -637,13 +671,13 @@ def create_fl_clients_by_subject(
 ) -> List[FLClient]:
     """
     Create FL clients by grouping subjects (non-IID partitioning).
-    
+
     Each client gets data from specific subjects, creating natural
     heterogeneity due to inter-subject variability in EEG signals.
-    
+
     Uses the SAME global train/val/test split as centralized training,
     then distributes samples to clients based on subject membership.
-    
+
     Args:
         dataset_name: MOABB dataset name
         all_subjects: List of all subject IDs
@@ -651,27 +685,27 @@ def create_fl_clients_by_subject(
         config: FLConfig with experiment parameters
         device: Torch device
         verbose: Whether to print progress
-        
+
     Returns:
         List of FLClient instances
     """
     from federated.fl_config import create_client_subject_mapping
     from sklearn.model_selection import train_test_split
-    
+
     # Create client-subject mapping
     client_subjects = create_client_subject_mapping(all_subjects, subjects_per_client)
-    
+
     if verbose:
         print(f"\n{'='*70}")
         print(f"Creating {len(client_subjects)} FL clients (subject mode - non-IID)")
         print(f"{'='*70}")
         for i, subjects in enumerate(client_subjects):
             print(f"  Client {i}: subjects {subjects}")
-    
+
     # Load ALL data once
     if verbose:
         print(f"\n[Data Loading] Loading all subjects at once...")
-    
+
     native_sfreq = DATASET_SAMPLING_RATES[dataset_name]
     from data.data_utils import resolve_resample
     target_sfreq = resolve_resample(getattr(config, 'resample', None), native_sfreq)
@@ -686,7 +720,7 @@ def create_fl_clients_by_subject(
         fmax=32.0,
         verbose=verbose
     )
-    
+
     # Filter for task
     task = getattr(config, 'task', 'all_classes')
     X_all, y_all, meta_all = filter_binary_task(
@@ -695,10 +729,10 @@ def create_fl_clients_by_subject(
         dataset_name=dataset_name,
         verbose=verbose
     )
-    
+
     if verbose:
         print(f"[Data Loading] Total loaded: {X_all.shape[0]} samples")
-    
+
     # Create ONE global split (same as centralized)
     # Use the SAME split-size fields as centralized (utils.config: val_size /
     # test_size) so the FL global split is identical to the centralized split
@@ -706,64 +740,64 @@ def create_fl_clients_by_subject(
     val_size = getattr(config, 'val_size', 0.1)
     test_size = getattr(config, 'test_size', 0.15)
     data_split_seed = getattr(config, 'data_split_seed', 42)
-    
+
     if verbose:
         print(f"\n[Data Split] Creating GLOBAL split with seed={data_split_seed}")
         print(f"[Data Split] This matches centralized training split!")
-    
+
     indices = np.arange(len(y_all))
-    
+
     train_val_idx, test_idx = train_test_split(
         indices,
         test_size=test_size,
         random_state=data_split_seed,
         stratify=y_all
     )
-    
+
     train_idx, val_idx = train_test_split(
         train_val_idx,
         test_size=val_size / (1 - test_size),
         random_state=data_split_seed,
         stratify=y_all[train_val_idx]
     )
-    
+
     train_idx_set = set(train_idx)
     val_idx_set = set(val_idx)
     test_idx_set = set(test_idx)
-    
+
     if verbose:
         print(f"[Global Split] train={len(train_idx)}, val={len(val_idx)}, test={len(test_idx)}")
         print(f"[Global Split] Distributing to {len(client_subjects)} clients by subject...")
-    
+
     meta_all_reset = meta_all.reset_index(drop=True)
-    
+
     # Determine FedBN mode from config
     use_fedbn = True  # BN always kept local (FedBN); never aggregated
     # Personalized classifier head: when True, the FC head stays strictly local
     # (never aggregated); only BiMap/conv weights are communicated.
     use_local_fc = bool(getattr(config, 'fl_local_fc', False))
-    
+
     # Distribute split data to clients by subject
     clients = []
     for client_id, subjects in enumerate(client_subjects):
         client_mask = meta_all_reset['subject'].isin(subjects)
         client_indices = meta_all_reset[client_mask].index.tolist()
-        
+
         client_train_idx = [i for i in client_indices if i in train_idx_set]
         client_val_idx = [i for i in client_indices if i in val_idx_set]
         client_test_idx = [i for i in client_indices if i in test_idx_set]
-        
+
         X_train = X_all[client_train_idx]
         y_train = y_all[client_train_idx]
         X_val = X_all[client_val_idx]
         y_val = y_all[client_val_idx]
         X_test = X_all[client_test_idx]
         y_test = y_all[client_test_idx]
-        
+
         if verbose:
             print(f"[Client {client_id}] Subjects {subjects}: "
                   f"train={len(y_train)}, val={len(y_val)}, test={len(y_test)}")
-        
+
         client = FLClient(
             client_id=client_id,
             subjects=subjects,
@@ -773,15 +807,15 @@ def create_fl_clients_by_subject(
             use_fedbn=use_fedbn,
             use_local_fc=use_local_fc
         )
-        
+
         client.prepare_data_from_splits(
             X_train, y_train,
-            X_val, y_val, 
+            X_val, y_val,
             X_test, y_test,
             verbose=False
         )
         clients.append(client)
-    
+
     if verbose:
         total_train = sum(c.n_samples for c in clients)
         total_test = sum(len(c.test_loader.dataset) for c in clients)
@@ -791,7 +825,7 @@ def create_fl_clients_by_subject(
         print(f"Total test samples: {total_test} (matches centralized)")
         print(f"FedBN mode: {use_fedbn}")
         print(f"{'='*70}")
-    
+
     return clients
 
 
