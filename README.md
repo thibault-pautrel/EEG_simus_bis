@@ -114,8 +114,8 @@ source venv/bin/activate
 pip install --upgrade pip wheel setuptools
 
 # 2. GPU PyTorch FIRST, from the CUDA 12.8 index
-pip install torch==2.8.0+cu128 torchvision==0.23.0+cu128 torchaudio==2.8.0+cu128 \
-    --index-url https://download.pytorch.org/whl/cu128
+pip install torch==2.4.1+cu121 torchvision==0.19.1+cu121 torchaudio==2.4.1+cu121 \
+    --index-url https://download.pytorch.org/whl/cu121
 
 # 3. the rest of the scientific stack (torch already satisfied)
 pip install -r requirements.txt

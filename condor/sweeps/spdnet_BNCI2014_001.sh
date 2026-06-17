@@ -1,0 +1,22 @@
+#!/bin/bash
+set -e
+cd /uds_data/listic/thibaultp/EEG_simus_bis
+source /uds_data/listic/thibaultp/EEG_simus_bis/venv/bin/activate
+export MNE_DATA=/uds_data/listic/thibaultp/mne_data
+export MNE_DATASETS_BNCI_PATH=/uds_data/listic/thibaultp/mne_data
+export TMPDIR=/uds_data/listic/thibaultp/tmp
+export PYTHONUNBUFFERED=1
+echo "== host =="; hostname; nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader
+OUT=/uds_data/listic/thibaultp/EEG_simus_bis/sweeps/spdnet/BNCI2014_001
+mkdir -p "$OUT"
+python experiments/spdnet_hparam_sweep.py \
+  --dataset BNCI2014_001 \
+  --subjects 1 2 3 4 5 \
+  --hidden-dims 8 12 16 22 \
+  --batch-sizes 16 32 64 \
+  --epsilons 8e-6 8e-5 8e-4 \
+  --seeds 42 7 123 \
+  --epochs 300 \
+  --resample 128 \
+  --output-dir "$OUT" 2>&1 | tee "$OUT/sweep.log"
+echo "== SPDNet BNCI2014_001 DONE =="
