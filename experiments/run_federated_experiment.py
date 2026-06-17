@@ -263,6 +263,9 @@ def _build_arg_parser():
     p.add_argument("--rounds", type=int, default=50)
     p.add_argument("--local-epochs", type=int, default=6)
     p.add_argument("--client-fraction", type=float, default=1.0)
+    p.add_argument("--local-fc", dest="local_fc", action="store_true",
+                   help="Keep the classifier head strictly local (personalized pFL); "
+                        "only BiMap/conv weights are aggregated. Default: aggregate the head.")
     p.add_argument("--weight-by-samples", action="store_true",
                    help="Weight aggregation by client sample count (default: uniform).")
     p.add_argument("--local-val-size", type=float, default=0.10,
@@ -342,6 +345,7 @@ def main():
         fl_aggregation=args.aggregation, fl_subjects_per_client=args.subjects_per_client,
         fl_rounds=args.rounds, fl_local_epochs=args.local_epochs,
         fl_client_fraction=args.client_fraction, fl_weight_by_samples=args.weight_by_samples,
+        fl_local_fc=args.local_fc,
         val_size=args.local_val_size, test_size=args.local_test_size,
         lr_schedule=args.lr_schedule, lr_min=args.lr_min, resample=args.resample,
     )

@@ -739,6 +739,9 @@ def create_fl_clients_by_subject(
     
     # Determine FedBN mode from config
     use_fedbn = True  # BN always kept local (FedBN); never aggregated
+    # Personalized classifier head: when True, the FC head stays strictly local
+    # (never aggregated); only BiMap/conv weights are communicated.
+    use_local_fc = bool(getattr(config, 'fl_local_fc', False))
     
     # Distribute split data to clients by subject
     clients = []
@@ -767,7 +770,8 @@ def create_fl_clients_by_subject(
             dataset_name=dataset_name,
             config=config,
             device=device,
-            use_fedbn=use_fedbn
+            use_fedbn=use_fedbn,
+            use_local_fc=use_local_fc
         )
         
         client.prepare_data_from_splits(
@@ -804,12 +808,14 @@ def create_fl_clients_synthetic(
     ingestion differs (precomputed SPD via build_dataset(kind='spd')).
     """
     use_fedbn = True  # BN always kept local (FedBN); never aggregated
+    use_local_fc = bool(getattr(config, 'fl_local_fc', False))
     clients = []
     for cid, cd in enumerate(client_splits):
         client = FLClient(
             client_id=cid, subjects=[f'synthetic_{cid}'],
             dataset_name=dataset_name, config=config, device=device,
             use_fedbn=use_fedbn,
+            use_local_fc=use_local_fc,
         )
         client.prepare_data_from_splits(
             cd['X_train'], cd['y_train'],

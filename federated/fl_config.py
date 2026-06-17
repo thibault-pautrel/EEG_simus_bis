@@ -91,6 +91,12 @@ class FLConfig(ExperimentConfig):
     # Client participation (for partial participation scenarios)
     fl_client_fraction: float = 1.0  # Fraction of clients participating each round
 
+    # Personalized classifier head (pFL variant): when True the FC head is kept
+    # strictly local to each client and never aggregated; only the BiMap (and,
+    # for EEGNet, conv) weights are communicated. Default False = full
+    # aggregation of the head.
+    fl_local_fc: bool = False
+
     # NOTE: train/val/test split sizes are taken from the base ExperimentConfig
     # fields `val_size` / `test_size` (NOT FL-specific knobs) so the federated
     # global split is identical to the centralized split for the same
