@@ -19,7 +19,7 @@ REPO_ROOT="${REPO_ROOT:-.}"
 PYTHON="${PYTHON:-python}"
 RUN="experiments/run_centralized_experiment.py"
 SAVE_ROOT="${SAVE_ROOT:-./experiments}"
-EXP="${EXP:-centralized_bnci}"
+EXP="${EXP:-centralized_bnci_eegbs16}"
 DEVICE="${DEVICE:-cuda}"
 DATASET=BNCI2014_001
 SUBJECTS="${SUBJECTS:-1 2 3}"   # first three subjects (same as the sweep)
@@ -31,7 +31,7 @@ SPD_HIDDEN=16
 SPD_EPS=8e-6
 SPD_BATCH=32
 # EEGNet (not swept; standard config)
-EEG_BATCH=64
+EEG_BATCH=16
 # --------------------------------------------------------------------------- #
 cd "$REPO_ROOT" || { echo "[error] cannot cd to REPO_ROOT=$REPO_ROOT"; exit 1; }
 [[ -f "$RUN" ]] || { echo "[error] $RUN not found (run from repo root or set REPO_ROOT)"; exit 1; }
@@ -52,7 +52,7 @@ echo " SPDNet: hidden=$SPD_HIDDEN eps=$SPD_EPS batch=$SPD_BATCH | EEGNet: batch=
 echo "=========================================================================="
 for S in $SEEDS; do
   echo "------------------------------- seed $S -------------------------------"
-  run "SPDNet seed $S" \
+    run "SPDNet seed $S" \
     "$PYTHON" "$RUN" \
       --dataset "$DATASET" --subjects $SUBJECTS --model spdnet \
       --hidden-dim "$SPD_HIDDEN" --epsilon "$SPD_EPS" --trace-normalize \
@@ -60,6 +60,7 @@ for S in $SEEDS; do
       --seed "$S" --device "$DEVICE" \
       --experiment-name "$EXP" --run-name "spdnet_${DATASET}_seed${S}" \
       --save-root "$SAVE_ROOT"
+
   run "EEGNet seed $S" \
     "$PYTHON" "$RUN" \
       --dataset "$DATASET" --subjects $SUBJECTS --model eegnet \
