@@ -78,6 +78,11 @@ cd $REPO
 source $VENV/bin/activate
 export MNE_DATA=$MNE
 export MNE_DATASETS_BNCI_PATH=$MNE
+export MNE_DATASETS_GIGADB_PATH=$MNE
+export MNE_DATASETS_SCHIRRMEISTER2017_PATH=$MNE
+export MNE_DATASETS_WEIBO_PATH=$MNE
+export MNE_DATASETS_EEGBCI_PATH=$MNE
+export MNE_DATASETS_PHYSIONET_MI_PATH=$MNE
 export TMPDIR=$TMP
 export PYTHONUNBUFFERED=1
 echo "== host =="; hostname; nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader
@@ -106,6 +111,11 @@ cd $REPO
 source $VENV/bin/activate
 export MNE_DATA=$MNE
 export MNE_DATASETS_BNCI_PATH=$MNE
+export MNE_DATASETS_GIGADB_PATH=$MNE
+export MNE_DATASETS_SCHIRRMEISTER2017_PATH=$MNE
+export MNE_DATASETS_WEIBO_PATH=$MNE
+export MNE_DATASETS_EEGBCI_PATH=$MNE
+export MNE_DATASETS_PHYSIONET_MI_PATH=$MNE
 export TMPDIR=$TMP
 export PYTHONUNBUFFERED=1
 echo "== host =="; hostname; nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader

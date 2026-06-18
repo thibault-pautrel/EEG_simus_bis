@@ -4,6 +4,11 @@ cd /uds_data/listic/thibaultp/EEG_simus_bis
 source /uds_data/listic/thibaultp/EEG_simus_bis/venv/bin/activate
 export MNE_DATA=/uds_data/listic/thibaultp/mne_data
 export MNE_DATASETS_BNCI_PATH=/uds_data/listic/thibaultp/mne_data
+export MNE_DATASETS_GIGADB_PATH=/uds_data/listic/thibaultp/mne_data
+export MNE_DATASETS_SCHIRRMEISTER2017_PATH=/uds_data/listic/thibaultp/mne_data
+export MNE_DATASETS_WEIBO_PATH=/uds_data/listic/thibaultp/mne_data
+export MNE_DATASETS_EEGBCI_PATH=/uds_data/listic/thibaultp/mne_data
+export MNE_DATASETS_PHYSIONET_MI_PATH=/uds_data/listic/thibaultp/mne_data
 export TMPDIR=/uds_data/listic/thibaultp/tmp
 export PYTHONUNBUFFERED=1
 echo "== host =="; hostname; nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader
