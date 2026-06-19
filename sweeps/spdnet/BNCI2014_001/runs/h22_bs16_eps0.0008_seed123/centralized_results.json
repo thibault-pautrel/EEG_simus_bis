@@ -1,0 +1,103 @@
+{
+  "config": {
+    "experiment_name": "spdnet_sweep_BNCI2014_001",
+    "run_name": "h22_bs16_eps0.0008_seed123",
+    "description": "",
+    "seed": 123,
+    "data_split_seed": 123,
+    "deterministic": true,
+    "dataset": "BNCI2014_001",
+    "subjects": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ],
+    "split_type": "random",
+    "data_type": "covariance",
+    "task": "all_classes",
+    "resample": 128.0,
+    "fmin": 8.0,
+    "fmax": 32.0,
+    "normalization_type": "per_trial",
+    "cov_estimator": "scm",
+    "cov_shrinkage": 0.0,
+    "cov_regularization": 0.0,
+    "batch_size": 16,
+    "num_workers": 0,
+    "val_size": 0.1,
+    "test_size": 0.15,
+    "model_type": "SPDNet",
+    "eegnet_F1": 8,
+    "eegnet_D": 2,
+    "eegnet_F2": null,
+    "eegnet_kern_length": null,
+    "eegnet_dropout": 0.5,
+    "eegnet_dropout_type": "Dropout",
+    "spdnet_hidden_dim": 22,
+    "spdnet_use_batch_norm": false,
+    "spdnet_epsilon": 0.0008,
+    "spdnet_dropout": 0.0,
+    "spdnet_seed": null,
+    "spdnet_trace_normalize": true,
+    "epochs": 300,
+    "learning_rate": 0.001,
+    "weight_decay": 0.0,
+    "early_stopping_patience": 75,
+    "loss_type": "cross_entropy",
+    "label_smoothing": 0.0,
+    "focal_gamma": 2.0,
+    "use_class_weights": false,
+    "device": "cuda",
+    "data_root": "./data",
+    "save_root": "/uds_data/listic/thibaultp/EEG_simus_bis/sweeps/spdnet/BNCI2014_001"
+  },
+  "dataset": {
+    "train_samples": 2159,
+    "val_samples": 289,
+    "test_samples": 432
+  },
+  "model": {
+    "type": "SPDNet",
+    "n_parameters": 1500
+  },
+  "training": {
+    "best_val_acc": 0.6089965397923875,
+    "best_val_loss": 0.9877801840693068,
+    "final_epoch": 150
+  },
+  "test_metrics": {
+    "accuracy": 0.5625,
+    "f1_macro": 0.560700429606127,
+    "precision_macro": 0.5663328088324462,
+    "recall_macro": 0.5625,
+    "loss": 1.0421373049418132
+  },
+  "per_class_metrics": {
+    "f1": [
+      0.5106382978723404,
+      0.5739130434782609,
+      0.6515837104072398,
+      0.5066666666666667
+    ],
+    "precision": [
+      0.6,
+      0.5409836065573771,
+      0.6371681415929203,
+      0.48717948717948717
+    ],
+    "recall": [
+      0.4444444444444444,
+      0.6111111111111112,
+      0.6666666666666666,
+      0.5277777777777778
+    ],
+    "support": [
+      108,
+      108,
+      108,
+      108
+    ]
+  }
+}
