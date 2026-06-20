@@ -16,7 +16,7 @@ OUT=/uds_data/listic/thibaultp/EEG_simus_bis/sweeps/spdnet/Cho2017
 mkdir -p "$OUT"
 python experiments/spdnet_hparam_sweep.py \
   --dataset Cho2017 \
-  --subjects 1 2 3 4 5 \
+  --subjects 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 \
   --hidden-dims 16 32 48 64 \
   --batch-sizes 16 32 64 \
   --epsilons 6e-6 6e-5 6e-4 \
