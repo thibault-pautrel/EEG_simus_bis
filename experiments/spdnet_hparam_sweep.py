@@ -3,11 +3,12 @@
 """
 SPDNet centralized hyperparameter sweep.
 
-Grid-searches the single-layer SPDNet over three knobs:
+Grid-searches the single-layer SPDNet over four knobs:
 
-    hidden_dim   (BiMap output dimension; must be <= n_channels)
+    hidden_dim     (BiMap output dimension; must be <= n_channels)
     batch_size
-    epsilon      (ReEig eigenvalue floor)
+    epsilon        (ReEig eigenvalue floor)
+    learning_rate  (Adam base LR; ReduceLROnPlateau schedules it during training)
 
 optionally repeated over several seeds, on either a real MOABB dataset
 (covariance input) or a precomputed synthetic SPD dataset.  Each cell of the
@@ -22,7 +23,8 @@ Examples
 --------
 Real EEG (covariance), small grid, 2 seeds:
     python spdnet_hparam_sweep.py --dataset BNCI2014_001 --subjects 1 2 3 \
-        --hidden-dims 8 12 16 --batch-sizes 32 64 --epsilons 1e-4 1e-3 --seeds 42 7
+        --hidden-dims 8 12 16 --batch-sizes 32 64 --epsilons 1e-4 1e-3 \
+        --learning-rates 3e-4 1e-3 3e-3 --seeds 42 7
 
 Synthetic SPD (generate with data/synthetic.py first):
     python spdnet_hparam_sweep.py --synthetic synthetic_spd.npz \
@@ -148,9 +150,9 @@ def run_one(
     hidden_dim: int,
     batch_size: int,
     epsilon: float,
+    learning_rate: float,
     seed: int,
     epochs: int,
-    learning_rate: float,
     dropout: float,
     trace_normalize: bool,
     resample: float,
@@ -161,10 +163,11 @@ def run_one(
     from experiments.run_centralized_experiment import run_centralized_experiment
 
     is_synthetic = synthetic_path is not None
-    run_name = f"h{hidden_dim}_bs{batch_size}_eps{epsilon:g}_seed{seed}"
+    run_name = f"h{hidden_dim}_bs{batch_size}_eps{epsilon:g}_lr{learning_rate:g}_seed{seed}"
     save_dir = os.path.join(output_dir, "runs", run_name)
 
-    cell = dict(hidden_dim=hidden_dim, batch_size=batch_size, epsilon=epsilon, seed=seed)
+    cell = dict(hidden_dim=hidden_dim, batch_size=batch_size, epsilon=epsilon,
+                learning_rate=learning_rate, seed=seed)
     print(f"\n{'#'*70}\n# {run_name}\n{'#'*70}")
 
     cfg = build_config(
@@ -210,11 +213,12 @@ def run_one(
 #  Aggregation / reporting
 # --------------------------------------------------------------------------- #
 def _config_key(r: Dict[str, Any]) -> tuple:
-    return (r["hidden_dim"], r["batch_size"], r["epsilon"])
+    return (r["hidden_dim"], r["batch_size"], r["epsilon"], r["learning_rate"])
 
 
 def summarize(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Aggregate per (hidden_dim, batch_size, epsilon) over seeds, ranked by val_acc."""
+    """Aggregate per (hidden_dim, batch_size, epsilon, learning_rate) over seeds,
+    ranked by val_acc."""
     ok = [r for r in results if r.get("success")]
     summaries: List[Dict[str, Any]] = []
     for key in sorted({_config_key(r) for r in ok}):
@@ -222,9 +226,9 @@ def summarize(results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         va = [r["val_acc"] for r in cell]
         tf = [r["test_f1"] for r in cell]
         ta = [r["test_acc"] for r in cell]
-        h, bs, eps = key
+        h, bs, eps, lr = key
         summaries.append({
-            "hidden_dim": h, "batch_size": bs, "epsilon": eps,
+            "hidden_dim": h, "batch_size": bs, "epsilon": eps, "learning_rate": lr,
             "n_seeds": len(cell),
             "val_acc_mean": float(np.mean(va)), "val_acc_std": float(np.std(va)),
             "test_f1_mean": float(np.mean(tf)), "test_f1_std": float(np.std(tf)),
@@ -257,28 +261,31 @@ def save_and_report(
         json.dump(payload, f, indent=2)
 
     # CSV of raw runs (one row per cell+seed).
-    cols = ["hidden_dim", "batch_size", "epsilon", "seed", "val_acc", "val_loss",
-            "test_acc", "test_f1", "n_parameters", "final_epoch", "success"]
+    cols = ["hidden_dim", "batch_size", "epsilon", "learning_rate", "seed",
+            "val_acc", "val_loss", "test_acc", "test_f1", "n_parameters",
+            "final_epoch", "success"]
     with open(os.path.join(output_dir, "sweep_runs.csv"), "w") as f:
         f.write(",".join(cols) + "\n")
         for r in results:
             f.write(",".join(str(r.get(c, "")) for c in cols) + "\n")
 
-    print(f"\n{'='*78}\nSWEEP SUMMARY (ranked by validation accuracy)\n{'='*78}")
-    print(f"{'hidden':>7}{'batch':>7}{'epsilon':>10}{'val_acc':>12}"
-          f"{'test_f1':>12}{'test_acc':>12}{'params':>10}")
+    print(f"\n{'='*88}\nSWEEP SUMMARY (ranked by validation accuracy)\n{'='*88}")
+    print(f"{'hidden':>7}{'batch':>7}{'epsilon':>10}{'lr':>9}{'val_acc':>12}"
+          f"{'test_f1':>12}{'test_acc':>12}{'params':>9}")
     for s in summaries:
         print(f"{s['hidden_dim']:>7}{s['batch_size']:>7}{s['epsilon']:>10.0e}"
+              f"{s['learning_rate']:>9.0e}"
               f"{s['val_acc_mean']:>9.3f}±{s['val_acc_std']:.2f}"
               f"{s['test_f1_mean']:>9.3f}±{s['test_f1_std']:.2f}"
               f"{s['test_acc_mean']:>9.3f}±{s['test_acc_std']:.2f}"
-              f"{s['n_parameters']:>10}")
+              f"{s['n_parameters']:>9}")
     if best:
         print(f"\nBest (by val_acc): hidden_dim={best['hidden_dim']}, "
-              f"batch_size={best['batch_size']}, epsilon={best['epsilon']:g}  "
+              f"batch_size={best['batch_size']}, epsilon={best['epsilon']:g}, "
+              f"learning_rate={best['learning_rate']:g}  "
               f"-> test_f1={best['test_f1_mean']:.3f}±{best['test_f1_std']:.2f}, "
               f"test_acc={best['test_acc_mean']:.3f}")
-    print(f"{'='*78}")
+    print(f"{'='*88}")
     print(f"Results written to {output_dir}/sweep_results.json and sweep_runs.csv")
 
 
@@ -287,7 +294,8 @@ def save_and_report(
 # --------------------------------------------------------------------------- #
 def main():
     p = argparse.ArgumentParser(
-        description="SPDNet centralized hyperparameter sweep (hidden_dim x batch_size x epsilon)",
+        description="SPDNet centralized hyperparameter sweep "
+                    "(hidden_dim x batch_size x epsilon x learning_rate)",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
 
     # Data source (exactly one of --dataset / --synthetic)
@@ -306,11 +314,12 @@ def main():
                    help="Hidden dimensions to sweep (each must be <= n_channels).")
     p.add_argument("--batch-sizes", type=int, nargs="+", default=[32, 64])
     p.add_argument("--epsilons", type=float, nargs="+", default=[1e-4, 1e-3, 1e-2])
+    p.add_argument("--learning-rates", type=float, nargs="+", default=[1e-3],
+                   help="Adam base learning rate(s) to sweep.")
     p.add_argument("--seeds", type=int, nargs="+", default=[42])
 
     # Training
     p.add_argument("--epochs", type=int, default=300)
-    p.add_argument("--learning-rate", type=float, default=1e-3)
     p.add_argument("--dropout", type=float, default=0.0)
     trace = p.add_mutually_exclusive_group()
     trace.add_argument("--trace-normalize", dest="trace_normalize", action="store_true")
@@ -349,34 +358,37 @@ def main():
     if not hidden_dims:
         p.error(f"no valid hidden dims (n_channels={n_channels}); all exceeded n_channels")
 
-    grid = list(itertools.product(hidden_dims, args.batch_sizes, args.epsilons, args.seeds))
-    n_cells = len(hidden_dims) * len(args.batch_sizes) * len(args.epsilons)
+    grid = list(itertools.product(hidden_dims, args.batch_sizes, args.epsilons,
+                                  args.learning_rates, args.seeds))
+    n_cells = (len(hidden_dims) * len(args.batch_sizes) * len(args.epsilons)
+               * len(args.learning_rates))
     print(f"\nGrid: {len(hidden_dims)} hidden x {len(args.batch_sizes)} batch x "
-          f"{len(args.epsilons)} eps = {n_cells} configs x {len(args.seeds)} seeds "
-          f"= {len(grid)} runs")
-    print(f"  hidden_dims = {hidden_dims}")
-    print(f"  batch_sizes = {args.batch_sizes}")
-    print(f"  epsilons    = {args.epsilons}")
-    print(f"  seeds       = {args.seeds}")
+          f"{len(args.epsilons)} eps x {len(args.learning_rates)} lr = {n_cells} configs "
+          f"x {len(args.seeds)} seeds = {len(grid)} runs")
+    print(f"  hidden_dims    = {hidden_dims}")
+    print(f"  batch_sizes    = {args.batch_sizes}")
+    print(f"  epsilons       = {args.epsilons}")
+    print(f"  learning_rates = {args.learning_rates}")
+    print(f"  seeds          = {args.seeds}")
 
     if args.dry_run:
-        for h, bs, eps, sd in grid:
-            print(f"    h{h}_bs{bs}_eps{eps:g}_seed{sd}")
+        for h, bs, eps, lr, sd in grid:
+            print(f"    h{h}_bs{bs}_eps{eps:g}_lr{lr:g}_seed{sd}")
         print("\n[dry-run] no experiments executed.")
         return
 
     meta = {"dataset": args.dataset, "synthetic": args.synthetic,
             "subjects": subjects, "task": args.task, "epochs": args.epochs,
-            "learning_rate": args.learning_rate, "dropout": args.dropout,
+            "learning_rates": args.learning_rates, "dropout": args.dropout,
             "trace_normalize": args.trace_normalize, "seeds": args.seeds}
 
     all_results: List[Dict[str, Any]] = []
-    for i, (h, bs, eps, sd) in enumerate(grid, 1):
+    for i, (h, bs, eps, lr, sd) in enumerate(grid, 1):
         print(f"\n>>> run {i}/{len(grid)}")
         all_results.append(run_one(
             dataset_name=args.dataset, subjects=subjects, synthetic_path=args.synthetic,
-            hidden_dim=h, batch_size=bs, epsilon=eps, seed=sd,
-            epochs=args.epochs, learning_rate=args.learning_rate, dropout=args.dropout,
+            hidden_dim=h, batch_size=bs, epsilon=eps, learning_rate=lr, seed=sd,
+            epochs=args.epochs, dropout=args.dropout,
             trace_normalize=args.trace_normalize, resample=args.resample,
             task=args.task, output_dir=args.output_dir,
         ))
