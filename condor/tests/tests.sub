@@ -1,0 +1,31 @@
+# tests.sub — HTCondor submit for the DP-FedRie test suite (disposable).
+#   condor_submit tests.sub      (then: condor_tail -f <clusterid>.0  or read tests.out)
+# Assumes a shared filesystem (IN2P3 /sps|GPFS): files are NOT transferred.
+
+universe                = vanilla
+executable              = tests.sh
+
+# Run in the repo root; point this at the absolute path of your checkout.
+initialdir              = /uds_data/listic/thibaultp/EEG_simus_bis
+
+# Inherit your activated environment (venv/conda) into the job. The venv must
+# live on the shared filesystem so the compute node can read it. If you prefer,
+# leave this off and activate inside tests.sh instead (see the block there).
+getenv                  = True
+
+output                  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/tests/tests.out
+error                   = /uds_data/listic/thibaultp/EEG_simus_bis/condor/tests/tests.err
+log                     = /uds_data/listic/thibaultp/EEG_simus_bis/condor/tests/tests.log
+
+request_cpus            = 2
+request_memory          = 4 GB
+request_disk            = 4 GB
+# request_gpus          = 0          # CPU-only; SPDNet/EEGNet tests don't need a GPU
+
+# --- IN2P3 / site-specific (uncomment / adjust if your pool requires them) ---
+# +JobFlavour           = "longlunch"          # ~2h slot; tests run in minutes
+# accounting_group      = your_group
+# requirements          = (OpSysAndVer =?= "AlmaLinux9")
+# -----------------------------------------------------------------------------
+
+queue
