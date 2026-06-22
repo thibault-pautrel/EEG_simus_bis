@@ -1,0 +1,105 @@
+{
+  "config": {
+    "experiment_name": "spdnet_sweep_Schirrmeister2017",
+    "run_name": "h16_bs64_eps4e-05_seed7",
+    "description": "",
+    "seed": 7,
+    "data_split_seed": 7,
+    "deterministic": true,
+    "dataset": "Schirrmeister2017",
+    "subjects": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "split_type": "random",
+    "data_type": "covariance",
+    "task": "all_classes",
+    "resample": 128.0,
+    "fmin": 8.0,
+    "fmax": 32.0,
+    "normalization_type": "per_trial",
+    "cov_estimator": "scm",
+    "cov_shrinkage": 0.0,
+    "cov_regularization": 0.0,
+    "batch_size": 64,
+    "num_workers": 0,
+    "val_size": 0.1,
+    "test_size": 0.15,
+    "model_type": "SPDNet",
+    "eegnet_F1": 8,
+    "eegnet_D": 2,
+    "eegnet_F2": null,
+    "eegnet_kern_length": null,
+    "eegnet_dropout": 0.5,
+    "eegnet_dropout_type": "Dropout",
+    "spdnet_hidden_dim": 16,
+    "spdnet_use_batch_norm": false,
+    "spdnet_epsilon": 4e-05,
+    "spdnet_dropout": 0.0,
+    "spdnet_seed": null,
+    "spdnet_trace_normalize": true,
+    "epochs": 300,
+    "learning_rate": 0.001,
+    "weight_decay": 0.0,
+    "early_stopping_patience": 75,
+    "loss_type": "cross_entropy",
+    "label_smoothing": 0.0,
+    "focal_gamma": 2.0,
+    "use_class_weights": false,
+    "device": "cuda",
+    "data_root": "./data",
+    "save_root": "/uds_data/listic/thibaultp/EEG_simus_bis/sweeps/spdnet/Schirrmeister2017"
+  },
+  "dataset": {
+    "train_samples": 4882,
+    "val_samples": 651,
+    "test_samples": 977
+  },
+  "model": {
+    "type": "SPDNet",
+    "n_parameters": 2596
+  },
+  "training": {
+    "best_val_acc": 0.7972350230414746,
+    "best_val_loss": 0.5334968915732775,
+    "final_epoch": 249
+  },
+  "test_metrics": {
+    "accuracy": 0.7952917093142272,
+    "f1_macro": 0.7953081194486804,
+    "precision_macro": 0.7976266460120416,
+    "recall_macro": 0.7953203412512546,
+    "loss": 0.5025717954064587
+  },
+  "per_class_metrics": {
+    "f1": [
+      0.8086021505376344,
+      0.8024439918533605,
+      0.8,
+      0.7701863354037267
+    ],
+    "precision": [
+      0.8545454545454545,
+      0.7975708502024291,
+      0.7601476014760148,
+      0.7782426778242678
+    ],
+    "recall": [
+      0.7673469387755102,
+      0.8073770491803278,
+      0.8442622950819673,
+      0.7622950819672131
+    ],
+    "support": [
+      245,
+      244,
+      244,
+      244
+    ]
+  }
+}
