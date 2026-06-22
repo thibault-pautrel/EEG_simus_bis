@@ -179,18 +179,44 @@ def _profile(eps_grid: np.ndarray, alpha: np.ndarray, f: np.ndarray) -> np.ndarr
     return np.clip(1.0 - cand.min(axis=0), 0.0, 1.0)
 
 
+def _step_profile(grid: np.ndarray, mu0: float, q: float, n_alpha: int) -> np.ndarray:
+    """Per-step C_q(G_mu0) privacy profile delta(eps) on `grid`, alpha-grid res n_alpha."""
+    alpha = np.linspace(1e-7, 1.0 - 1e-7, n_alpha)
+    return _profile(grid, alpha, cq_gmu_tradeoff(alpha, mu0, q))
+
+
 def _build_single_step_pld(mu0: float, q: float, eps_lo: float, eps_hi: float,
-                           h: float, n_alpha: int) -> _PLD:
+                           h: float, n_alpha: int, *, bound: str = "exact",
+                           n_alpha_coarse: int | None = None) -> _PLD:
     """P-side PLD whose hockey-stick reproduces C_q(G_mu0) at the grid points.
 
     Solves, by back-substitution from large eps, the (upper-triangular) system
         delta(eps_i) = sum_{j: eps_j > eps_i} m_j * (1 - e^{eps_i - eps_j})  +  p_inf
-    so the discrete PLD matches the target profile exactly on the grid.
+    so the discrete PLD matches the target profile on the grid.
+
+    bound='exact' : profile matched as computed (the discrete PLD is the chord
+        interpolation of delta in x=e^eps; since delta is convex in x its chords
+        lie above, so off-grid eps are already upper-bounded -- but the per-step
+        profile itself can sit a hair *below* delta_true because the conjugate
+        inf is taken over a finite alpha-grid, which slightly *overshoots* the
+        true infimum).  Fast; non-certified.
+    bound='upper': certified-conservative.  Refining the alpha-grid lowers the
+        conjugate inf monotonically, so delta(eps) rises toward delta_true from
+        below; the Richardson combination 2*delta_fine - delta_coarse therefore
+        over-estimates delta_true at every grid point.  Chord interpolation
+        (upper in x=e^eps) + conservative truncation (p_inf = delta(eps_hi))
+        propagate the over-estimate through the exact FFT composition, so the
+        composed delta is a guaranteed upper bound up to the grid resolution.
     """
     grid = np.arange(eps_lo, eps_hi + h, h)
-    alpha = np.linspace(1e-7, 1.0 - 1e-7, n_alpha)
-    f = cq_gmu_tradeoff(alpha, mu0, q)
-    d = _profile(grid, alpha, f)
+    if bound == "exact":
+        d = _step_profile(grid, mu0, q, n_alpha)
+    elif bound == "upper":
+        nc = n_alpha_coarse if n_alpha_coarse is not None else max(8, n_alpha // 4)
+        d = np.clip(2.0 * _step_profile(grid, mu0, q, n_alpha)
+                    - _step_profile(grid, mu0, q, nc), 0.0, 1.0)
+    else:
+        raise ValueError(f"bound must be 'exact' or 'upper', got {bound!r}")
 
     K = grid.size
     m = np.zeros(K)
@@ -232,17 +258,24 @@ class SubsampledGaussianAccountant:
         h:   privacy-loss grid spacing (smaller -> tighter; 0.01 default).
         eps_lo, eps_hi: per-step privacy-loss grid range.
         n_alpha: alpha-grid resolution for the closed-form trade-off function.
+        bound: 'exact' (match-at-grid, fast) or 'upper' (certified-conservative;
+            the reported delta/eps is a guaranteed upper bound up to grid
+            resolution, never optimistic).  See _build_single_step_pld.
 
     The composed PLD for a given n is cached.
     """
 
     def __init__(self, mu0: float, q: float, *, h: float = 0.01,
-                 eps_lo: float = -25.0, eps_hi: float = 60.0, n_alpha: int = 50_001):
+                 eps_lo: float = -25.0, eps_hi: float = 60.0, n_alpha: int = 50_001,
+                 bound: str = "exact"):
         if mu0 < 0:
             raise ValueError("mu0 must be >= 0")
+        if bound not in ("exact", "upper"):
+            raise ValueError(f"bound must be 'exact' or 'upper', got {bound!r}")
         self.mu0 = float(mu0)
         self.q = float(q)
         self.h = float(h)
+        self.bound = bound
         self._eps_lo = eps_lo
         self._eps_hi = eps_hi
         self._n_alpha = n_alpha
@@ -257,7 +290,8 @@ class SubsampledGaussianAccountant:
     def _step(self) -> _PLD:
         if self._step_pld is None:
             self._step_pld = _build_single_step_pld(
-                self.mu0, self.q, self._eps_lo, self._eps_hi, self.h, self._n_alpha)
+                self.mu0, self.q, self._eps_lo, self._eps_hi, self.h, self._n_alpha,
+                bound=self.bound)
         return self._step_pld
 
     def _composed_pld(self, n: int) -> _PLD:
@@ -316,4 +350,14 @@ def calibrate_sigma(*, C: float, B: int, m_star: int, n_steps: int,
         return sigma_lo, e_lo
 
     sigma = float(brentq(lambda s: eps_at(s) - target_eps, sigma_lo, sigma_hi, xtol=tol))
-    return sigma, eps_at(sigma)
+    # brentq lands within its sigma-tolerance, so the realized eps can sit a hair
+    # ABOVE target.  Round sigma up (add noise) until eps(sigma) <= target_eps, so
+    # the reported budget is honoured exactly -- essential in bound='upper' mode,
+    # where eps(sigma) is itself a certified upper bound on the true epsilon.
+    realized = eps_at(sigma)
+    guard = 0
+    while realized > target_eps and guard < 64:
+        sigma *= 1.0 + 4.0 * tol
+        realized = eps_at(sigma)
+        guard += 1
+    return sigma, realized

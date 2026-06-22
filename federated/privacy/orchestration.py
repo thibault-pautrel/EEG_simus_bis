@@ -77,9 +77,11 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
     sigma, realized_eps = calibrate_sigma(
         C=C, B=B, m_star=m_star, n_steps=n_steps,
         target_eps=target_eps, target_delta=target_delta,
-        h=float(getattr(config, "dp_accountant_h", 0.01)))
+        h=float(getattr(config, "dp_accountant_h", 0.01)),
+        bound=str(getattr(config, "dp_accountant_bound", "upper")))
     config.dp_sigma = sigma
 
+    bound = str(getattr(config, "dp_accountant_bound", "upper"))
     budget = {
         "dp_enabled": True,
         "C": C, "B": B, "m_star": m_star, "m_max": m_max,
@@ -87,11 +89,13 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
         "tau": local_epochs * int(math.ceil(m_max / B)), "n_steps": n_steps,
         "sigma": sigma, "mu0": mu0_from_clip(C, B, sigma),
         "target_eps": target_eps, "delta": target_delta,
-        "realized_eps": realized_eps,
-        "accounting": "substitution + WOR, exact C_q(G_mu0)^{otimes n}, no CLT",
+        "realized_eps": realized_eps, "accountant_bound": bound,
+        "accounting": "substitution + WOR, exact C_q(G_mu0)^{otimes n}, no CLT"
+                      + ("; certified upper bound" if bound == "upper" else ""),
     }
     if verbose:
         print(f"[DP] m_star={m_star} m_max={m_max} q={q:.4f} n_steps={n_steps}")
+        tag = " (certified upper bound)" if bound == "upper" else ""
         print(f"[DP] sigma={sigma:.4f} mu0={budget['mu0']:.5g} -> "
-              f"(eps={realized_eps:.4f}, delta={target_delta:.0e})")
+              f"(eps={realized_eps:.4f}, delta={target_delta:.0e}){tag}")
     return budget

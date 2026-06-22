@@ -320,6 +320,10 @@ def _build_arg_parser():
     p.add_argument("--spdnet-federation-mode", type=str, default="full",
                    choices=["full", "bimap_only"])
     p.add_argument("--dp-accountant-h", type=float, default=0.01)
+    p.add_argument("--dp-accountant-bound", type=str, default="upper",
+                   choices=["upper", "exact"],
+                   help="'upper' = certified-conservative reported eps (default); "
+                        "'exact' = match-at-grid (faster, not certified)")
 
     # Misc / output
     p.add_argument("--seed", type=int, default=42)
@@ -375,6 +379,7 @@ def main():
         dp_warmup_source=args.dp_warmup_source,
         spdnet_federation_mode=args.spdnet_federation_mode,
         dp_accountant_h=args.dp_accountant_h,
+        dp_accountant_bound=args.dp_accountant_bound,
     )
     run_federated_experiment(config, src, subjects, save_dir,
                              synthetic_clients=args.synthetic_clients)

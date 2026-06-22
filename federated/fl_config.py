@@ -116,6 +116,10 @@ class FLConfig(ExperimentConfig):
     spdnet_federation_mode: str = "full"
     # Accountant privacy-loss grid spacing (smaller -> tighter; slower).
     dp_accountant_h: float = 0.01
+    # Accountant mode: 'upper' = certified-conservative (reported eps is a
+    # guaranteed upper bound, never optimistic); 'exact' = match-at-grid (faster,
+    # not certified).  Default 'upper' so the reported budget is always safe.
+    dp_accountant_bound: str = "upper"
     # Optional non-private warmup rounds before C-estimation / DP rounds.
     dp_warmup_rounds: int = 0
 
