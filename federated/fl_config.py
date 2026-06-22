@@ -97,6 +97,28 @@ class FLConfig(ExperimentConfig):
     # aggregation of the head.
     fl_local_fc: bool = False
 
+    # ==================== Differential Privacy (DP-FedRie) ====================
+    # Master toggle. False -> plain FLClient, non-private path runs verbatim.
+    dp_enabled: bool = False
+    # Privacy target: (eps, delta) at fixed delta (no mu-GDP target).
+    dp_target_eps: float = 3.0
+    dp_target_delta: float = 1e-5
+    # Clip constant. NaN -> set by the global median heuristic at warmup;
+    # a finite value pins C (and skips the heuristic). inf disables clipping.
+    dp_clip_C: float = float("nan")
+    dp_warmup_source: str = "train"          # 'train' | 'val' | 'test'
+    dp_warmup_max_per_client: int = 512
+    # Per-step noise std on the AVERAGED clipped gradient (mu0 = 2C/(B*sigma)).
+    # Set by sigma-calibration at run setup; 0 disables noise.
+    dp_sigma: float = 0.0
+    # SPDNet federation mode: 'full' (BiMap + FC federated) or 'bimap_only'
+    # (FC kept local, excluded from DP). 'bimap_only' implies fl_local_fc=True.
+    spdnet_federation_mode: str = "full"
+    # Accountant privacy-loss grid spacing (smaller -> tighter; slower).
+    dp_accountant_h: float = 0.01
+    # Optional non-private warmup rounds before C-estimation / DP rounds.
+    dp_warmup_rounds: int = 0
+
     # NOTE: train/val/test split sizes are taken from the base ExperimentConfig
     # fields `val_size` / `test_size` (NOT FL-specific knobs) so the federated
     # global split is identical to the centralized split for the same
@@ -147,6 +169,19 @@ class FLConfig(ExperimentConfig):
                 stacklevel=2,
             )
         # SPDNet 'fedavg' is the intended naive (off-manifold) baseline — no warning.
+
+        # DP federation mode: 'bimap_only' keeps the FC local (and out of DP),
+        # which is exactly the existing local-FC mechanism. Couple them so the
+        # clip/noise scope, aggregation, and submission stripping all agree.
+        if getattr(self, 'spdnet_federation_mode', 'full') not in ('full', 'bimap_only'):
+            raise ValueError("spdnet_federation_mode must be 'full' or 'bimap_only'")
+        if getattr(self, 'spdnet_federation_mode', 'full') == 'bimap_only':
+            self.fl_local_fc = True
+        if getattr(self, 'dp_enabled', False):
+            if self.dp_target_delta <= 0 or self.dp_target_delta >= 1:
+                raise ValueError("dp_target_delta must be in (0, 1)")
+            if self.dp_target_eps <= 0:
+                raise ValueError("dp_target_eps must be positive")
     
     def get_hash(self) -> str:
         """Generate unique hash including FL parameters."""

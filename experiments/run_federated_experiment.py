@@ -147,6 +147,13 @@ def run_federated_experiment(
     # Set model for all clients
     for client in clients:
         client.set_model(global_model)
+
+    # ---- DP setup (DP-FedRie): derive m_star/m_max, median-C, calibrate sigma ----
+    dp_budget = None
+    if getattr(config, "dp_enabled", False):
+        from federated.privacy.orchestration import setup_dp
+        dp_budget = setup_dp(config, clients, global_model,
+                             nn.CrossEntropyLoss(), device, verbose=verbose)
     
     # Create server
     server = FLServer(
@@ -208,6 +215,7 @@ def run_federated_experiment(
             'architecture': str(global_model)[:200] + '...' if len(str(global_model)) > 200 else str(global_model)
         },
         'fl_info': fl_info,
+        'dp_budget': dp_budget,
         'training': {
             'best_round': best_round,
             'best_test_acc': best_acc,
@@ -300,6 +308,19 @@ def _build_arg_parser():
     p.add_argument("--resample", type=float, default=128.0,
                    help="Target sampling rate (Hz); 0 keeps native. Never upsamples.")
 
+    # Differential privacy (DP-FedRie)
+    p.add_argument("--dp-enabled", action="store_true",
+                   help="Enable record-level DP (per-sample clip + tangent noise).")
+    p.add_argument("--dp-target-eps", type=float, default=3.0)
+    p.add_argument("--dp-target-delta", type=float, default=1e-5)
+    p.add_argument("--dp-clip-C", type=float, default=None,
+                   help="Fixed clip C; default None -> global median heuristic at warmup.")
+    p.add_argument("--dp-warmup-source", type=str, default="train",
+                   choices=["train", "val", "test"])
+    p.add_argument("--spdnet-federation-mode", type=str, default="full",
+                   choices=["full", "bimap_only"])
+    p.add_argument("--dp-accountant-h", type=float, default=0.01)
+
     # Misc / output
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device", type=str, default="cuda")
@@ -348,6 +369,12 @@ def main():
         fl_local_fc=args.local_fc,
         val_size=args.local_val_size, test_size=args.local_test_size,
         lr_schedule=args.lr_schedule, lr_min=args.lr_min, resample=args.resample,
+        dp_enabled=args.dp_enabled, dp_target_eps=args.dp_target_eps,
+        dp_target_delta=args.dp_target_delta,
+        dp_clip_C=(float("nan") if args.dp_clip_C is None else args.dp_clip_C),
+        dp_warmup_source=args.dp_warmup_source,
+        spdnet_federation_mode=args.spdnet_federation_mode,
+        dp_accountant_h=args.dp_accountant_h,
     )
     run_federated_experiment(config, src, subjects, save_dir,
                              synthetic_clients=args.synthetic_clients)

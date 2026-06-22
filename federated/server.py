@@ -67,6 +67,16 @@ from data.data_utils import (
 )
 
 
+
+
+def _client_class(config):
+    """DPFLClient when DP is on (privatised local steps), else plain FLClient."""
+    if bool(getattr(config, "dp_enabled", False)):
+        from federated.privacy.dp_client import DPFLClient
+        return DPFLClient
+    return FLClient
+
+
 def compute_round_lr(
     base_lr: float,
     round_num: int,
@@ -798,7 +808,7 @@ def create_fl_clients_by_subject(
             print(f"[Client {client_id}] Subjects {subjects}: "
                   f"train={len(y_train)}, val={len(y_val)}, test={len(y_test)}")
 
-        client = FLClient(
+        client = _client_class(config)(
             client_id=client_id,
             subjects=subjects,
             dataset_name=dataset_name,
@@ -845,7 +855,7 @@ def create_fl_clients_synthetic(
     use_local_fc = bool(getattr(config, 'fl_local_fc', False))
     clients = []
     for cid, cd in enumerate(client_splits):
-        client = FLClient(
+        client = _client_class(config)(
             client_id=cid, subjects=[f'synthetic_{cid}'],
             dataset_name=dataset_name, config=config, device=device,
             use_fedbn=use_fedbn,
