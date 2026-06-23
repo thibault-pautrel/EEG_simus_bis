@@ -15,7 +15,7 @@ echo "== host =="; hostname; nvidia-smi --query-gpu=name,compute_cap --format=cs
 OUT=/uds_data/listic/thibaultp/EEG_simus_bis/sweeps/spdnet/Weibo2014_fine
 mkdir -p "$OUT"
 # epsilon fixed at 2e-5 (partial sweep: 2e-6/2e-5 flat-good, 2e-4 over-clamps -> bad); LR added.
-# hidden {18,30,45}: partial showed 15 too tight for 7 classes (30 >> 15, 45 higher still).
+# hidden {20,30,45}: partial showed 15 too tight for 7 classes (30 >> 15, 45 higher still).
 # batch {16,32}: val monotonically prefers small batch (64 worst), like BNCI.
 # epochs 400: 4/54 partial runs hit the 300 cap (median ~218).
 # 3 hidden x 2 batch x 1 eps x 3 lr x 3 seeds = 54 runs.
