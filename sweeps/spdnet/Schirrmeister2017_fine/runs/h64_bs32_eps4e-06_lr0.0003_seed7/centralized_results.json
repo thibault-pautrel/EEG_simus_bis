@@ -1,0 +1,105 @@
+{
+  "config": {
+    "experiment_name": "spdnet_sweep_Schirrmeister2017",
+    "run_name": "h64_bs32_eps4e-06_lr0.0003_seed7",
+    "description": "",
+    "seed": 7,
+    "data_split_seed": 7,
+    "deterministic": true,
+    "dataset": "Schirrmeister2017",
+    "subjects": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7
+    ],
+    "split_type": "random",
+    "data_type": "covariance",
+    "task": "all_classes",
+    "resample": 128.0,
+    "fmin": 8.0,
+    "fmax": 32.0,
+    "normalization_type": "per_trial",
+    "cov_estimator": "scm",
+    "cov_shrinkage": 0.0,
+    "cov_regularization": 0.0,
+    "batch_size": 32,
+    "num_workers": 0,
+    "val_size": 0.1,
+    "test_size": 0.15,
+    "model_type": "SPDNet",
+    "eegnet_F1": 8,
+    "eegnet_D": 2,
+    "eegnet_F2": null,
+    "eegnet_kern_length": null,
+    "eegnet_dropout": 0.5,
+    "eegnet_dropout_type": "Dropout",
+    "spdnet_hidden_dim": 64,
+    "spdnet_use_batch_norm": false,
+    "spdnet_epsilon": 4e-06,
+    "spdnet_dropout": 0.0,
+    "spdnet_seed": null,
+    "spdnet_trace_normalize": true,
+    "epochs": 400,
+    "learning_rate": 0.0003,
+    "weight_decay": 0.0,
+    "early_stopping_patience": 75,
+    "loss_type": "cross_entropy",
+    "label_smoothing": 0.0,
+    "focal_gamma": 2.0,
+    "use_class_weights": false,
+    "device": "cuda",
+    "data_root": "./data",
+    "save_root": "/uds_data/listic/thibaultp/EEG_simus_bis/sweeps/spdnet/Schirrmeister2017_fine"
+  },
+  "dataset": {
+    "train_samples": 4882,
+    "val_samples": 651,
+    "test_samples": 977
+  },
+  "model": {
+    "type": "SPDNet",
+    "n_parameters": 16516
+  },
+  "training": {
+    "best_val_acc": 0.783410138248848,
+    "best_val_loss": 0.5134875182915027,
+    "final_epoch": 202
+  },
+  "test_metrics": {
+    "accuracy": 0.8004094165813715,
+    "f1_macro": 0.8000287868454041,
+    "precision_macro": 0.8007154363390158,
+    "recall_macro": 0.8003805620608898,
+    "loss": 0.4553522235783486
+  },
+  "per_class_metrics": {
+    "f1": [
+      0.8371134020618557,
+      0.7848605577689243,
+      0.8249496981891348,
+      0.7531914893617021
+    ],
+    "precision": [
+      0.8458333333333333,
+      0.7635658914728682,
+      0.8102766798418972,
+      0.7831858407079646
+    ],
+    "recall": [
+      0.8285714285714286,
+      0.8073770491803278,
+      0.8401639344262295,
+      0.7254098360655737
+    ],
+    "support": [
+      245,
+      244,
+      244,
+      244
+    ]
+  }
+}
