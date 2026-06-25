@@ -1,0 +1,16 @@
+# prirfed_check.sub — HTCondor submit for prirfed_check.sh (disposable).
+#   condor_submit prirfed_check.sub      (then read prirfed_check.out, or: condor_tail -f <id>.0)
+# prirfed_check.sh self-contains `cd` + `source venv/bin/activate`, so this stays minimal.
+universe       = vanilla
+executable     = /uds_data/listic/thibaultp/EEG_simus_bis/condor/tests/prirfed_check.sh
+initialdir     = /uds_data/listic/thibaultp/EEG_simus_bis
+output         = /uds_data/listic/thibaultp/EEG_simus_bis/condor/tests/prirfed_check.out
+error          = /uds_data/listic/thibaultp/EEG_simus_bis/condor/tests/prirfed_check.err
+log            = /uds_data/listic/thibaultp/EEG_simus_bis/condor/tests/prirfed_check.log
+request_cpus   = 2
+request_memory = 4 GB
+request_disk   = 4 GB
+# request_gpus = 1        # the tests run on CPU; add only if you uncomment a --device cuda run
+# +JobFlavour  = "longlunch"   # uncomment/adjust if your pool requires it; the accountant
+#                              # FFT compositions in test_prirfed_accountant take ~1 min on CPU
+queue

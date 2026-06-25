@@ -71,14 +71,32 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
                   f"federate_fc={federate_classifier})")
     config.dp_clip_C = C
 
-    # --- sigma calibration to (target_eps, target_delta) ---
+    # --- sigma: either an external override (PriRFed-native run) or calibrate ---
     target_eps = float(config.dp_target_eps)
     target_delta = float(getattr(config, "dp_target_delta", 1e-5))
-    sigma, realized_eps = calibrate_sigma(
-        C=C, B=B, m_star=m_star, n_steps=n_steps,
-        target_eps=target_eps, target_delta=target_delta,
-        h=float(getattr(config, "dp_accountant_h", 0.01)),
-        bound=str(getattr(config, "dp_accountant_bound", "upper")))
+    h = float(getattr(config, "dp_accountant_h", 0.01))
+    bound = str(getattr(config, "dp_accountant_bound", "upper"))
+    override = getattr(config, "dp_sigma_override", None)
+    if override is not None and math.isfinite(float(override)):
+        # Train at exactly this sigma (e.g. PriRFed Theorem-7 sigma_A from
+        # clip_report).  No calibration: report the DP-FedRie realized eps at this
+        # sigma for reference (it will be << target, since sigma_A >> sigma_B; the
+        # PriRFed-native (eps,delta) is the target by construction of sigma_A).
+        sigma = float(override)
+        acc = SubsampledGaussianAccountant(mu0_from_clip(C, B, sigma), q,
+                                           h=h, bound=bound)
+        realized_eps = acc.epsilon(target_delta, n_steps)
+        sigma_source = "override"
+        if verbose:
+            print(f"[DP] sigma OVERRIDE = {sigma:.4f} (PriRFed-native run); "
+                  f"DP-FedRie realized eps at this sigma = {realized_eps:.4g} "
+                  f"(<< target {target_eps}, as expected)")
+    else:
+        sigma, realized_eps = calibrate_sigma(
+            C=C, B=B, m_star=m_star, n_steps=n_steps,
+            target_eps=target_eps, target_delta=target_delta,
+            h=h, bound=bound)
+        sigma_source = "calibrated"
     config.dp_sigma = sigma
 
     bound = str(getattr(config, "dp_accountant_bound", "upper"))
@@ -90,6 +108,7 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
         "sigma": sigma, "mu0": mu0_from_clip(C, B, sigma),
         "target_eps": target_eps, "delta": target_delta,
         "realized_eps": realized_eps, "accountant_bound": bound,
+        "sigma_source": sigma_source,
         "accounting": "substitution + WOR, exact C_q(G_mu0)^{otimes n}, no CLT"
                       + ("; certified upper bound" if bound == "upper" else ""),
     }

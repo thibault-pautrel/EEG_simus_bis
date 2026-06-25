@@ -57,6 +57,7 @@ from federated.aggregation import (
     fedavg_aggregate,
     projavg_aggregate,
     rlavg_aggregate,
+    retavg_aggregate,
     identify_stiefel_keys,
     extract_stiefel_matrices_from_model,
 )
@@ -194,9 +195,10 @@ class FLServer:
         self.aggregation_strategy = getattr(config, 'fl_aggregation', 'fedavg').lower()
         self.is_spdnet = config.model_type.lower() == 'spdnet'
 
-        # projavg / rlavg need the actual client models to read the BiMap
-        # weights; fedavg works on state dicts alone.
-        self.needs_model_access = self.is_spdnet and self.aggregation_strategy in ['projavg', 'rlavg']
+        # projavg / rlavg / retavg need the actual client models to read the BiMap
+        # weights; fedavg works on state dicts alone.  retavg (PriRFed RetAvg) also
+        # needs the base point W_t, exactly like rlavg.
+        self.needs_model_access = self.is_spdnet and self.aggregation_strategy in ['projavg', 'rlavg', 'retavg']
 
         # Log configuration
         print(f"[Server] Aggregation strategy: {self.aggregation_strategy}")
@@ -216,6 +218,9 @@ class FLServer:
                 print(f"[Server] ProjAvg: uf( average of BiMap weights )  [RFedProj]")
             elif self.aggregation_strategy == 'rlavg':
                 print(f"[Server] RLAvg: retraction at W_t of averaged tangent  [RFedRL]")
+            elif self.aggregation_strategy == 'retavg':
+                print(f"[Server] RetAvg: retraction of averaged INVERSE-retractions  "
+                      f"[PriRFed baseline, Huang et al. 2026 Eq. 8]")
 
         # Training history.
         # Test-accuracy keys:
@@ -245,7 +250,8 @@ class FLServer:
             'std_test_acc': [],
             'std_test_f1': [],
             'per_client_test_acc': [],
-            'per_client_test_f1': []
+            'per_client_test_f1': [],
+            'agg_seconds': [],          # per-aggregation wall-clock (sub-task 3)
         }
 
     def get_global_state(self) -> Dict[str, torch.Tensor]:
@@ -301,6 +307,20 @@ class FLServer:
             if client_stiefel_matrices is None:
                 raise ValueError("rlavg requires client_stiefel_matrices for SPDNet")
             return rlavg_aggregate(
+                client_stiefel_matrices, client_state_dicts,
+                self.global_model, client_weights)
+
+        elif self.aggregation_strategy == 'retavg':
+            # PriRFed RetAvg (Huang et al. 2026, Eq. 8): retraction of the averaged
+            # inverse-retractions.  COMPARISON BASELINE; Stiefel-only.
+            if not self.is_spdnet:
+                print("[Warning] retavg is SPDNet-only (Stiefel manifold); "
+                      "falling back to fedavg for EEGNet "
+                      "(on the flat manifold RetAvg == FedAvg anyway).")
+                return fedavg_aggregate(client_state_dicts, client_weights)
+            if client_stiefel_matrices is None:
+                raise ValueError("retavg requires client_stiefel_matrices for SPDNet")
+            return retavg_aggregate(
                 client_stiefel_matrices, client_state_dicts,
                 self.global_model, client_weights)
 
@@ -441,11 +461,17 @@ class FLServer:
             agg_weights = client_weights
         else:
             agg_weights = [1.0] * len(client_state_dicts)
+        # Per-aggregation wall-clock (sub-task 3): isolates the cost of the
+        # aggregation rule itself (e.g. RetAvg's inverse polar retraction vs the
+        # projection-only ProjAvg/RLAvg), separable from the rest of the round.
+        import time as _time
+        _agg_t0 = _time.perf_counter()
         aggregated_state = self.aggregate_updates(
             client_state_dicts,
             client_stiefel_matrices,
             agg_weights
         )
+        agg_seconds = _time.perf_counter() - _agg_t0
 
         # FIXED: Explicit cleanup to prevent memory corruption
         # This is critical for long-running experiments with many clients
@@ -557,6 +583,7 @@ class FLServer:
         self.round_history['std_test_f1'].append(std_test_f1)
         self.round_history['per_client_test_acc'].append(per_client_test_acc)
         self.round_history['per_client_test_f1'].append(per_client_test_f1)
+        self.round_history['agg_seconds'].append(agg_seconds)
 
         round_metrics = {
             'round': round_num,
@@ -572,7 +599,8 @@ class FLServer:
             'global_test_acc': global_test_acc,      # pooled, matches centralized (primary)
             'avg_test_f1': global_test_f1,           # macro-F1 over pooled preds
             'std_test_acc': std_test_acc,
-            'std_test_f1': std_test_f1
+            'std_test_f1': std_test_f1,
+            'agg_seconds': agg_seconds,              # per-aggregation wall-clock
         }
 
         if verbose:

@@ -8,7 +8,7 @@ partitioning).
 
 Key features:
 - Supports both EEGNet (Euclidean) and SPDNet (Riemannian) models
-- Aggregation strategies: fedavg, projavg, rlavg
+- Aggregation strategies: fedavg, projavg, rlavg, retavg
 - Per-round evaluation on each client's test set
 - Tracks metrics across communication rounds
 """
@@ -265,7 +265,7 @@ def _build_arg_parser():
 
     # Federated
     p.add_argument("--aggregation", type=str, default="fedavg",
-                   choices=["fedavg", "projavg", "rlavg"])
+                   choices=["fedavg", "projavg", "rlavg", "retavg"])
     p.add_argument("--subjects-per-client", type=int, default=5,
                    help="Real EEG only; subjects grouped per client.")
     p.add_argument("--rounds", type=int, default=50)
@@ -315,6 +315,11 @@ def _build_arg_parser():
     p.add_argument("--dp-target-delta", type=float, default=1e-5)
     p.add_argument("--dp-clip-C", type=float, default=None,
                    help="Fixed clip C; default None -> global median heuristic at warmup.")
+    p.add_argument("--dp-sigma-override", type=float, default=None,
+                   help="Train at this EXACT noise sigma instead of calibrating to "
+                        "(eps,delta). Use to run the PriRFed-native budget: pass the "
+                        "Theorem-7 sigma_A from clip_report. setup_dp then skips "
+                        "calibration and reports the DP-FedRie realized eps at this sigma.")
     p.add_argument("--dp-warmup-source", type=str, default="train",
                    choices=["train", "val", "test"])
     p.add_argument("--spdnet-federation-mode", type=str, default="full",
@@ -381,6 +386,9 @@ def main():
         dp_accountant_h=args.dp_accountant_h,
         dp_accountant_bound=args.dp_accountant_bound,
     )
+    # PriRFed-native (b): train at an externally supplied sigma (e.g. Thm-7 sigma_A).
+    config.dp_sigma_override = (None if args.dp_sigma_override is None
+                                else float(args.dp_sigma_override))
     run_federated_experiment(config, src, subjects, save_dir,
                              synthetic_clients=args.synthetic_clients)
 

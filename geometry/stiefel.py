@@ -32,6 +32,7 @@ __all__ = [
     "tangent_projection",
     "lifting",
     "retraction",
+    "inverse_polar_retraction",
 ]
 
 
@@ -117,10 +118,89 @@ def retraction(W: torch.Tensor, V: torch.Tensor) -> torch.Tensor:
     return polar_projection(W.clone() + V.clone())
 
 
-# --------------------------------------------------------------------------- #
-#  Self-test
-# --------------------------------------------------------------------------- #
-if __name__ == "__main__":
+def inverse_polar_retraction(W: torch.Tensor, Y: torch.Tensor) -> torch.Tensor:
+    """Inverse of the polar retraction: the tangent vector ``V`` at ``W`` with
+    ``R_W(V) = uf(W + V) = Y``.
+
+    This is the ``R_x^{-1}`` that PriRFed's RetAvg aggregation (Huang et al. 2026,
+    Eq. 8) requires and that the projection-based ProjAvg/RLAvg rules deliberately
+    avoid.  It exists so the RetAvg baseline can be built without touching the
+    projection-only paths.
+
+    Derivation (polar retraction, column-orthonormal convention).  Writing the
+    polar factor as ``W + V = Y S`` with ``S`` symmetric positive definite (the
+    SPD factor of the polar decomposition of ``W + V``), the retraction condition
+    ``uf(W + V) = Y`` fixes the orthonormal factor to ``Y``.  Imposing tangency at
+    ``W``, ``W^T V + V^T W = 0`` with ``V = Y S - W``, gives
+
+        W^T Y S + S Y^T W = 2 I_p ,        i.e.   M S + S M^T = 2 I_p ,
+
+    a continuous Lyapunov equation in the SPD unknown ``S`` with ``M := W^T Y``.
+    It has a unique SPD solution when ``M`` has spectrum in the open right half
+    plane (equivalently ``M + M^T succ 0``), which holds whenever ``Y`` is close
+    enough to ``W`` -- the small-step regime federated rounds operate in, the same
+    domain caveat as the first-order RLAvg lifting above.  Then ``V = Y S - W`` is
+    tangent at ``W`` by construction and ``uf(W + V) = uf(Y S) = Y`` since ``S`` is
+    SPD, so ``R_W(V) = Y``.
+
+    Consistency:  ``inverse_polar_retraction(W, W) = 0`` (``M = I`` gives
+    ``S = I``), and ``retraction(W, inverse_polar_retraction(W, Y)) = Y`` exactly
+    within the well-posed neighbourhood.
+
+    Args:
+        W: Base point on the Stiefel manifold, shape ``(n, p)`` with ``n >= p``.
+        Y: Target point on the Stiefel manifold, same shape as ``W``.
+
+    Returns:
+        Tangent vector ``V`` at ``W`` with ``uf(W + V) = Y``.
+
+    Raises:
+        ValueError: if ``M + M^T`` is not positive definite (``Y`` outside the
+            well-posed neighbourhood of ``W``), where the polar retraction is not
+            invertible.
+    """
+    if W.shape != Y.shape:
+        raise ValueError(f"shape mismatch: W {tuple(W.shape)} vs Y {tuple(Y.shape)}")
+    if W.shape[0] < W.shape[1]:
+        raise ValueError(
+            f"inverse_polar_retraction expects tall (n >= p) matrices, got "
+            f"{tuple(W.shape)}.")
+    W = W.detach().clone()
+    Y = Y.detach().clone()
+    M = W.T @ Y                                   # (p, p)
+    sym_M = 0.5 * (M + M.T)
+    # Well-posedness: M + M^T must be SPD for a unique SPD Lyapunov solution.
+    evals = torch.linalg.eigvalsh(sym_M)
+    if float(evals.min()) <= 1e-9:
+        raise ValueError(
+            "inverse_polar_retraction: M + M^T is not positive definite "
+            f"(min eig {float(evals.min()):.3e}); Y is outside the well-posed "
+            "neighbourhood of W where the polar retraction is invertible.")
+    S = _solve_lyapunov_spd(M, 2.0 * torch.eye(M.shape[0], dtype=M.dtype, device=M.device))
+    S = 0.5 * (S + S.T)                           # re-symmetrise against round-off
+    return Y @ S - W
+
+
+def _solve_lyapunov_spd(M: torch.Tensor, Q: torch.Tensor) -> torch.Tensor:
+    """Solve the continuous Lyapunov equation ``M S + S M^T = Q`` for ``S``.
+
+    Solved by eigendecomposition of the symmetric part is not valid for general
+    ``M``; we use the standard Bartels--Stewart-style spectral solution via the
+    (real) eigdecomposition of ``M``.  For the small ``p x p`` BiMap blocks here
+    (p = hidden_dim, typically <= ~16) this is cheap and accurate.  We assemble
+    the solution from the Kronecker form ``(I (x) M + M (x) I) vec(S) = vec(Q)``,
+    which is well conditioned precisely when ``M`` has no two eigenvalues summing
+    to zero -- guaranteed by the SPD ``M + M^T`` check in the caller.
+    """
+    p = M.shape[0]
+    I = torch.eye(p, dtype=M.dtype, device=M.device)
+    # (I kron M) + (M kron I) acting on vec(S) (column-major vec via reshape T trick).
+    K = torch.kron(I, M) + torch.kron(M, I)
+    s = torch.linalg.solve(K, Q.reshape(-1))
+    return s.reshape(p, p)
+
+
+
     torch.manual_seed(0)
 
     def _rand_stiefel(n: int, p: int) -> torch.Tensor:

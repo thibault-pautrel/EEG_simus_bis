@@ -75,7 +75,9 @@ class FLConfig(ExperimentConfig):
     #            for EEGNet this is plain FedAvg. BatchNorm is never aggregated.
     # 'projavg': uf( average of client BiMap weights ) — RFedProj (SPDNet only).
     # 'rlavg'  : retraction at W_t of the averaged tangent — RFedRL (SPDNet only).
-    fl_aggregation: Literal['fedavg', 'projavg', 'rlavg'] = 'fedavg'
+    # 'retavg' : retraction of the averaged INVERSE-retractions — PriRFed
+    #            (Huang et al. 2026, Eq. 8) COMPARISON BASELINE (SPDNet only).
+    fl_aggregation: Literal['fedavg', 'projavg', 'rlavg', 'retavg'] = 'fedavg'
 
     # Aggregation weighting, applied IDENTICALLY to fedavg / projavg / rlavg so
     # the comparison isolates the aggregation geometry, not the weighting:
@@ -168,8 +170,10 @@ class FLConfig(ExperimentConfig):
             import warnings
             warnings.warn(
                 f"EEGNet should use 'fedavg' aggregation, got '{self.fl_aggregation}'. "
-                "Riemannian aggregations (projavg, rlavg) are for SPDNet only; "
-                "they will fall back to fedavg at runtime.",
+                "Riemannian aggregations (projavg, rlavg, retavg) are for SPDNet only; "
+                "they will fall back to fedavg at runtime. On the flat (Euclidean) "
+                "manifold RetAvg == RLAvg == ProjAvg == FedAvg exactly, so the "
+                "fallback is loss-free.",
                 stacklevel=2,
             )
         # SPDNet 'fedavg' is the intended naive (off-manifold) baseline — no warning.

@@ -37,11 +37,13 @@ from typing import Dict, List, Optional
 import torch
 import torch.nn as nn
 
-from geometry.stiefel import polar_projection, lifting, retraction
+from geometry.stiefel import (
+    polar_projection, lifting, retraction, inverse_polar_retraction,
+)
 
 __all__ = [
-    "polar_projection", "lifting", "retraction",
-    "fedavg_aggregate", "projavg_aggregate", "rlavg_aggregate",
+    "polar_projection", "lifting", "retraction", "inverse_polar_retraction",
+    "fedavg_aggregate", "projavg_aggregate", "rlavg_aggregate", "retavg_aggregate",
     "identify_stiefel_keys", "identify_batchnorm_keys",
     "extract_stiefel_matrices_from_model", "extract_stiefel_matrices_from_models",
 ]
@@ -196,6 +198,54 @@ def rlavg_aggregate(
         tangent = torch.zeros_like(base)
         for i, w in enumerate(weights):
             tangent = tangent + w * lifting(base, client_stiefel_matrices[i][name].clone())
+        agg[name] = retraction(base, tangent)
+    for name in client_state_dicts[0]:
+        if name in bn_keys or name in stiefel_keys:
+            continue
+        agg[name] = safe_weighted_average(
+            [client_state_dicts[i][name] for i in range(n)], weights)
+    return agg
+
+
+# --------------------------------------------------------------------------- #
+#  retavg (PriRFed, Huang et al. 2026 Eq. 8) — retraction of the averaged
+#  INVERSE-retractions of the uploaded local iterates.  COMPARISON BASELINE.
+# --------------------------------------------------------------------------- #
+def retavg_aggregate(
+    client_stiefel_matrices: List[Dict[str, torch.Tensor]],
+    client_state_dicts: List[Dict[str, torch.Tensor]],
+    global_model: nn.Module,
+    weights: Optional[List[float]] = None,
+) -> Dict[str, torch.Tensor]:
+    """W_{t+1} = R_{W_t}( sum_i w_i R_{W_t}^{-1}(W_i) )  for Stiefel keys;
+    Euclidean average for the rest.  W_t is the current global BiMap weight.
+    BatchNorm keys excluded (FedBN).
+
+    This is PriRFed's RetAvg aggregation (their Eq. 8), the inverse-retraction
+    counterpart of RLAvg's first-order lifting.  RLAvg lifts displacements by the
+    orthogonal projector P_{W_t}(W_i - W_t); RetAvg lifts them by the EXACT inverse
+    polar retraction R_{W_t}^{-1}(W_i), then retracts the average back.  It is kept
+    SELECTABLE alongside fedavg/projavg/rlavg purely as a baseline; the projection-
+    only paths are unaffected.
+
+    Cost vs the projection rules (per round, k clients, BiMap dim p): RetAvg solves
+    k continuous Lyapunov equations (one per client per Stiefel key, O(p^3) each)
+    for the inverse retractions, versus k cheap tangent projections for RLAvg and a
+    single sum for ProjAvg, plus one shared final polar factor (uf) for all three.
+    """
+    n = len(client_stiefel_matrices)
+    weights = _normalize_weights(weights, n)
+    global_stiefel = extract_stiefel_matrices_from_model(global_model)
+    stiefel_keys = set(global_stiefel)
+    bn_keys = identify_batchnorm_keys(client_state_dicts[0])
+
+    agg = OrderedDict()
+    for name in stiefel_keys:
+        base = global_stiefel[name].clone()
+        tangent = torch.zeros_like(base)
+        for i, w in enumerate(weights):
+            tangent = tangent + w * inverse_polar_retraction(
+                base, client_stiefel_matrices[i][name].clone())
         agg[name] = retraction(base, tangent)
     for name in client_state_dicts[0]:
         if name in bn_keys or name in stiefel_keys:
