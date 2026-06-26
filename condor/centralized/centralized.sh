@@ -52,7 +52,7 @@ lookup_hparams() {
     BNCI2014_001:spdnet)        HIDDEN=16;   BATCH=24;   EPS=8e-5; LR=3e-3 ;;
     BNCI2014_001:eegnet)                     BATCH=64;             LR=3e-3 ;;
 
-    Weibo2014:spdnet)           HIDDEN=TODO; BATCH=16; EPS=2e-5; LR=3e-3 ;;
+    Weibo2014:spdnet)           HIDDEN=20; BATCH=16; EPS=2e-5; LR=3e-3 ;;
     Weibo2014:eegnet)                        BATCH=64;           LR=3e-3 ;;
 
     Cho2017:spdnet)             HIDDEN=16; BATCH=32; EPS=6e-5; LR=3e-3 ;;
