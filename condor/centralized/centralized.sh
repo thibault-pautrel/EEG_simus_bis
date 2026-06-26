@@ -38,7 +38,7 @@ TASK=all_classes
 EPOCHS=300
 RESAMPLE=128                 # never upsamples; >128 Hz datasets downsample to 128
 
-MODELS=(spdnet eegnet)                 # run in this order, sequentially
+MODELS=(eegnet)                 # run in this order, sequentially
 SEEDS=(7 42 123 400 800 1200 1600 2000 2400 2800)   # sweep's 7/42/123 + 7 evenly spaced (10 seeds)
 
 # --- per-(dataset, model) best hyperparameters ------------------------------
