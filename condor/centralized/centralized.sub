@@ -1,0 +1,36 @@
+# file: condor/centralized/centralized.sub
+# Centralized baseline -- ONE sequential job. The dataset is hardcoded in
+# centralized.sh (DATASET= line); to run another dataset, edit that line and
+# resubmit. No submit variables needed.
+#
+#   mkdir -p /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/logs
+#   condor_submit centralized.sub
+#
+# The job runs spdnet (all seeds) then eegnet (all seeds), one at a time.
+
+universe              = vanilla
+executable            = /bin/bash
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/centralized.sh"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+
+request_cpus          = 4
+request_memory        = 16384
+# CPU-only by default (matches the sweeps, which ran without a GPU on this pool).
+# device="cuda" in the runner falls back to CPU automatically when no GPU is
+# present, so no code change is needed. EEGNet is slower on CPU but works.
+# Only uncomment the next line if `condor_status -constraint 'TotalGpus>0'`
+# shows GPU slots you can actually use:
+#request_gpus         = 1
+# Bump request_memory for high-channel datasets (Schirrmeister2017 128 ch, Cho2017).
+
+# Logs named by Condor cluster id so successive submits (different datasets)
+# don't clobber each other. The real per-seed training logs live under
+# centralized/<dataset>/<model>/seed<seed>/run.log .
+output                = /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/logs/centralized_$(Cluster).out
+error                 = /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/logs/centralized_$(Cluster).err
+log                   = /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/logs/centralized_$(Cluster).log
+
+# Exactly ONE job; all sequencing happens inside centralized.sh.
+queue
