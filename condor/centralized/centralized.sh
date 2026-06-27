@@ -16,7 +16,7 @@ set -uo pipefail
 # >>> SET THE DATASET HERE (change this one line for other datasets) <<<
 # Must match a key of DATASET_CONFIGS:
 #   BNCI2014_001 | Weibo2014 | Cho2017 | Schirrmeister2017 | PhysionetMI
-DATASET="Weibo2014"
+DATASET="Cho2017"
 
 # --- environment ------------------------------------------------------------
 BASE=/uds_data/listic/thibaultp/EEG_simus_bis
@@ -38,7 +38,7 @@ TASK=all_classes
 EPOCHS=300
 RESAMPLE=128                 # never upsamples; >128 Hz datasets downsample to 128
 
-MODELS=(eegnet)                 # run in this order, sequentially
+MODELS=(spdnet eegnet)                 # run in this order, sequentially
 SEEDS=(7 42 123 400 800 1200 1600 2000 2400 2800)   # sweep's 7/42/123 + 7 evenly spaced (10 seeds)
 
 # --- per-(dataset, model) best hyperparameters ------------------------------
@@ -62,7 +62,7 @@ lookup_hparams() {
     Schirrmeister2017:eegnet)                BATCH=64;           LR=3e-3 ;;
 
     PhysionetMI:spdnet)         HIDDEN=16; BATCH=16; EPS=1e-4; LR=3e-3 ;;
-    PhysionetMI:eegnet)                      BATCH=64;           LR=3e-3 ;;
+    PhysionetMI:eegnet)                      BATCH=32;           LR=3e-3 ;;
 
     *) echo "FATAL: no hparam entry for '$1' -- add a case row"; return 3 ;;
   esac
