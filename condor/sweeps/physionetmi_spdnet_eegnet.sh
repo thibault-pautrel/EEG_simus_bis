@@ -45,7 +45,7 @@ echo "== SPDNet PhysionetMI START: $(date -Is) -> $SPD_OUT/sweep.log =="
 python experiments/spdnet_hparam_sweep.py \
   --dataset PhysionetMI --subjects $SUBJECTS \
   --hidden-dims 16 32 --batch-sizes 16 64 \
-  --epsilons 6e-5 --learning-rates 3e-4 1e-3 3e-3 \
+  --epsilons 1e-4 --learning-rates 3e-4 1e-3 3e-3 \
   --seeds 42 7 123 --epochs 300 --resample 128 \
   --output-dir "$SPD_OUT" > "$SPD_LOG" 2>&1
 spd_rc=$?; cp -f "$SPD_LOG" "$SPD_OUT/sweep.log" 2>/dev/null || true

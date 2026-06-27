@@ -61,8 +61,8 @@ lookup_hparams() {
     Schirrmeister2017:spdnet)   HIDDEN=16; BATCH=32; EPS=4e-6; LR=3e-3 ;;
     Schirrmeister2017:eegnet)                BATCH=64;           LR=3e-3 ;;
 
-    PhysionetMI:spdnet)         HIDDEN=TODO; BATCH=TODO; EPS=TODO; LR=TODO ;;
-    PhysionetMI:eegnet)                      BATCH=TODO;           LR=TODO ;;
+    PhysionetMI:spdnet)         HIDDEN=16; BATCH=16; EPS=1e-4; LR=3e-3 ;;
+    PhysionetMI:eegnet)                      BATCH=64;           LR=3e-3 ;;
 
     *) echo "FATAL: no hparam entry for '$1' -- add a case row"; return 3 ;;
   esac
