@@ -1,5 +1,9 @@
 # clip_report.sub — HTCondor submit for clip_report.sh (disposable).
 #   condor_submit clip_report.sub   (then read clip_report.out)
+#
+# Runs whatever datasets clip_report.sh is set to (its DATASETS default = all five;
+# Schirrmeister/PhysionetMI auto-skip until their T is filled in lookup_cell).
+# To run just one dataset, edit the DATASETS default at the top of clip_report.sh.
 universe       = vanilla
 executable     = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_reports/clip_report.sh
 initialdir     = /uds_data/listic/thibaultp/EEG_simus_bis

@@ -10,7 +10,7 @@
 #   CENTRAL_ROOT  results root to scan        (default $BASE/centralized)
 #   OUT_DIR       where the CSVs/table go      (default $BASE/summaries/centralized)
 #   DATASETS      space-separated dataset list to restrict the scan
-#                 (default "BNCI2014_001"; set DATASETS="" to scan ALL datasets)
+#                 (default "BNCI2014_001 Cho2017 Weibo2014"; set DATASETS="" for ALL)
 #   PERCENTILE    pctl of best_epoch for T     (default 75)
 #   LOCAL_EPOCHS  planned fl_local_epochs       (default 1; T = ceil(best_ep_pctl/LE))
 set -uo pipefail
@@ -23,7 +23,7 @@ export PYTHONUNBUFFERED=1
 SCRIPT="$BASE/experiments/aggregate_centralized.py"   # place the .py here
 CENTRAL_ROOT="${CENTRAL_ROOT:-$BASE/centralized}"
 OUT_DIR="${OUT_DIR:-$BASE/summaries/centralized}"     # NOT inside a package dir
-DATASETS="${DATASETS-BNCI2014_001}"                   # default: BNCI only; "" = all
+DATASETS="${DATASETS-BNCI2014_001 Cho2017 Weibo2014}"   # default: BNCI+Cho+Weibo; "" = all
 PERCENTILE="${PERCENTILE:-75}"
 LOCAL_EPOCHS="${LOCAL_EPOCHS:-1}"
 [ -f "$SCRIPT" ]        || { echo "FATAL: aggregator not found at $SCRIPT"; exit 1; }
