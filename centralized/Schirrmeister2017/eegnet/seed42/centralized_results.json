@@ -1,0 +1,112 @@
+{
+  "config": {
+    "experiment_name": "centralized_Schirrmeister2017",
+    "run_name": "eegnet_Schirrmeister2017_seed42",
+    "description": "",
+    "seed": 42,
+    "data_split_seed": 42,
+    "deterministic": true,
+    "dataset": "Schirrmeister2017",
+    "subjects": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10,
+      11,
+      12,
+      13,
+      14
+    ],
+    "split_type": "random",
+    "data_type": "raw",
+    "task": "all_classes",
+    "resample": 128.0,
+    "fmin": 8.0,
+    "fmax": 32.0,
+    "normalization_type": "per_trial",
+    "cov_estimator": "scm",
+    "cov_shrinkage": 0.0,
+    "cov_regularization": 0.0,
+    "batch_size": 64,
+    "num_workers": 0,
+    "val_size": 0.1,
+    "test_size": 0.15,
+    "model_type": "eegnet",
+    "eegnet_F1": 8,
+    "eegnet_D": 2,
+    "eegnet_F2": null,
+    "eegnet_kern_length": null,
+    "eegnet_dropout": 0.5,
+    "eegnet_dropout_type": "Dropout",
+    "spdnet_hidden_dim": null,
+    "spdnet_use_batch_norm": false,
+    "spdnet_epsilon": 0.0001,
+    "spdnet_dropout": 0.0,
+    "spdnet_seed": null,
+    "spdnet_trace_normalize": true,
+    "epochs": 300,
+    "learning_rate": 0.003,
+    "weight_decay": 0.0,
+    "early_stopping_patience": 75,
+    "loss_type": "cross_entropy",
+    "label_smoothing": 0.0,
+    "focal_gamma": 2.0,
+    "use_class_weights": false,
+    "device": "cuda",
+    "data_root": "./data",
+    "save_root": "./experiments"
+  },
+  "dataset": {
+    "train_samples": 10112,
+    "val_samples": 1349,
+    "test_samples": 2023
+  },
+  "model": {
+    "type": "eegnet",
+    "n_parameters": 4180
+  },
+  "training": {
+    "best_val_acc": 0.7976278724981468,
+    "best_val_loss": 0.507544505587324,
+    "final_epoch": 299
+  },
+  "test_metrics": {
+    "accuracy": 0.8017795353435492,
+    "f1_macro": 0.801933993999284,
+    "precision_macro": 0.8073841014629816,
+    "recall_macro": 0.8017747426916605,
+    "loss": 0.4625849334603186
+  },
+  "per_class_metrics": {
+    "f1": [
+      0.8560533841754051,
+      0.7647058823529411,
+      0.8447729672650475,
+      0.7422037422037422
+    ],
+    "precision": [
+      0.8268876611418048,
+      0.7147766323024055,
+      0.9049773755656109,
+      0.7828947368421053
+    ],
+    "recall": [
+      0.8873517786561265,
+      0.8221343873517787,
+      0.7920792079207921,
+      0.7055335968379447
+    ],
+    "support": [
+      506,
+      506,
+      505,
+      506
+    ]
+  }
+}
