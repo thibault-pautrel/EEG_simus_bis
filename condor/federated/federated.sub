@@ -1,0 +1,44 @@
+# file: condor/federated/federated.sub
+# Federated full matrix for ONE dataset -- ONE sequential job. The dataset and the
+# (phase / FC / aggregation / seed) loops are all inside federated.sh; to run
+# another dataset, edit the DATASET= line there and resubmit. No submit vars.
+#
+#   mkdir -p /uds_data/listic/thibaultp/EEG_simus_bis/condor/federated/logs
+#   condor_submit federated.sub
+#
+# The job runs, sequentially and one python process at a time:
+#   spdnet x {nodp,dp} x {fullfc,localfc} x {projavg,rlavg,retavg} x seeds, then
+#   eegnet x {nodp,dp} x {fullfc,localfc} x {fedavg}                 x seeds.
+# Resume after preemption: completed runs (fl_results.json) are skipped unless
+# FORCE=1 is set in the environment.
+universe              = vanilla
+executable            = /bin/bash
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/federated/federated.sh"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+
+# ---------------------------------------------------------------------------
+# GPU: STRONGLY recommended for the DP phase. DP local training does per-sample
+# microbatched backward passes (B per-sample grads per step), which is ~B times
+# heavier than the non-DP path and slow on CPU. The tangent_noise patch draws
+# noise on a CPU generator and moves it to the parameter device, so CUDA is safe.
+# Check for usable GPU slots first:   condor_status -constraint 'TotalGpus>0'
+# then uncomment:
+#request_gpus         = 1
+#
+# Pure non-DP (PHASES=(nodp) in the .sh) runs fine CPU-only, matching the
+# centralized pool. A practical workflow: submit non-DP CPU first to validate,
+# then submit the DP phase with request_gpus=1 enabled.
+# ---------------------------------------------------------------------------
+
+# Logs named by Condor cluster id so successive submits don't clobber each other.
+# Per-run training logs live under federated/<dataset>/<model>/<phase>/<fc>/<agg>/seed<seed>/run.log
+output                = /uds_data/listic/thibaultp/EEG_simus_bis/condor/federated/logs/federated_$(Cluster).out
+error                 = /uds_data/listic/thibaultp/EEG_simus_bis/condor/federated/logs/federated_$(Cluster).err
+log                   = /uds_data/listic/thibaultp/EEG_simus_bis/condor/federated/logs/federated_$(Cluster).log
+# Exactly ONE job; all sequencing happens inside federated.sh.
+queue

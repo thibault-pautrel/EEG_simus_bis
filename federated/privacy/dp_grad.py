@@ -82,7 +82,8 @@ def federated_param_groups(model: nn.Module,
 def tangent_noise(W: torch.Tensor, sigma: float, is_stiefel: bool,
                   generator: Optional[torch.Generator] = None) -> torch.Tensor:
     """P_x xi with xi ~ N(0, sigma^2 I) ambient; P_x = Stiefel tangent proj or identity."""
-    xi = torch.randn(W.shape, generator=generator, device=W.device, dtype=W.dtype) * sigma
+    xi = torch.randn(W.shape, generator=generator, dtype=W.dtype) * sigma   # CPU RNG
+    xi = xi.to(W.device)
     return tangent_projection(W.detach(), xi) if is_stiefel else xi
 
 
@@ -172,12 +173,17 @@ def dp_local_step(model: nn.Module, optimizer: "torch.optim.Optimizer",
           manifold retraction / max-norm constraint.
 
     Local params are never released to the server, so they carry no privacy cost
-    under HBC and are trained by the plain optimiser.  Returns the batch loss.
+    under HBC and are trained by the plain optimiser.  Returns (batch loss,
+    train-mode logits); the logits are the caller's accuracy source, so BN
+    running stats update exactly once per step (no second forward).
     """
-    # (a) ordinary backward: local-param grads + BN running-stat update
+    # (a) ordinary backward: local-param grads + BN running-stat update.
+    # Capture the train-mode logits so the caller can compute accuracy without a
+    # second forward (which would update BN running stats a second time per step).
     model.train()
     optimizer.zero_grad()
-    loss = criterion(model(x), y)
+    logits = model(x)
+    loss = criterion(logits, y)
     loss.backward()
 
     # (b) privatised federated grads, BN frozen
@@ -196,4 +202,4 @@ def dp_local_step(model: nn.Module, optimizer: "torch.optim.Optimizer",
         model.apply_constraints()
     if hasattr(model, "project_stiefel"):          # SPDNet Option B retraction
         model.project_stiefel()
-    return float(loss.detach())
+    return float(loss.detach()), logits.detach()

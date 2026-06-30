@@ -108,7 +108,7 @@ class FLConfig(ExperimentConfig):
     # Clip constant. NaN -> set by the global median heuristic at warmup;
     # a finite value pins C (and skips the heuristic). inf disables clipping.
     dp_clip_C: float = float("nan")
-    dp_warmup_source: str = "train"          # 'train' | 'val' | 'test'
+    dp_warmup_source: str = "val"            # 'train' | 'val' | 'test'
     dp_warmup_max_per_client: int = 512
     # Per-step noise std on the AVERAGED clipped gradient (mu0 = 2C/(B*sigma)).
     # Set by sigma-calibration at run setup; 0 disables noise.

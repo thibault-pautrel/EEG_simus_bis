@@ -90,11 +90,15 @@ class DPFLClient(FLClient):
                     continue
                 inputs = inputs.to(self.device, non_blocking=True)
                 labels = labels.to(self.device, non_blocking=True)
-                loss = dp_local_step(model, optimizer, inputs, labels, criterion,
-                                     groups, C=C, sigma=sigma, generator=self._dp_gen,
-                                     apply_constraints=apply_constraints)
+                loss, logits = dp_local_step(
+                    model, optimizer, inputs, labels, criterion,
+                    groups, C=C, sigma=sigma, generator=self._dp_gen,
+                    apply_constraints=apply_constraints)
+                # Accuracy from the step's existing train-mode logits — no second
+                # forward, so BN running stats update exactly once per step
+                # (matches the non-DP FLClient.train_local cadence).
                 with torch.no_grad():
-                    preds = model(inputs).argmax(1)
+                    preds = logits.argmax(1)
                     total_correct += int((preds == labels).sum())
                 total_samples += B
                 total_loss += loss * B

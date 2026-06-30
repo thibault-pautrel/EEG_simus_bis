@@ -320,7 +320,7 @@ def _build_arg_parser():
                         "(eps,delta). Use to run the PriRFed-native budget: pass the "
                         "Theorem-7 sigma_A from clip_report. setup_dp then skips "
                         "calibration and reports the DP-FedRie realized eps at this sigma.")
-    p.add_argument("--dp-warmup-source", type=str, default="train",
+    p.add_argument("--dp-warmup-source", type=str, default="val",
                    choices=["train", "val", "test"])
     p.add_argument("--spdnet-federation-mode", type=str, default="full",
                    choices=["full", "bimap_only"])

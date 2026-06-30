@@ -1,0 +1,33 @@
+# file: condor/postprocess/aggregate_centralized.sub
+# Aggregate centralized runs across seeds (all datasets at once) -> seed-averaged
+# metrics + final/best-epoch distribution + suggested FL round budget T.
+# Post-processing only: CPU, reads ~100 small JSONs, runs in seconds.
+#
+#   mkdir -p /uds_data/listic/thibaultp/EEG_simus_bis/condor/postprocess/logs
+#   condor_submit aggregate_centralized.sub
+#
+# The dataset scan is automatic (no DATASET line to edit). Knobs (CENTRAL_ROOT,
+# OUT_DIR, PERCENTILE, LOCAL_EPOCHS) have defaults in the .sh; override via the
+# environment line below if needed.
+universe              = vanilla
+executable            = /bin/bash
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/postprocess/aggregate_centralized.sh"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 1
+request_memory        = 4000
+request_disk          = 1000000
+# CPU-only post-processing -- no request_gpus (matches the pool default).
+#
+# Optional: override the .sh defaults without editing it. Uncomment & adjust:
+#environment          = "PERCENTILE=75 LOCAL_EPOCHS=1 OUT_DIR=/uds_data/listic/thibaultp/EEG_simus_bis/summaries/centralized"
+#
+# Logs named by Condor cluster id so successive submits don't clobber each other.
+# The aggregator's real outputs (table to stdout, CSVs) go to OUT_DIR, default
+# /uds_data/listic/thibaultp/EEG_simus_bis/summaries/centralized .
+output                = /uds_data/listic/thibaultp/EEG_simus_bis/condor/postprocess/logs/aggregate_centralized_$(Cluster).out
+error                 = /uds_data/listic/thibaultp/EEG_simus_bis/condor/postprocess/logs/aggregate_centralized_$(Cluster).err
+log                   = /uds_data/listic/thibaultp/EEG_simus_bis/condor/postprocess/logs/aggregate_centralized_$(Cluster).log
+# Exactly ONE job.
+queue
