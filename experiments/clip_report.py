@@ -19,7 +19,7 @@ tangent space for the BiMap), plus the downstream privacy quantities that C feed
                  steps/epoch=ceil(m_max/B), n_steps=epoch_budget*steps/epoch.
 
 C itself is budget-independent; sigma/mu0/n_steps depend on --epoch-budget (set it to
-the per-dataset median centralized epoch count for a faithful number).  Use
+the per-dataset p75 centralized epoch count for a faithful number).  Use
 --warmup-source val to compute C off a held-out split (keeps it outside the formal
 budget).
 

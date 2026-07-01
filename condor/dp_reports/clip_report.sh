@@ -43,30 +43,30 @@ export TMPDIR=/uds_data/listic/thibaultp/tmp
 export PYTHONUNBUFFERED=1
 
 # --- knobs (env-overridable) ------------------------------------------------
-ALL_DATASETS="BNCI2014_001 Cho2017 Weibo2014 Schirrmeister2017 PhysionetMI"
+ALL_DATASETS="BNCI2014_001"
 # To run ONE dataset under a bare `condor_submit clip_report.sub`, replace
 # "$ALL_DATASETS" below with e.g. "BNCI2014_001" (env DATASETS still overrides if set).
 DATASETS="${DATASETS:-$ALL_DATASETS}"          # empty -> handled below as "all"
 [ -z "$DATASETS" ] && DATASETS="$ALL_DATASETS"
 OUT_BASE="${OUT_DIR:-$BASE/summaries/clip_report}"
-SEEDS="${SEEDS:-7 42 123}"
+SEEDS="${SEEDS:-7 42 123 400 800 1200 1600 2000 2400 2800}"
 DELTA="${DELTA:-1e-5}"
 WARMUP="${WARMUP:-val}"
 DEVICE="${DEVICE:-cpu}"
 RESAMPLE="${RESAMPLE:-128}"
 
 # DP_EPS_LIST MUST match federated.sh. Edit BOTH together.
-DP_EPS_LIST=(20.0 8.0 3.0 1.0)
+DP_EPS_LIST=(50.0 30.0 20.0 15.0 10.0 8.0 6.0 3.0 2.0 1.0)
 
 # --- per-(dataset, model) faithful config -----------------------------------
 # Mirrors federated.sh lookup_hparams (HIDDEN BATCH EPS) and lookup_rounds (T).
 # spdnet: needs HIDDEN, EPS, BATCH, T.   eegnet: needs BATCH, T (no eps/hidden).
-# T entries: BNCI 154/222, Cho 106/207, Weibo 193/225; Schirr/Physionet still TODO.
+# T entries: BNCI 154/236, Cho 106/207, Weibo 193/225; Schirr/Physionet still TODO.
 lookup_cell() {   # $1 = "dataset:model"  -> sets HIDDEN BATCH EPS T (TODO if unset)
   HIDDEN=TODO; BATCH=TODO; EPS=TODO; T=TODO
   case "$1" in
     BNCI2014_001:spdnet)        HIDDEN=16; BATCH=24; EPS=8e-5; T=154 ;;
-    BNCI2014_001:eegnet)                   BATCH=64;           T=222 ;;
+    BNCI2014_001:eegnet)                   BATCH=64;           T=236 ;;
 
     Cho2017:spdnet)             HIDDEN=16; BATCH=32; EPS=6e-5; T=106 ;;
     Cho2017:eegnet)                        BATCH=32;           T=207 ;;

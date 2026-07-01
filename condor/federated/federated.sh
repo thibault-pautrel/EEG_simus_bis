@@ -100,7 +100,7 @@ done; return 0; }
 # Ignore the CSV's T_suggest_dataset (max over models) -- the per-model gap is the
 # point. Values below from the 3-dataset aggregate (p75 of best_epoch_est):
 #   BNCI2014_001: spdnet 154 (clean; 1 ceiling run, above p75)
-#                 eegnet 222 (LOWER bound, 3/10 ceiling) -> raise toward 300 if climbing
+#                 eegnet 236 (LOWER bound, 3/10 ceiling) -> raise toward 300 if climbing
 #   Cho2017:      spdnet 106 (clean, 0/10 ceiling -- fastest cell)
 #                 eegnet 207 (clean; 1 ceiling run, above p75)
 #   Weibo2014:    spdnet 193 (clean, 0/10 ceiling)
@@ -109,7 +109,7 @@ lookup_rounds() {
   ROUNDS=TODO
   case "$1" in
     BNCI2014_001:spdnet)        ROUNDS=154 ;;
-    BNCI2014_001:eegnet)        ROUNDS=222 ;;   # lower bound (3/10 ceiling); raise toward 300 if FL still climbing
+    BNCI2014_001:eegnet)        ROUNDS=236 ;;   # lower bound (3/10 ceiling); raise toward 300 if FL still climbing
 
     Cho2017:spdnet)             ROUNDS=106 ;;
     Cho2017:eegnet)             ROUNDS=207 ;;
