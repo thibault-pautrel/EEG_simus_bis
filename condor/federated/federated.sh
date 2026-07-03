@@ -19,7 +19,7 @@
 set -uo pipefail
 
 # >>> SET THE DATASET HERE (change this one line for other datasets) <<<
-DATASET="BNCI2014_001"
+DATASET="Cho2017"   # BNCI2014_001, Weibo2014, Cho2017, Schirrmeister2017
 
 # --- environment ------------------------------------------------------------
 BASE=/uds_data/listic/thibaultp/EEG_simus_bis
@@ -43,12 +43,17 @@ TASK=all_classes
 RESAMPLE=128                 # never upsamples; >128 Hz datasets downsample to 128
 # ROUNDS (T) is PER (dataset, model) -- see lookup_rounds() below. It is calibrated
 # from the centralized convergence epoch (p75 of best_epoch_est = final_epoch -
-# patience), NOT blindly 300. Per-model (not one dataset-wide T) because the two
+# patience), NOT blindly 500. Per-model (not one dataset-wide T) because the two
 # architectures converge at different epochs and a too-large T inflates DP noise
 # (sigma scales with T*tau) for the faster model. Same T is used for that model's
 # non-DP AND every DP eps -> within-model consistency preserved.
 LOCAL_EPOCHS=1               # local epochs per round (1 round ~ 1 centralized epoch)
-SUBJ_PER_CLIENT=3            # BNCI2014_001: 9 subjects -> 3 clients [1..3],[4..6],[7..9]
+# subjects-per-client is PER DATASET (must match clip_report.sh spc_for):
+#   Weibo2014: 2 -> 10 subjects / 2 = 5 clean clients.
+#   BNCI2014_001: 3 -> 9 subjects / 3 = 3 clients.
+#   Cho2017: 2 -> 52 subjects / 2 = 26 clients.
+#   Schirrmeister2017: 2 -> 14 subjects / 2 = 7 clients.
+SUBJ_PER_CLIENT=2            
 CLIENT_FRACTION=1.0          # FULL participation (required by the DP accountant)
 
 # DP target: SWEEP these privacy budgets (target eps) in the 'dp' phase.
@@ -58,9 +63,9 @@ DP_DELTA=1e-5
 DP_WARMUP_SRC=val            # clip C from held-out val -> C stays out of the budget
 
 MODELS=(spdnet eegnet)       # sequential, in this order
-PHASES=(nodp)             # comment 'dp' to run only the fast non-DP half first
+PHASES=(nodp)                # non-DP only (plateau check + paper's non-DP results)
 FC_MODES=(fullfc localfc)    # fullfc = aggregate head; localfc = personalised local head
-SEEDS=(7 42 123 400 800 1200 1600 2000 2400 2800)             # first pass; centralized used 7 42 123 400 800 1200 1600 2000 2400 2800
+SEEDS=(7 42 123 400 800 1200 1600 2000 2400 2800)    #For 10, append 1200 1600 2000 2400 2800.
 
 # --- per-(dataset, model) hyperparameters (from centralized best) -----------
 lookup_hparams() {
@@ -69,7 +74,6 @@ lookup_hparams() {
     BNCI2014_001:spdnet)        HIDDEN=16; BATCH=24; EPS=8e-5; LR=3e-3 ;;
     BNCI2014_001:eegnet)                   BATCH=64;           LR=3e-3 ;;
 
-    # Fill these from each dataset's centralized best_config before running them:
     Weibo2014:spdnet)           HIDDEN=20; BATCH=16; EPS=2e-5; LR=3e-3 ;;
     Weibo2014:eegnet)                      BATCH=64;           LR=3e-3 ;;
     Cho2017:spdnet)             HIDDEN=16; BATCH=32; EPS=6e-5; LR=3e-3 ;;
@@ -94,31 +98,28 @@ done; return 0; }
 # patience, from aggregate_centralized.py. Per MODEL, not per dataset, because
 # spdnet (few params) converges earlier than eegnet in EVERY dataset; capping
 # spdnet at eegnet's T would inflate its DP sigma (sigma ~ T*tau) for nothing.
-# CEILING CAVEAT: if a cell's centralized seeds hit the 300 epoch ceiling, its
-# best_epoch_est is a LOWER bound -> do NOT trim T down from it; round up and let
-# the FL plateau decide. Verify on the non-DP FL curve that each cell plateaus by T.
-# Ignore the CSV's T_suggest_dataset (max over models) -- the per-model gap is the
-# point. Values below from the 3-dataset aggregate (p75 of best_epoch_est):
-#   BNCI2014_001: spdnet 154 (clean; 1 ceiling run, above p75)
-#                 eegnet 236 (LOWER bound, 3/10 ceiling) -> raise toward 300 if climbing
-#   Cho2017:      spdnet 106 (clean, 0/10 ceiling -- fastest cell)
-#                 eegnet 207 (clean; 1 ceiling run, above p75)
-#   Weibo2014:    spdnet 193 (clean, 0/10 ceiling)
-#                 eegnet 225 (HARD lower bound, 4/10 ceiling) -> budget toward 300
+# All values below are from the CLEAN 500-epoch recalibration (no ceiling pins;
+# hit_ceiling=0 for every seed) -> exact p75, not lower bounds:
+#   BNCI2014_001: spdnet 154   eegnet 236
+#   Cho2017:      spdnet 106   eegnet 207   
+#   Weibo2014:    spdnet 172   eegnet 202   
+# Verify on the non-DP FL curve that each cell plateaus by T; if a cell is still
+# climbing at T, raise it; if it flattened well before T, you may lower it (which
+# directly cuts DP sigma). Ignore the CSV's T_suggest_dataset (max over models).
 lookup_rounds() {
   ROUNDS=TODO
   case "$1" in
     BNCI2014_001:spdnet)        ROUNDS=154 ;;
-    BNCI2014_001:eegnet)        ROUNDS=236 ;;   # lower bound (3/10 ceiling); raise toward 300 if FL still climbing
+    BNCI2014_001:eegnet)        ROUNDS=236 ;;
 
     Cho2017:spdnet)             ROUNDS=106 ;;
     Cho2017:eegnet)             ROUNDS=207 ;;
 
-    Weibo2014:spdnet)           ROUNDS=193 ;;
-    Weibo2014:eegnet)           ROUNDS=225 ;;   # hard lower bound (4/10 ceiling); budget toward 300
+    Weibo2014:spdnet)           ROUNDS=172 ;;   # clean 500-epoch p75 (was 193)
+    Weibo2014:eegnet)           ROUNDS=202 ;;   # clean 500-epoch p75 (was 225 hard lower-bound)
 
     # Still unfilled -- fill from Schirrmeister's aggregate_centralized.py output:
-    Schirrmeister2017:spdnet)   ROUNDS=TODO ;;   # likely ceiling-limited -> budget high
+    Schirrmeister2017:spdnet)   ROUNDS=TODO ;;
     Schirrmeister2017:eegnet)   ROUNDS=TODO ;;
 
     *) echo "FATAL: no ROUNDS entry for '$1' -- add a case row"; return 3 ;;
@@ -135,8 +136,8 @@ esac; }
 
 echo "== host =="; hostname
 nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader || echo "(no GPU visible)"
-echo "== federated ${DATASET} subjects=[ALL] results->${RESULTS_ROOT} START: $(date -Is) =="
-echo "== DP eps sweep: ${DP_EPS_LIST[*]} (delta=${DP_DELTA}) =="
+echo "== federated ${DATASET} subjects=[ALL] spc=${SUBJ_PER_CLIENT} results->${RESULTS_ROOT} START: $(date -Is) =="
+echo "== phases: ${PHASES[*]}  seeds: ${SEEDS[*]} =="
 
 overall_rc=0
 FAILED=()
@@ -155,7 +156,7 @@ for MODEL in "${MODELS[@]}"; do
 
   echo ""
   echo "############################################################"
-  echo "# ${MODEL}  hp{hidden=${HIDDEN} batch=${BATCH} eps=${EPS} lr=${LR}}  T=${ROUNDS}"
+  echo "# ${MODEL}  hp{hidden=${HIDDEN} batch=${BATCH} eps=${EPS} lr=${LR}}  T=${ROUNDS}  spc=${SUBJ_PER_CLIENT}"
   echo "############################################################"
 
   for PHASE in "${PHASES[@]}"; do

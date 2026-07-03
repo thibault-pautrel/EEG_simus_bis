@@ -16,7 +16,7 @@ set -uo pipefail
 # >>> SET THE DATASET HERE (change this one line for other datasets) <<<
 # Must match a key of DATASET_CONFIGS:
 #   BNCI2014_001 | Weibo2014 | Cho2017 | Schirrmeister2017 | PhysionetMI
-DATASET="Weibo2014"
+DATASET="Schirrmeister2017"
 
 # --- environment ------------------------------------------------------------
 BASE=/uds_data/listic/thibaultp/EEG_simus_bis
