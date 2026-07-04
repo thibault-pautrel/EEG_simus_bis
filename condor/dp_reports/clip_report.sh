@@ -37,7 +37,7 @@ export TMPDIR=/uds_data/listic/thibaultp/tmp
 export PYTHONUNBUFFERED=1
 
 # --- knobs (env-overridable) ------------------------------------------------
-ALL_DATASETS="BNCI2014_001 Weibo2014 Cho2017"
+ALL_DATASETS="BNCI2014_001"
 # For a bare `condor_submit`, this default is what runs. Change it (or set env
 # DATASETS="...") to preview a different dataset.
 DATASETS="${DATASETS:-$ALL_DATASETS}"
