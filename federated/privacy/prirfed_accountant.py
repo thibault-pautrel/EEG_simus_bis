@@ -84,62 +84,103 @@ __all__ = [
 # --------------------------------------------------------------------------- #
 #  Theorem-7 outer wrapper at rho = 1
 # --------------------------------------------------------------------------- #
+def _amplify(eps_r: float, rho: float) -> float:
+    """Client-subsampling amplification (Thm 7 / Subsampling Lemma 1):
+    eps_tilde = log(1 + rho*(e^{eps_r} - 1)).  rho=1 -> eps_tilde = eps_r.
+
+    NOTE (threat model): this amplification is only SOUND when the participation
+    pattern is hidden from the adversary.  Under an honest-but-curious server with
+    observable participation (our setting, and arguably PriRFed's own eavesdropping
+    adversary), rho MUST be 1.  rho < 1 is provided ONLY to report PriRFed under its
+    paper-native accounting as an a-fortiori comparison.
+    """
+    if rho >= 1.0:
+        return eps_r
+    if not math.isfinite(eps_r):
+        return math.inf
+    return math.log1p(rho * math.expm1(eps_r))
+
+
 def prirfed_theorem7_epsilon(
     acc: SubsampledGaussianAccountant,
     tau: int,
     T: int,
     target_delta: float,
     *,
+    rho: float = 1.0,
     n_dhat: int = 96,
 ) -> Tuple[float, Dict[str, float]]:
-    """PriRFed Theorem-7 epsilon at full participation, for a given mechanism.
+    """PriRFed Theorem-7 epsilon for a given mechanism, at client sampling rate rho.
 
     The per-round per-client inner budget is the EXACT C_q(G_mu0)^{otimes tau} read
-    off `acc` (the same accountant DP-FedRie uses, with n_steps = tau).  The outer
-    bound composes T such rounds by Theorem 7 at rho = 1, minimised over the
-    delta-budget split.
+    off `acc` (the same accountant DP-FedRie uses, with n_steps = tau), giving a
+    per-round (eps_r, delta_r).  Theorem 7 then:
+      1. amplifies by client subsampling:  eps_tilde = log(1 + rho(e^{eps_r}-1)),
+         delta_tilde = rho*delta_r ;
+      2. composes T rounds, delta' = dhat + T*delta_tilde <= target_delta,
+         eps' = min( T*eps_tilde ,
+                     sqrt(2T log(1/dhat))*eps_tilde + T*eps_tilde(e^{eps_tilde}-1) ).
+    minimised over the dhat split.  rho = 1 recovers the full-participation bound
+    exactly (eps_tilde = eps_r, delta_tilde = delta_r).
 
     Args:
         acc:   a SubsampledGaussianAccountant carrying the mechanism (mu0, q).
-        tau:   local steps per round (the inner composition count).
-        T:     number of communication rounds (the outer composition count).
+        tau:   local steps per round (inner composition count).
+        T:     communication rounds (outer composition count).
         target_delta: global delta' budget.
+        rho:   client sampling rate s/N in (0, 1].  1.0 = full participation
+               (sound under observable participation); < 1 = paper-native
+               amplified accounting (see _amplify docstring / threat-model note).
         n_dhat: grid resolution for the dhat split search.
 
     Returns:
-        (eps_prime, info) where info records which branch (basic / advanced) was
-        tight and the chosen split, for transparency in the report.
+        (eps_prime, info) with the tight branch, the split, and the per-round
+        (eps_r, eps_tilde, delta_r, delta_tilde) for transparency.
     """
     if T < 1 or tau < 1:
         raise ValueError("T and tau must be >= 1")
     if not (0.0 < target_delta < 1.0):
         raise ValueError("target_delta must be in (0, 1)")
+    if not (0.0 < rho <= 1.0):
+        raise ValueError(f"rho = s/N must be in (0, 1]; got {rho}")
 
-    # --- basic (linear) branch: spend ALL delta on the per-round budget (dhat=0)
-    dr_basic = target_delta / T
-    er_basic = acc.epsilon(dr_basic, tau)
-    eps_basic = T * er_basic if math.isfinite(er_basic) else math.inf
+    # Total delta' = dhat + T*delta_tilde = dhat + T*rho*delta_r.  So the per-round
+    # delta_r available from a given (dhat, budget) split is (target-dhat)/(T*rho).
+
+    # --- basic (linear) branch: dhat = 0 -> T*rho*delta_r = target_delta
+    dr_basic = target_delta / (T * rho)
+    if 0.0 < dr_basic < 1.0:
+        er_basic = acc.epsilon(dr_basic, tau)
+        et_basic = _amplify(er_basic, rho)
+        eps_basic = T * et_basic if math.isfinite(et_basic) else math.inf
+    else:
+        er_basic = et_basic = math.inf
+        eps_basic = math.inf
 
     best_eps = eps_basic
-    best = {"branch": "basic", "dhat": 0.0,
-            "delta_r": dr_basic, "eps_r": er_basic}
+    best = {"branch": "basic", "dhat": 0.0, "rho": float(rho),
+            "delta_r": float(dr_basic), "delta_tilde": float(rho * dr_basic),
+            "eps_r": float(er_basic), "eps_tilde": float(et_basic)}
 
-    # --- advanced (Thm 3) branch: optimise the split dhat in (0, target_delta)
-    # log-spaced so the slack term sqrt(2T log(1/dhat)) is sampled where it bites.
+    # --- advanced (Thm 3) branch: optimise dhat in (0, target_delta)
     for dhat in np.logspace(np.log10(target_delta) - 6.0,
                             np.log10(target_delta) - 1e-6, n_dhat):
-        delta_r = (target_delta - dhat) / T
-        if delta_r <= 0.0:
+        delta_r = (target_delta - dhat) / (T * rho)
+        if not (0.0 < delta_r < 1.0):
             continue
         er = acc.epsilon(delta_r, tau)
         if not math.isfinite(er) or er <= 0.0:
             continue
-        eps_adv = (math.sqrt(2.0 * T * math.log(1.0 / dhat)) * er
-                   + T * er * (math.exp(er) - 1.0))
+        et = _amplify(er, rho)
+        if not math.isfinite(et) or et <= 0.0:
+            continue
+        eps_adv = (math.sqrt(2.0 * T * math.log(1.0 / dhat)) * et
+                   + T * et * (math.exp(et) - 1.0))
         if eps_adv < best_eps:
             best_eps = eps_adv
-            best = {"branch": "advanced", "dhat": float(dhat),
-                    "delta_r": float(delta_r), "eps_r": float(er)}
+            best = {"branch": "advanced", "dhat": float(dhat), "rho": float(rho),
+                    "delta_r": float(delta_r), "delta_tilde": float(rho * delta_r),
+                    "eps_r": float(er), "eps_tilde": float(et)}
 
     best["eps_prime"] = float(best_eps)
     return float(best_eps), best
@@ -152,6 +193,7 @@ def calibrate_sigma_prirfed(
     *,
     C: float, B: int, m_star: int, tau: int, T: int,
     target_eps: float, target_delta: float,
+    rho: float = 1.0,
     sigma_lo: float = 1e-3, sigma_hi: float = 1e4,
     sigma_hi_cap: float = 1e9,
     tol: float = 1e-3, n_dhat: int = 96,
@@ -173,7 +215,8 @@ def calibrate_sigma_prirfed(
 
     def eps_at(sigma: float) -> float:
         acc = SubsampledGaussianAccountant(mu0_from_clip(C, B, sigma), q, **acc_kw)
-        e, _ = prirfed_theorem7_epsilon(acc, tau, T, target_delta, n_dhat=n_dhat)
+        e, _ = prirfed_theorem7_epsilon(acc, tau, T, target_delta,
+                                        rho=rho, n_dhat=n_dhat)
         return e
 
     # adaptively raise the ceiling until the target is bracketed (eps_hi <= target)
@@ -185,12 +228,12 @@ def calibrate_sigma_prirfed(
         raise ValueError(
             f"target_eps={target_eps} infeasible even at sigma_hi={sigma_hi:.3g} "
             f"(eps={e_hi:.3f}); PriRFed Theorem-7 round-composition is astronomically "
-            f"loose at T={T} (raise sigma_hi_cap if you really want this point).")
+            f"loose at T={T}, rho={rho} (raise sigma_hi_cap if you really want this point).")
     e_lo = eps_at(sigma_lo)
     if e_lo <= target_eps:
         info = prirfed_theorem7_epsilon(
             SubsampledGaussianAccountant(mu0_from_clip(C, B, sigma_lo), q, **acc_kw),
-            tau, T, target_delta, n_dhat=n_dhat)[1]
+            tau, T, target_delta, rho=rho, n_dhat=n_dhat)[1]
         return sigma_lo, e_lo, info
 
     sigma = float(brentq(lambda s: eps_at(s) - target_eps,
@@ -205,7 +248,7 @@ def calibrate_sigma_prirfed(
         guard += 1
     info = prirfed_theorem7_epsilon(
         SubsampledGaussianAccountant(mu0_from_clip(C, B, sigma), q, **acc_kw),
-        tau, T, target_delta, n_dhat=n_dhat)[1]
+        tau, T, target_delta, rho=rho, n_dhat=n_dhat)[1]
     return sigma, realized, info
 
 
@@ -229,13 +272,25 @@ class PriRFedBudget:
     sigma_ours: float       # == sigma_B
     mu0_ours: float
     realized_eps_ours: float
-    # PriRFed-native (Thm 7, steelmanned inner box): scalarise-then-advanced-compose
-    sigma_prirfed: float    # == sigma_A
+    # PriRFed-native (Thm 7, steelmanned inner box): scalarise-then-advanced-compose.
+    # rho = 1 branch (sound under observable participation; our HEADLINE comparison):
+    sigma_prirfed: float    # == sigma_A at rho=1
     mu0_prirfed: float
     realized_eps_prirfed: float
     prirfed_branch: str     # 'basic' | 'advanced' (which Thm-7 term was tight)
-    # the headline: accounting tax
-    sigma_ratio: float      # sigma_A / sigma_B  (>= 1; == 1 at T=1)
+    # the headline: accounting tax at rho=1
+    sigma_ratio: float      # sigma_A(rho=1) / sigma_B  (>= 1; == 1 at T=1)
+    # client participation (for the rho<1, paper-native amplified comparison)
+    n_clients: int          # N
+    s_clients: int          # s = ceil(N * client_fraction)
+    rho: float              # s / N  (1.0 when full participation)
+    # rho<1 branch: PriRFed's PAPER-NATIVE accounting WITH client amplification.
+    # SOUND ONLY if participation is hidden -> reported as an a-fortiori comparison,
+    # NOT as the primary number.  None/NaN when rho == 1 (identical to the rho=1 row).
+    sigma_prirfed_rho: Optional[float]        # sigma_A at rho=s/N (amplified)
+    realized_eps_prirfed_rho: Optional[float]
+    prirfed_branch_rho: Optional[str]
+    sigma_ratio_rho: Optional[float]          # sigma_A(rho) / sigma_B
 
 
 def compare_accountants(
@@ -243,6 +298,7 @@ def compare_accountants(
     C: float, B: int, m_star: int, m_max: int,
     T: int, local_epochs: int,
     target_eps: float, target_delta: float,
+    n_clients: int = 1, client_fraction: float = 1.0,
     bound: str = "upper", h: float = 0.01, n_dhat: int = 96,
 ) -> PriRFedBudget:
     """Calibrate sigma under BOTH accountants at the SAME target, full participation.
@@ -269,12 +325,33 @@ def compare_accountants(
         target_eps=target_eps, target_delta=target_delta, h=h, bound=bound)
     mu0_b = mu0_from_clip(C, B, sigma_b)
 
-    # --- PriRFed-native (Thm 7, sigma_A) ---
+    # --- PriRFed-native, rho = 1 (HEADLINE, sound under observable participation) ---
     sigma_a, eps_a, info = calibrate_sigma_prirfed(
         C=C, B=B, m_star=m_star, tau=tau, T=T,
         target_eps=target_eps, target_delta=target_delta,
-        h=h, bound=bound, n_dhat=n_dhat)
+        rho=1.0, h=h, bound=bound, n_dhat=n_dhat)
     mu0_a = mu0_from_clip(C, B, sigma_a)
+
+    # --- client participation rho = s/N (ceil to match the server's selection) ---
+    N = max(1, int(n_clients))
+    s_sel = max(1, int(math.ceil(N * float(client_fraction))))
+    rho = s_sel / float(N)
+
+    # --- PriRFed-native, rho < 1 (PAPER-NATIVE amplified; a-fortiori only) ---
+    # Only compute when genuinely partial; at rho == 1 it equals the headline row.
+    sigma_a_rho = eps_a_rho = branch_rho = ratio_rho = None
+    if rho < 1.0:
+        try:
+            sigma_a_rho, eps_a_rho, info_rho = calibrate_sigma_prirfed(
+                C=C, B=B, m_star=m_star, tau=tau, T=T,
+                target_eps=target_eps, target_delta=target_delta,
+                rho=rho, h=h, bound=bound, n_dhat=n_dhat)
+            branch_rho = info_rho["branch"]
+            ratio_rho = (sigma_a_rho / sigma_b) if sigma_b > 0 else float("inf")
+        except ValueError:
+            # infeasible even at the sigma cap under the amplified accounting
+            sigma_a_rho = float("inf"); eps_a_rho = float("inf")
+            branch_rho = "infeasible"; ratio_rho = float("inf")
 
     return PriRFedBudget(
         C=C, B=B, m_star=m_star, tau=tau, T=T, n_steps=n_steps, q=q,
@@ -283,4 +360,7 @@ def compare_accountants(
         sigma_prirfed=sigma_a, mu0_prirfed=mu0_a, realized_eps_prirfed=eps_a,
         prirfed_branch=info["branch"],
         sigma_ratio=(sigma_a / sigma_b if sigma_b > 0 else float("inf")),
+        n_clients=N, s_clients=s_sel, rho=rho,
+        sigma_prirfed_rho=sigma_a_rho, realized_eps_prirfed_rho=eps_a_rho,
+        prirfed_branch_rho=branch_rho, sigma_ratio_rho=ratio_rho,
     )

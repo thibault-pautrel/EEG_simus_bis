@@ -219,17 +219,23 @@ def _rows_for(dataset, model, args, device) -> List[Dict[str, Any]]:
     for mode, ci in (("full", 1), ("local-fc", 2)):
         # PER-SEED calibration: one compare_accountants per seed at that seed's C_s.
         Cs, sigB, sigA, epsB, taxes = [], [], [], [], []
-        branch = ""
+        sigA_rho, taxes_rho = [], []          # rho<1 (paper-native amplified)
+        branch = ""; branch_rho = ""; rho_val = 1.0; s_sel = len(clients0)
         for (s, Cf, Cl) in per_seed:
             C_s = Cf if ci == 1 else Cl
             cmp = compare_accountants(
                 C=C_s, B=B, m_star=m_star, m_max=m_max,
                 T=T_rounds, local_epochs=local_epochs,
                 target_eps=args.target_eps, target_delta=args.target_delta,
+                n_clients=len(clients0), client_fraction=args.client_fraction,
                 bound=args.dp_accountant_bound, h=args.dp_accountant_h)
             Cs.append(C_s); sigB.append(cmp.sigma_ours); sigA.append(cmp.sigma_prirfed)
             epsB.append(cmp.realized_eps_ours); taxes.append(cmp.sigma_ratio)
             branch = cmp.prirfed_branch
+            rho_val = cmp.rho; s_sel = cmp.s_clients
+            if cmp.sigma_prirfed_rho is not None:
+                sigA_rho.append(cmp.sigma_prirfed_rho); taxes_rho.append(cmp.sigma_ratio_rho)
+                branch_rho = cmp.prirfed_branch_rho
 
         C_mean, C_std = float(np.mean(Cs)), float(np.std(Cs))
         sigB_mean, sigB_std = float(np.mean(sigB)), float(np.std(sigB))
@@ -237,6 +243,11 @@ def _rows_for(dataset, model, args, device) -> List[Dict[str, Any]]:
         eps_mean = float(np.mean(epsB))
         tax_mean = float(np.mean(taxes))        # ~constant across seeds (cancels C)
         mu0_mean = mu0_from_clip(C_mean, B, sigB_mean)
+        # rho<1 (paper-native amplified) aggregates; empty at full participation
+        has_rho = len(sigA_rho) > 0
+        sigA_rho_mean = float(np.mean(sigA_rho)) if has_rho else float("nan")
+        sigA_rho_std  = float(np.std(sigA_rho))  if has_rho else float("nan")
+        tax_rho_mean  = float(np.mean(taxes_rho)) if has_rho else float("nan")
 
         rows.append({
             "dataset": dataset, "model": model, "mode": mode,
@@ -251,12 +262,19 @@ def _rows_for(dataset, model, args, device) -> List[Dict[str, Any]]:
             # --- PriRFed-native comparison columns (full participation) ---
             "sigma_prirfed": round(sigA_mean, 4),
             "sigma_prirfed_std": round(sigA_std, 4),
-            "sigma_ratio": round(tax_mean, 4),    # accounting tax (>=1; ==1 at T=1)
+            "sigma_ratio": round(tax_mean, 4),    # accounting tax at rho=1 (>=1; ==1 at T=1)
             "prirfed_branch": branch,
+            # --- PriRFed rho<1 (paper-native amplified; a-fortiori; NaN if full) ---
+            "rho": round(rho_val, 4), "s_clients": s_sel, "N_clients": len(clients0),
+            "sigma_prirfed_rho": round(sigA_rho_mean, 4),
+            "sigma_prirfed_rho_std": round(sigA_rho_std, 4),
+            "sigma_ratio_rho": round(tax_rho_mean, 4),   # tax at rho=s/N
+            "prirfed_branch_rho": branch_rho,
             # per-seed detail, to line up against individual fl_results.json budgets
             "C_per_seed": ",".join(f"{c:.4f}" for c in Cs),
             "sigma_per_seed": ",".join(f"{x:.4f}" for x in sigB),
             "sigma_prirfed_per_seed": ",".join(f"{x:.4f}" for x in sigA),
+            "sigma_prirfed_rho_per_seed": ",".join(f"{x:.4f}" for x in sigA_rho),
             # --- aggregation wall-clock (ms), separable geometry tax ---
             "agg_projavg_ms": round(agg_ms.get("projavg", float("nan")), 4),
             "agg_rlavg_ms": round(agg_ms.get("rlavg", float("nan")), 4),
@@ -275,9 +293,17 @@ def _rows_for(dataset, model, args, device) -> List[Dict[str, Any]]:
           f"ratio={Cf/max(Cl,1e-12):.2f}x  | sigma(full) {rows[0]['sigma']:.3f}+-{rows[0]['sigma_std']:.3f} "
           f"(m*={m_star}, q={q:.3f}, n_steps={n_steps})")
     print(f"      PriRFed tax (full mode): sigma_ours={rows[0]['sigma']:.3f}+-{rows[0]['sigma_std']:.3f} "
-          f"sigma_prirfed={rows[0]['sigma_prirfed']:.3f}+-{rows[0]['sigma_prirfed_std']:.3f} "
+          f"sigma_prirfed(rho=1)={rows[0]['sigma_prirfed']:.3f}+-{rows[0]['sigma_prirfed_std']:.3f} "
           f"ratio={rows[0]['sigma_ratio']:.2f}x [{rows[0]['prirfed_branch']}] "
           f"(T={T_rounds}, E_local={local_epochs})")
+    if rows[0].get("rho", 1.0) < 1.0:
+        import math as _m
+        _sr = rows[0]["sigma_prirfed_rho"]
+        _extra = ("" if (_sr is None or (isinstance(_sr, float) and _m.isnan(_sr)))
+                  else f"sigma_prirfed(rho={rows[0]['rho']:.3f})={_sr:.3f} "
+                       f"ratio={rows[0]['sigma_ratio_rho']:.2f}x [{rows[0]['prirfed_branch_rho']}]")
+        print(f"      PriRFed amplified (paper-native, a-fortiori): "
+              f"s={rows[0]['s_clients']}/{rows[0]['N_clients']}  {_extra}")
     print(f"      per-seed sigma (full): {rows[0]['sigma_per_seed']}  "
           f"(match these against each run's dp_budget)")
     if is_spd:
@@ -386,6 +412,10 @@ def main():
     p.add_argument("--max-subjects", type=int, default=None,
                    help="cap subjects per dataset (speeds up Cho2017/PhysionetMI)")
     p.add_argument("--subjects-per-client", type=int, default=1)
+    p.add_argument("--client-fraction", type=float, default=1.0,
+                   help="s/N participation for the PriRFed rho<1 (paper-native, "
+                        "amplified) comparison column. 1.0 = full participation "
+                        "(rho=1 only). Must match the federated run's fraction.")
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--resample", type=float, default=128.0)
     p.add_argument("--hidden-dim", type=int, default=None,

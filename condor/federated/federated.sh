@@ -19,7 +19,7 @@
 set -uo pipefail
 
 # >>> SET THE DATASET HERE (change this one line for other datasets) <<<
-DATASET="Cho2017"   # BNCI2014_001, Weibo2014, Cho2017, Schirrmeister2017
+DATASET="Weibo2014"   # BNCI2014_001, Weibo2014, Cho2017, Schirrmeister2017
 
 # --- environment ------------------------------------------------------------
 BASE=/uds_data/listic/thibaultp/EEG_simus_bis
@@ -36,7 +36,7 @@ export TMPDIR=/uds_data/listic/thibaultp/tmp
 export PYTHONUNBUFFERED=1
 
 # Result root -- MUST NOT be $BASE/federated (that path is the python package).
-RESULTS_ROOT="$BASE/fl_runs"
+RESULTS_ROOT="$BASE/fl_runs_half"
 
 # --- scope / fixed knobs ----------------------------------------------------
 TASK=all_classes
@@ -54,7 +54,7 @@ LOCAL_EPOCHS=1               # local epochs per round (1 round ~ 1 centralized e
 #   Cho2017: 2 -> 52 subjects / 2 = 26 clients.
 #   Schirrmeister2017: 2 -> 14 subjects / 2 = 7 clients.
 SUBJ_PER_CLIENT=2            
-CLIENT_FRACTION=1.0          # FULL participation (required by the DP accountant)
+CLIENT_FRACTION=0.5          # FULL/HALF participation 
 
 # DP target: SWEEP these privacy budgets (target eps) in the 'dp' phase.
 # NOTE: this is the DP budget, distinct from SPDNet's ReEig floor EPS (hparams).

@@ -374,9 +374,16 @@ class FLServer:
             print(f"ROUND {round_num}/{self.config.fl_rounds}")
             print(f"{'='*70}")
 
-        # Select participating clients (for partial participation)
+        # Select participating clients (for partial participation).
+        # CEIL (not int/floor): "round up" so a fraction lands on the intended
+        # ceiling of clients. E.g. 3 clients x 0.5 -> ceil(1.5)=2 (not floor=1);
+        # 7 x 0.5 -> 4; 5 x 0.8 -> 4. Under the HBC threat model participation is
+        # visible to the server, so this brings NO subsampling amplification --
+        # it is a utility/systems choice only, and the DP baseline and DP runs
+        # MUST use the same rule so the participation count matches per round.
+        # At fraction=1.0, ceil(n)=n, so full-participation runs are unchanged.
         client_fraction = getattr(self.config, 'fl_client_fraction', 1.0)
-        n_participating = max(1, int(len(clients) * client_fraction))
+        n_participating = max(1, math.ceil(len(clients) * client_fraction))
 
         if n_participating < len(clients):
             participating_indices = np.random.choice(

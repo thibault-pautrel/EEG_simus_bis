@@ -112,6 +112,51 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
         "accounting": "substitution + WOR, exact C_q(G_mu0)^{otimes n}, no CLT"
                       + ("; certified upper bound" if bound == "upper" else ""),
     }
+    # --- PriRFed comparison (BOTH rho=1 and rho=s/N), comparison-only ----------
+    # Does NOT affect the trained sigma (that stays DP-FedRie's sigma_B above).
+    # rho=1  : sound under observable participation (HBC) -> HEADLINE comparison.
+    # rho=s/N: PriRFed's paper-native client-subsampling amplification -> reported
+    #          as an a-fortiori "even granting their amplification" comparison.
+    # Skip on a sigma-override run (that run trains at PriRFed's sigma_A already).
+    if sigma_source != "override":
+        try:
+            from federated.privacy.prirfed_accountant import compare_accountants
+            n_clients = int(len(clients))
+            client_fraction = float(getattr(config, "fl_client_fraction", 1.0))
+            cmp = compare_accountants(
+                C=C, B=B, m_star=m_star, m_max=m_max,
+                T=T, local_epochs=local_epochs,
+                target_eps=target_eps, target_delta=target_delta,
+                n_clients=n_clients, client_fraction=client_fraction,
+                bound=bound, h=h)
+            budget["prirfed"] = {
+                "n_clients": cmp.n_clients, "s_clients": cmp.s_clients, "rho": cmp.rho,
+                # rho = 1 (headline, sound under observable participation)
+                "sigma_A_rho1": cmp.sigma_prirfed,
+                "realized_eps_A_rho1": cmp.realized_eps_prirfed,
+                "branch_rho1": cmp.prirfed_branch,
+                "sigma_ratio_rho1": cmp.sigma_ratio,          # sigma_A(1)/sigma_B
+                # rho = s/N (paper-native amplified; a-fortiori only; null if full)
+                "sigma_A_rho": cmp.sigma_prirfed_rho,
+                "realized_eps_A_rho": cmp.realized_eps_prirfed_rho,
+                "branch_rho": cmp.prirfed_branch_rho,
+                "sigma_ratio_rho": cmp.sigma_ratio_rho,       # sigma_A(rho)/sigma_B
+                "note": ("rho<1 amplification (Thm 7) is sound only if participation "
+                         "is hidden; under observable participation rho=1 is the "
+                         "primary comparison."),
+            }
+            if verbose:
+                r1 = cmp.sigma_ratio
+                rr = cmp.sigma_ratio_rho
+                print(f"[DP][PriRFed] rho={cmp.rho:.3f} (s={cmp.s_clients}/{cmp.n_clients})  "
+                      f"sigma_A(rho1)={cmp.sigma_prirfed:.4f} (tax x{r1:.2f})"
+                      + (f"  sigma_A(rho)={cmp.sigma_prirfed_rho:.4f} (tax x{rr:.2f})"
+                         if cmp.sigma_prirfed_rho is not None else "  [full: no rho-row]"))
+        except Exception as e:
+            budget["prirfed"] = {"error": f"{type(e).__name__}: {e}"}
+            if verbose:
+                print(f"[DP][PriRFed] comparison skipped: {type(e).__name__}: {e}")
+
     if verbose:
         print(f"[DP] m_star={m_star} m_max={m_max} q={q:.4f} n_steps={n_steps}")
         tag = " (certified upper bound)" if bound == "upper" else ""
