@@ -1,0 +1,34 @@
+# file: condor/postprocess/collect_fl.sub
+# Collect non-DP federated runs across seeds -> completeness, Option-A final-metric
+# table, convergence-curve CSVs, plateau check, and TikZ figures (one per dataset+
+# model). Post-processing only: CPU, reads many small JSONs, runs in seconds-minutes.
+#
+#   mkdir -p /uds_data/listic/thibaultp/EEG_simus_bis/condor/postprocess/logs
+#   condor_submit collect_fl.sub
+#
+# The scan is automatic (no DATASET line to edit). Knobs (FL_ROOT, OUT_DIR,
+# DATASETS, MODELS, PHASE, EXPECT_SEEDS, ...) have defaults in the .sh; override
+# via the environment line below if needed.
+universe              = vanilla
+executable            = /bin/bash
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/postprocess/collect_fl.sh"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 1
+request_memory        = 8000
+request_disk          = 2000000
+# CPU-only post-processing -- no request_gpus. Memory is modest but round_history
+# lists are ~150-236 floats x 22 keys x (cells x seeds); 8 GB is ample headroom.
+#
+# Optional: override the .sh defaults without editing it. Uncomment & adjust:
+#environment          = "PHASE=nodp EXPECT_SEEDS=7 42 123 400 800 OUT_DIR=/uds_data/listic/thibaultp/EEG_simus_bis/summaries/fl"
+#
+# Logs named by Condor cluster id so successive submits don't clobber each other.
+# The collector's real outputs (CSVs, tikz) go to OUT_DIR, default
+# /uds_data/listic/thibaultp/EEG_simus_bis/summaries/fl .
+output                = /uds_data/listic/thibaultp/EEG_simus_bis/condor/postprocess/logs/collect_fl_$(Cluster).out
+error                 = /uds_data/listic/thibaultp/EEG_simus_bis/condor/postprocess/logs/collect_fl_$(Cluster).err
+log                   = /uds_data/listic/thibaultp/EEG_simus_bis/condor/postprocess/logs/collect_fl_$(Cluster).log
+# Exactly ONE job.
+queue
