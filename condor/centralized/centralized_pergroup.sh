@@ -22,8 +22,8 @@
 set -uo pipefail
 
 # >>> dataset + grouping (match the FL run for this dataset) <<<
-DATASET="BNCI2014_001"       # BNCI2014_001 | Weibo2014 | Cho2017 | Schirrmeister2017
-SUBJ_PER_GROUP=3             # MUST equal the FL SUBJ_PER_CLIENT (BNCI->3, others->2)
+DATASET="Cho2017"       # BNCI2014_001 | Weibo2014 | Cho2017 | Schirrmeister2017
+SUBJ_PER_GROUP=2             # MUST equal the FL SUBJ_PER_CLIENT (BNCI->3, others->2)
 
 # --- environment ------------------------------------------------------------
 BASE=/uds_data/listic/thibaultp/EEG_simus_bis

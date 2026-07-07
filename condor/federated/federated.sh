@@ -19,7 +19,7 @@
 set -uo pipefail
 
 # >>> SET THE DATASET HERE (change this one line for other datasets) <<<
-DATASET="Cho2017"   # BNCI2014_001, Weibo2014, Cho2017, Schirrmeister2017
+DATASET="BNCI2014_001"   # BNCI2014_001, Weibo2014, Cho2017, Schirrmeister2017
 
 # --- environment ------------------------------------------------------------
 BASE=/uds_data/listic/thibaultp/EEG_simus_bis
@@ -53,7 +53,7 @@ LOCAL_EPOCHS=1               # local epochs per round (1 round ~ 1 centralized e
 #   BNCI2014_001: 3 -> 9 subjects / 3 = 3 clients.
 #   Cho2017: 2 -> 52 subjects / 2 = 26 clients.
 #   Schirrmeister2017: 2 -> 14 subjects / 2 = 7 clients.
-SUBJ_PER_CLIENT=2            
+SUBJ_PER_CLIENT=3            
 CLIENT_FRACTION=0.5          # FULL/HALF participation 
 
 # DP target: SWEEP these privacy budgets (target eps) in the 'dp' phase.
