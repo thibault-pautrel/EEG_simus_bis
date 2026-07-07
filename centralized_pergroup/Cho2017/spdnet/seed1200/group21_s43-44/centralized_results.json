@@ -1,0 +1,92 @@
+{
+  "config": {
+    "experiment_name": "centralized_pergroup_Cho2017",
+    "run_name": "spdnet_Cho2017_seed1200",
+    "description": "",
+    "seed": 1200,
+    "data_split_seed": 1200,
+    "deterministic": true,
+    "dataset": "Cho2017",
+    "subjects": [
+      43,
+      44
+    ],
+    "split_type": "random",
+    "data_type": "covariance",
+    "task": "all_classes",
+    "resample": 128.0,
+    "fmin": 8.0,
+    "fmax": 32.0,
+    "normalization_type": "per_trial",
+    "cov_estimator": "scm",
+    "cov_shrinkage": 0.0,
+    "cov_regularization": 0.0,
+    "batch_size": 32,
+    "num_workers": 0,
+    "val_size": 0.1,
+    "test_size": 0.15,
+    "model_type": "spdnet",
+    "eegnet_F1": 8,
+    "eegnet_D": 2,
+    "eegnet_F2": null,
+    "eegnet_kern_length": null,
+    "eegnet_dropout": 0.5,
+    "eegnet_dropout_type": "Dropout",
+    "spdnet_hidden_dim": 16,
+    "spdnet_use_batch_norm": false,
+    "spdnet_epsilon": 6e-05,
+    "spdnet_dropout": 0.0,
+    "spdnet_seed": null,
+    "spdnet_trace_normalize": true,
+    "epochs": 500,
+    "learning_rate": 0.003,
+    "weight_decay": 0.0,
+    "early_stopping_patience": 75,
+    "loss_type": "cross_entropy",
+    "label_smoothing": 0.0,
+    "focal_gamma": 2.0,
+    "use_class_weights": false,
+    "device": "cuda",
+    "data_root": "./data",
+    "save_root": "./experiments"
+  },
+  "dataset": {
+    "train_samples": 299,
+    "val_samples": 41,
+    "test_samples": 60
+  },
+  "model": {
+    "type": "spdnet",
+    "n_parameters": 1298
+  },
+  "training": {
+    "best_val_acc": 0.9512195121951219,
+    "best_val_loss": 0.32991841435432434,
+    "final_epoch": 106
+  },
+  "test_metrics": {
+    "accuracy": 0.8,
+    "f1_macro": 0.797979797979798,
+    "precision_macro": 0.8125,
+    "recall_macro": 0.8,
+    "loss": 0.42419224977493286
+  },
+  "per_class_metrics": {
+    "f1": [
+      0.7777777777777778,
+      0.8181818181818182
+    ],
+    "precision": [
+      0.875,
+      0.75
+    ],
+    "recall": [
+      0.7,
+      0.9
+    ],
+    "support": [
+      30,
+      30
+    ]
+  }
+}
