@@ -24,8 +24,8 @@ source "$BASE/venv/bin/activate"    || { echo "FATAL: venv"; exit 1; }   # for n
 export PYTHONUNBUFFERED=1
 # --- knobs (env-overridable) ------------------------------------------------
 SCRIPT="$BASE/experiments/collect_fl.py"          # place the .py here
-FL_ROOT="${FL_ROOT:-$BASE/fl_runs}"
-OUT_DIR="${OUT_DIR:-$BASE/summaries/fl}"           # NOT inside a package dir
+FL_ROOT="${FL_ROOT:-$BASE/fl_runs_half}"
+OUT_DIR="${OUT_DIR:-$BASE/summaries/fl_half}"           # NOT inside a package dir
 DATASETS="${DATASETS-}"                            # "" = all found
 MODELS="${MODELS-}"                                # "" = all
 PHASE="${PHASE:-nodp}"
