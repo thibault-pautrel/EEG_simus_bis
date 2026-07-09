@@ -59,6 +59,13 @@ class DPFLClient(FLClient):
         seed = int(getattr(self.config, "seed", 42))
         self._dp_gen = torch.Generator(device="cpu")
         self._dp_gen.manual_seed(seed * 100_003 + int(self.client_id) + 1)
+        # Independent per-step subsampling stream (data-independent randomness,
+        # decorrelated from the noise stream by a different prime). Each DP step
+        # draws a fresh size-B minibatch uniformly WITHOUT replacement so the
+        # training transcript matches the accountant's C_q(G_mu0)^{otimes n}
+        # hypothesis exactly (see _sample_wor_batch / the DP loop in train_local).
+        self._dp_sample_gen = torch.Generator(device="cpu")
+        self._dp_sample_gen.manual_seed(seed * 100_019 + int(self.client_id) + 1)
         self._warned_bn_source = False
 
     # ------------------------------------------------------------------ #
@@ -83,6 +90,29 @@ class DPFLClient(FLClient):
                   "public; use --dp-warmup-source val for a clean guarantee.")
             self._warned_bn_source = True
         return loader
+
+    def _sample_wor_batch(self, B: int):
+        """One independent size-B minibatch drawn uniformly WITHOUT replacement
+        from this client's training set, collated exactly as the DataLoader would.
+
+        This is the per-step sampler the DP accountant assumes: each step is an
+        independent WOR draw at rate q = B/m_i, so composing the per-step
+        subsampled-Gaussian mechanisms over the charged n_steps is an exact upper
+        bound (Theorem gdp-subsampled). It replaces the DataLoader's
+        shuffle-and-partition, under which a record appears in exactly one step per
+        epoch -- NOT an independent per-step subsample, hence not matched by the
+        C_q(G_mu0)^{otimes n} accounting.
+
+        Randomness comes from self._dp_sample_gen (data-independent, per-client,
+        decorrelated from the noise stream), so amplification is sound and the run
+        stays reproducible.
+        """
+        ds = self.train_loader.dataset
+        m = len(ds)
+        idx = torch.randperm(m, generator=self._dp_sample_gen)[:B].tolist()
+        collate = self.train_loader.collate_fn          # same collate the loader uses
+        inputs, labels = collate([ds[i] for i in idx])
+        return inputs, labels
 
     def train_local(self, n_epochs: int, criterion: nn.Module, learning_rate: float,
                     is_spdnet: bool = False, apply_constraints: bool = True,
@@ -134,26 +164,40 @@ class DPFLClient(FLClient):
             weight_decay=getattr(self.config, "weight_decay", 0.0))
         groups = federated_param_groups(model, federate_classifier=federate_classifier)
 
+        # --- INDEPENDENT per-step subsampling (accountant-faithful) -------------
+        # The accountant certifies C_q(G_mu0)^{otimes n_steps} with q = B/m_star and
+        # n_steps = T * local_epochs * ceil(m_max/B); its hypothesis is that EACH
+        # step is an independent size-B draw WITHOUT replacement. The plain
+        # DataLoader shuffles once and PARTITIONS into disjoint batches (each record
+        # in exactly one step per epoch), which does not satisfy that hypothesis, so
+        # we draw every step's batch with _sample_wor_batch instead.
+        #
+        # Steps per round = local_epochs * floor(m_i/B): identical to the old
+        # skip-partial cadence (same optimiser-step count -> unchanged convergence /
+        # LR behaviour), and since floor(m_i/B) <= ceil(m_max/B) for every client it
+        # stays at or below what the accountant charges, so the reported (eps,delta)
+        # remains a valid upper bound with NO change to setup_dp or accountant.py.
+        m_i = len(self.train_loader.dataset)
+        steps_per_epoch = m_i // B                 # floor; >= 1 since B <= m_star <= m_i
+        n_planned = n_epochs * steps_per_epoch
+
         total_loss, total_correct, total_samples, n_steps = 0.0, 0, 0, 0
-        for _ in range(n_epochs):
-            for inputs, labels in self.train_loader:
-                if inputs.shape[0] != B:        # exact-B steps only (accounting fixes B)
-                    continue
-                inputs = inputs.to(self.device, non_blocking=True)
-                labels = labels.to(self.device, non_blocking=True)
-                loss, logits = dp_local_step(
-                    model, optimizer, inputs, labels, criterion,
-                    groups, C=C, sigma=sigma, generator=self._dp_gen,
-                    apply_constraints=apply_constraints, vectorized=vectorized)
-                # Accuracy from the step's existing train-mode logits -- no second
-                # forward, so BN running stats update exactly once per step
-                # (matches the non-DP FLClient.train_local cadence).
-                with torch.no_grad():
-                    preds = logits.argmax(1)
-                    total_correct += int((preds == labels).sum())
-                total_samples += B
-                total_loss += loss * B
-                n_steps += 1
+        for _ in range(n_planned):
+            inputs, labels = self._sample_wor_batch(B)   # independent WOR size-B draw
+            inputs = inputs.to(self.device, non_blocking=True)
+            labels = labels.to(self.device, non_blocking=True)
+            loss, logits = dp_local_step(
+                model, optimizer, inputs, labels, criterion,
+                groups, C=C, sigma=sigma, generator=self._dp_gen,
+                apply_constraints=apply_constraints, vectorized=vectorized)
+            # Accuracy from the step's existing train-mode logits -- no second
+            # forward, so BN running stats update exactly once per step.
+            with torch.no_grad():
+                preds = logits.argmax(1)
+                total_correct += int((preds == labels).sum())
+            total_samples += B
+            total_loss += loss * B
+            n_steps += 1
 
         metrics = {
             "train_loss": total_loss / total_samples if total_samples else 0.0,

@@ -52,7 +52,7 @@ ACCT_H="${ACCT_H:-0.01}"     # accountant PLRV grid spacing; 0.05 = faster/loose
                              # sigma rounds UP); 0.01 = tight. Fine for a feasibility preview.
 
 # DP_EPS_LIST MUST match federated.sh. Edit BOTH together.
-DP_EPS_LIST=(20.0 10.0 5.0 1.0)
+DP_EPS_LIST=(20.0 15.0 10.0 5.0 1.0)
 
 # --- per-(dataset, model) faithful config -----------------------------------
 # Mirrors federated.sh lookup_hparams (HIDDEN BATCH EPS) and lookup_rounds (T).
