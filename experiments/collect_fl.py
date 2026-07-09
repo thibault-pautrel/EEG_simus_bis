@@ -21,6 +21,7 @@ Layout expected (nodp only):
 Usage:
   python experiments/collect_fl.py --root $BASE/fl_runs --out-dir $BASE/summaries/fl
   # optional: --datasets BNCI2014_001 Weibo2014 --expect-seeds 7 42 123 400 800
+  # optional: --participation full   (adds a 'participation' column to the CSVs)
 """
 import argparse, json, math, os, csv, glob
 from collections import defaultdict
@@ -71,6 +72,9 @@ def main():
     ap.add_argument("--phase", default="nodp", help="only collect this phase tag (path contains /<phase>/)")
     ap.add_argument("--expect-seeds", type=int, nargs="+", default=None,
                     help="seeds that SHOULD be present; missing ones are flagged")
+    ap.add_argument("--participation", default=None,
+                    help="label added as a leading 'participation' column in every CSV "
+                         "(e.g. full/half). Omit to keep the original schema unchanged.")
     ap.add_argument("--plateau-frac", type=float, default=0.99,
                     help="curve is 'converged' at the first round reaching this fraction of final acc")
     ap.add_argument("--no-tikz", action="store_true", help="skip .tex TikZ figure emission (CSV only)")
@@ -79,6 +83,11 @@ def main():
     args = ap.parse_args()
 
     os.makedirs(args.out_dir, exist_ok=True)
+
+    # Prepend a 'participation' column to a row dict, but only when the label is
+    # set -- so without --participation the CSV schema is byte-for-byte as before.
+    def tag(d):
+        return {"participation": args.participation, **d} if args.participation else d
 
     # --- gather: cell -> seed -> record ------------------------------------
     cells = defaultdict(dict)         # (ds,model,fc,agg) -> {seed: res}
@@ -115,6 +124,8 @@ def main():
     comp_path = os.path.join(args.out_dir, "completeness.txt")
     with open(comp_path, "w") as f:
         f.write(f"root: {args.root}\nphase: {args.phase}\n")
+        if args.participation:
+            f.write(f"participation: {args.participation}\n")
         f.write(f"cells found: {len(cells)}   (phase-skipped files: {skipped_phase})\n\n")
         for key in sorted(cells):
             seeds = sorted(cells[key])
@@ -147,7 +158,7 @@ def main():
         pc_std = np.array([np.std(r["final_metrics"]["per_client_test_acc"]) for _, r in recs])
         # aggregation time (spdnet comparison): median per-round agg_seconds, meaned over seeds
         agg_ms = np.array([1e3 * np.median(r["round_history"]["agg_seconds"]) for _, r in recs])
-        rows.append(dict(
+        rows.append(tag(dict(
             dataset=ds, model=model, fc_mode=fc, aggregation=agg,
             n_seeds=len(seeds), seeds=";".join(map(str, seeds)),
             T=recs[0][1]["config"]["fl_rounds"],
@@ -158,7 +169,7 @@ def main():
             client_uniform_acc_mean=round(float(au.mean()), 4),
             per_client_std_mean=round(float(pc_std.mean()), 4),
             agg_ms_median_mean=round(float(agg_ms.mean()), 4),
-        ))
+        )))
     if rows:
         with open(tbl_path, "w", newline="") as f:
             w = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
@@ -201,9 +212,9 @@ def main():
             for i in range(len(rounds)):
                 w.writerow([int(rounds[i]), round(float(mean[i]), 5), round(float(std[i]), 5), mat.shape[0]])
         for i in range(len(rounds)):
-            tidy.append(dict(dataset=ds, model=model, fc_mode=fc, aggregation=agg,
-                             round=int(rounds[i]), mean=round(float(mean[i]), 5),
-                             std=round(float(std[i]), 5), n_seeds=mat.shape[0]))
+            tidy.append(tag(dict(dataset=ds, model=model, fc_mode=fc, aggregation=agg,
+                                 round=int(rounds[i]), mean=round(float(mean[i]), 5),
+                                 std=round(float(std[i]), 5), n_seeds=mat.shape[0])))
 
         # plateau diagnostics
         final = mean[-1]
@@ -214,14 +225,14 @@ def main():
         w = min(20, len(mean))
         slope = float(np.polyfit(rounds[-w:], mean[-w:], 1)[0])
         peak = float(mean.max()); peak_round = int(rounds[int(mean.argmax())])
-        plateau_rows.append(dict(
+        plateau_rows.append(tag(dict(
             dataset=ds, model=model, fc_mode=fc, aggregation=agg, T=T,
             final_acc=round(final, 4), peak_acc=round(peak, 4), peak_round=peak_round,
             round_reaching_frac=reach, plateau_frac=frac,
             last20_slope_per_round=round(slope, 6),
             # crude verdict: converged if frac reached well before T and tail slope ~0
             converged_by_T=bool(reach is not None and reach <= 0.9 * T and abs(slope) < 1e-4),
-        ))
+        )))
 
     if tidy:
         with open(tidy_path, "w", newline="") as f:
@@ -254,6 +265,10 @@ def main():
                       "retavg": "green!55!black", "fedavg": "blue"}
         k = max(1, args.tikz_downsample)
 
+        # participation-aware suffix so full/half figures never overwrite when a
+        # user (unusually) points both at the same tikz dir; empty otherwise.
+        psuffix = f"__{args.participation}" if args.participation else ""
+
         def _band_coords(rounds, lo, hi):
             # forward along lo, back along hi -> closed band for \fill
             fwd = " ".join(f"({int(rounds[i])},{lo[i]:.4f})" for i in range(0, len(rounds), k))
@@ -272,9 +287,11 @@ def main():
             ymin = max(0.0, float((allmean - allstd).min()) - 0.02)
             ymax = min(1.0, float((allmean + allstd).max()) + 0.02)
 
+            ptitle = f" ({args.participation})" if args.participation else ""
             lines = []
             lines.append("% Auto-generated by collect_fl.py -- pooled global_test_acc convergence")
-            lines.append(f"% dataset={ds} model={model}  T={T}  (T is per-model)")
+            lines.append(f"% dataset={ds} model={model}  T={T}  (T is per-model)"
+                         + (f"  participation={args.participation}" if args.participation else ""))
             lines.append(r"% Standalone: `pdflatex this.tex`.  To \input into a paper, put")
             lines.append(r"%   \def\CollectFLnoPreamble{1}  BEFORE \input (preamble then skipped;")
             lines.append(r"%   ensure your paper loads pgfplots + \usepgfplotslibrary{fillbetween}).")
@@ -298,7 +315,7 @@ def main():
 
             for fcmode, nice in (("fullfc", "full-FC"), ("localfc", "local-FC")):
                 ds_tex = ds.replace("_", r"\_")
-                lines.append(f"\\nextgroupplot[title={{{ds_tex}/{model}/{nice}}}, ylabel={{pooled global\\_test\\_acc}}]")
+                lines.append(f"\\nextgroupplot[title={{{ds_tex}/{model}/{nice}{ptitle}}}, ylabel={{pooled global\\_test\\_acc}}]")
                 cells_here = sorted(k2 for k2 in keys if k2[2] == fcmode)
                 if not cells_here:
                     lines.append(r"  % (no complete runs for this fc-mode)")
@@ -322,7 +339,7 @@ def main():
             lines.append(r"\end{tikzpicture}")
             lines.append(r"\ifdefined\CollectFLnoPreamble\else\end{document}\fi")
 
-            tpath = os.path.join(tikz_dir, f"{ds}__{model}.tex")
+            tpath = os.path.join(tikz_dir, f"{ds}__{model}{psuffix}.tex")
             with open(tpath, "w") as f:
                 f.write("\n".join(lines) + "\n")
             print(f"[tikz]  {tpath}")
@@ -337,7 +354,7 @@ def main():
             f.write(r"\def\CollectFLnoPreamble{1}% per-file preamble suppressed here" "\n")
             f.write(r"\begin{document}" "\n")
             for (ds, model) in sorted(by_dm):
-                f.write(f"\\input{{{ds}__{model}.tex}}\\par\\bigskip\n")
+                f.write(f"\\input{{{ds}__{model}{psuffix}.tex}}\\par\\bigskip\n")
             f.write(r"\end{document}" "\n")
         print(f"[tikz]  {master}  (\\input master; compile with pdflatex for all figures)")
 
