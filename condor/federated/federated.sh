@@ -36,7 +36,7 @@ export TMPDIR=/uds_data/listic/thibaultp/tmp
 export PYTHONUNBUFFERED=1
 
 # Result root -- MUST NOT be $BASE/federated (that path is the python package).
-RESULTS_ROOT="$BASE/fl_runs_half"
+RESULTS_ROOT="$BASE/fl_runs_dp"
 
 # --- scope / fixed knobs ----------------------------------------------------
 TASK=all_classes
@@ -54,16 +54,16 @@ LOCAL_EPOCHS=1               # local epochs per round (1 round ~ 1 centralized e
 #   Cho2017: 2 -> 52 subjects / 2 = 26 clients.
 #   Schirrmeister2017: 2 -> 14 subjects / 2 = 7 clients.
 SUBJ_PER_CLIENT=3            
-CLIENT_FRACTION=0.5          # FULL/HALF participation 
+CLIENT_FRACTION=1.0          # FULL/HALF participation 
 
 # DP target: SWEEP these privacy budgets (target eps) in the 'dp' phase.
 # NOTE: this is the DP budget, distinct from SPDNet's ReEig floor EPS (hparams).
-DP_EPS_LIST=(20.0 8.0 3.0 1.0)   # edit / trim this list; each value -> its own subdir
+DP_EPS_LIST=(10.0 5.0 1.0)   # edit / trim this list; each value -> its own subdir
 DP_DELTA=1e-5
 DP_WARMUP_SRC=val            # clip C from held-out val -> C stays out of the budget
 
 MODELS=(spdnet eegnet)       # sequential, in this order
-PHASES=(nodp)                # non-DP only (plateau check + paper's non-DP results)
+PHASES=(dp)                # non-DP only (plateau check + paper's non-DP results)
 FC_MODES=(fullfc localfc)    # fullfc = aggregate head; localfc = personalised local head
 SEEDS=(7 42 123 400 800 1200 1600 2000 2400 2800)    #For 10, append 1200 1600 2000 2400 2800.
 

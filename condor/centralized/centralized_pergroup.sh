@@ -22,7 +22,7 @@
 set -uo pipefail
 
 # >>> dataset + grouping (match the FL run for this dataset) <<<
-DATASET="Cho2017"       # BNCI2014_001 | Weibo2014 | Cho2017 | Schirrmeister2017
+DATASET="Weibo2014"       # BNCI2014_001 | Weibo2014 | Cho2017 | Schirrmeister2017
 SUBJ_PER_GROUP=2             # MUST equal the FL SUBJ_PER_CLIENT (BNCI->3, others->2)
 
 # --- environment ------------------------------------------------------------
