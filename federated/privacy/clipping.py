@@ -52,9 +52,8 @@ def _loader_for(client: Any, source: str):
             "test": client.test_loader}.get(source, client.train_loader)
 
 
-def collect_fed_norms(model: nn.Module, loader, criterion: nn.Module,
-                      groups: Sequence[FedParam], device: torch.device,
-                      max_samples: Optional[int] = 512) -> List[float]:
+def collect_fed_norms(model, loader, criterion, groups, device,
+                      max_samples=512, *, dropout: bool = False):
     """Per-sample federated grad norms over (up to max_samples of) a loader."""
     model.eval()
     norms: List[float] = []
@@ -64,6 +63,8 @@ def collect_fed_norms(model: nn.Module, loader, criterion: nn.Module,
         norms.extend(per_sample_fed_norms(model, x, y, criterion, groups))
         if max_samples is not None and len(norms) >= max_samples:
             break
+        norms.extend(per_sample_fed_norms(model, x, y, criterion, groups,
+                                      dropout=dropout))
     return norms
 
 
@@ -98,7 +99,7 @@ def estimate_block_clip_medians(clients: Sequence[Any], model: nn.Module,
                                 criterion: nn.Module, device: torch.device,
                                 *, federate_classifier: bool, per_block: bool,
                                 source: str = "val",
-                                max_per_client: Optional[int] = 512
+                                max_per_client: Optional[int] = 512, dropout: bool = False
                                 ) -> Dict[str, float]:
     """Global per-BLOCK clips: C_g = median of the pooled per-sample ||grad_g||.
 
@@ -135,7 +136,7 @@ def estimate_block_clip_medians(clients: Sequence[Any], model: nn.Module,
         for x, y in loader:
             x = x.to(device, non_blocking=True)
             y = y.to(device, non_blocking=True)
-            for row in per_sample_block_norms(model, x, y, criterion, groups, blocks):
+            for row in per_sample_block_norms(model, x, y, criterion, groups, blocks, dropout=dropout):
                 for k in keys:
                     pooled[k].append(row[k])
             seen += int(x.shape[0])

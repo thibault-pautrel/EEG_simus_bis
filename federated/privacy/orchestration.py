@@ -180,11 +180,16 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
         "target_eps": target_eps, "delta": target_delta,
         "realized_eps": realized_eps, "accountant_bound": bound,
         "sigma_source": sigma_source,
-        "accounting": "substitution + WOR, exact C_q(G_mu0)^{otimes n}, no CLT"
+        "accounting": "f-DP / C_q(G_mu0)^{otimes n}, substitution adjacency, WOR minibatch; "
+        "closed-form per-step profile + dominating PLD, FFT composition"
                       + ("; per-block clip -> anisotropic Gaussian, "
                          "mu0 = (2/B) sqrt(sum_g (C_g/sigma_g)^2) = 2 sqrt(G)/(B s)"
                          if per_block else "")
                       + ("; certified upper bound" if bound == "upper" else ""),
+                      acc = SubsampledGaussianAccountant(mu0, q, h=h)
+        "certify": acc.certify()          # min_gap >= 0 <=> PLD dominates
+        "noise_floor": acc.noise_floor(n_steps)   # smallest resolvable delta
+        "h_effective": acc.h                  # may be < h if mu0 is small
     }
     # --- PriRFed comparison (BOTH rho=1 and rho=s/N), comparison-only ----------
     # Does NOT affect the trained sigma (that stays DP-FedRie's sigma_B above).

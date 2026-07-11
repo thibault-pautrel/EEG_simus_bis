@@ -134,6 +134,12 @@ class FLConfig(ExperimentConfig):
     #     (eps, delta) is unchanged.  Removes the trunk's dependence on the head's
     #     gradient scale (the head carries the sqrt(G) surcharge).
     dp_per_block_clip: bool = False
+    dp_public_local_fc:   bool = False
+    dp_freeze_bn_affine:  bool = True
+    dp_local_fc_epochs:   int  = 5
+    dp_vectorized_grads:  bool = True
+    dp_dropout_active:    bool = True        # NEW: dropout live during the DP pass
+    dp_sigma_override:    Optional[float] = None
 
     # NOTE: train/val/test split sizes are taken from the base ExperimentConfig
     # fields `val_size` / `test_size` (NOT FL-specific knobs) so the federated
@@ -173,7 +179,12 @@ class FLConfig(ExperimentConfig):
         # Validate subject partitioning
         if self.fl_subjects_per_client < 1:
             raise ValueError("fl_subjects_per_client must be at least 1")
-
+        if self.dp_enabled and self.model_type.lower() == "spdnet" \
+                and getattr(self, "spdnet_use_batch_norm", False):
+            raise ValueError(
+                "DP + SPD BatchNorm is unsound: BatchNormSPDMean's running Frechet mean "
+                "is updated on the private batch, which breaks the 2C/B per-sample "
+                "sensitivity. Use --use-batch-norm off.")
         # Aggregation strategy vs model type.
         # EEGNet must use fedavg (projavg/rlavg are Stiefel-only).
         if self.model_type.lower() == 'eegnet' and self.fl_aggregation != 'fedavg':

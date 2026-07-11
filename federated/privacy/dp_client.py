@@ -147,6 +147,7 @@ class DPFLClient(FLClient):
         federate_classifier = not bool(self.use_local_fc)
         # vmap per-sample grads for Euclidean models (EEGNet); SPDNet stays on loop.
         vectorized = bool(getattr(self.config, "dp_vectorized_grads", True))
+        dropout_active = bool(getattr(self.config, "dp_dropout_active", True))
 
         model = self.local_model
         model.train()
@@ -173,7 +174,9 @@ class DPFLClient(FLClient):
                 criterion, self.device,
                 epochs=int(getattr(self.config, "dp_local_fc_epochs", 5)),
                 lr=learning_rate)
-
+        from federated.privacy.dp_grad import assert_dp_safe_norm_layers
+        if self.config.dp_enabled:
+            assert_dp_safe_norm_layers(self.model)
         optimizer = torch.optim.Adam(
             model.parameters(), lr=learning_rate,
             weight_decay=getattr(self.config, "weight_decay", 0.0))
@@ -206,7 +209,8 @@ class DPFLClient(FLClient):
                 model, optimizer, inputs, labels, criterion,
                 groups, C=C, sigma=sigma, generator=self._dp_gen,
                 apply_constraints=apply_constraints, vectorized=vectorized,
-                blocks=blocks)
+                blocks=blocks,
+                dropout_active=dropout_active)
             # Accuracy from the step's existing train-mode logits -- no second
             # forward, so BN running stats update exactly once per step.
             with torch.no_grad():

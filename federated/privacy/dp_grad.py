@@ -81,6 +81,27 @@ round before the DP step loop (the caller does).  Models without standard BN
 (e.g. SPDNet with use_batch_norm=False) are a no-op.
 
 ------------------------------------------------------------------------------
+DROPOUT UNDER DP  (regularisation confound -- see _forward_mode)
+------------------------------------------------------------------------------
+The per-sample pass must run with BatchNorm in eval() (frozen stats -> the
+per-sample forward is deterministic in the data, so Delta = 2C/B is well
+defined).  Putting the WHOLE model in eval() to get that also turns nn.Dropout
+into the identity -- so a DP EEGNet run trains at an effective dropout of 0 while
+its non-private baseline trains at dropout=0.5.  Part of the reported DP-vs-nonDP
+gap is then a REGULARISATION gap, not a privacy gap: the two arms differ in two
+things at once.
+
+Dropout masks are DATA-INDEPENDENT randomness, so they do not have to be
+sacrificed.  Write the per-sample gradient of record l as a function of (z_l, r_l)
+with r_l the mask: a one-record substitution still moves exactly ONE summand of
+the average, so || avg clip(D) - avg clip(D') || <= 2C/B is untouched.
+Conditionally on r = (r_1..r_B) the release is mu0-GDP, and r is independent of
+the data, so r joins the data-independent scaffold R alongside the client
+selection S_t, the minibatch draws and the noise xi -- Prop. (geom-free) goes
+through verbatim.  `_forward_mode(model, dropout=True)` therefore puts the model
+in eval() and then switches ONLY the dropout layers back to train().
+
+------------------------------------------------------------------------------
 OPTIONAL VECTORISED PER-SAMPLE GRADS (Euclidean models only, e.g. EEGNet)
 ------------------------------------------------------------------------------
 For models whose federated params are all Euclidean (no Stiefel / no custom
@@ -113,16 +134,94 @@ __all__ = [
     "dp_local_step",
     "calibrate_and_freeze_bn",
     "calibrate_and_freeze_local_fc",
+    "assert_dp_safe_norm_layers",
 ]
 
 # (state-dict name, parameter tensor, is_stiefel) for one federated parameter.
 FedParam = Tuple[str, nn.Parameter, bool]
 
 _BN_TYPES = (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d, nn.SyncBatchNorm)
+_DROPOUT_TYPES = (nn.Dropout, nn.Dropout1d, nn.Dropout2d, nn.Dropout3d,
+                  nn.AlphaDropout, nn.FeatureAlphaDropout)
 
 
 def _is_bimap(module: nn.Module) -> bool:
     return "bimap" in type(module).__name__.lower()
+
+
+class _forward_mode:
+    """Context manager: eval() everywhere, dropout optionally left ACTIVE.
+
+    eval() is mandatory for the per-sample pass -- it is what makes BatchNorm read
+    frozen running stats instead of batch stats, hence what makes the per-sample
+    forward deterministic in the data and Delta = 2C/B well defined.
+
+    But eval() also silently disables nn.Dropout.  Keeping dropout ON is BOTH sound
+    (its masks are data-independent randomness: they live in the scaffold R, not in
+    the privatised stream Gamma -- see the module docstring) AND necessary for a
+    like-for-like comparison, since the non-private baseline trains with dropout.
+
+    Restores every module's original training flag on exit.
+    """
+
+    def __init__(self, model: nn.Module, dropout: bool):
+        self.model = model
+        self.dropout = bool(dropout)
+        self._saved: List[Tuple[nn.Module, bool]] = []
+
+    def __enter__(self) -> nn.Module:
+        self._saved = [(m, m.training) for m in self.model.modules()]
+        self.model.eval()
+        if self.dropout:
+            for m in self.model.modules():
+                if isinstance(m, _DROPOUT_TYPES):
+                    m.train()
+        return self.model
+
+    def __exit__(self, *exc):
+        for m, was in self._saved:
+            m.training = was
+        return False
+
+
+def _has_active_dropout(model: nn.Module) -> bool:
+    return any(isinstance(m, _DROPOUT_TYPES) and m.p > 0.0 for m in model.modules())
+
+
+def assert_dp_safe_norm_layers(model: nn.Module) -> None:
+    """Refuse to run DP with a normalisation layer whose running statistics are
+    updated on the PRIVATE batch.
+
+    `calibrate_and_freeze_bn` only knows about `_BN_TYPES`.  Any OTHER module that
+    carries running buffers -- notably SPDNet's `BatchNormSPDMean`, whose running
+    Frechet mean is a plain `nn.Module` and is invisible to `isinstance(m, _BN_TYPES)`
+    -- would keep updating those buffers on private data.  A one-record substitution
+    then perturbs the running statistic and hence EVERY per-sample gradient in the
+    batch, so the single-summand decomposition behind Delta = 2C/B collapses and the
+    accounted budget is simply wrong.
+
+    Rather than silently produce an unsound number, fail loudly.  Call once, before
+    the DP phase, when config.dp_enabled.
+    """
+    bad = []
+    for name, m in model.named_modules():
+        if isinstance(m, _BN_TYPES):
+            continue
+        tname = type(m).__name__.lower()
+        if "batchnorm" in tname or "runningmean" in tname:
+            bad.append(f"{name or '<root>'} ({type(m).__name__})")
+            continue
+        for bname, buf in m.named_buffers(recurse=False):
+            if buf is not None and ("running" in bname or "mean" in bname):
+                bad.append(f"{name or '<root>'}.{bname} ({type(m).__name__})")
+    if bad:
+        raise ValueError(
+            "DP is enabled but the model carries normalisation state that "
+            "calibrate_and_freeze_bn cannot freeze: " + ", ".join(sorted(set(bad)))
+            + ". Its running statistics would be updated on the PRIVATE batch, "
+            "which breaks the Delta = 2C/B per-sample sensitivity and invalidates "
+            "the accounted (eps, delta). Disable it (e.g. --use-batch-norm off for "
+            "SPDNet) or extend calibrate_and_freeze_bn to cover it.")
 
 
 def federated_param_groups(model: nn.Module,
@@ -352,9 +451,16 @@ def _per_sample_grads_vmap(model: nn.Module, x: torch.Tensor, y: torch.Tensor,
                            ) -> List[List[torch.Tensor]]:
     """Vectorised per-sample grads for EUCLIDEAN federated params via torch.func.
 
-    Requires BN frozen (buffers constant) so the model is a pure function.  No
-    tangent projection is applied (Euclidean groups only -> P_x = identity), so
-    this is numerically identical to the loop when both are valid.
+    Requires BN frozen (buffers constant) so the model is a pure function of its
+    parameters.  No tangent projection is applied (Euclidean groups only ->
+    P_x = identity), so this is numerically identical to the loop when both are valid.
+
+    randomness='different' is REQUIRED, not cosmetic: vmap over a function that
+    draws random numbers (an active dropout layer) raises outright under the default
+    randomness='error', and would silently share ONE mask across the whole batch
+    under 'same' -- which is not what the microbatch loop does, and not what the
+    non-private baseline does either.  'different' gives each sample its own mask,
+    matching the loop.
     """
     from torch.func import functional_call, grad, vmap
 
@@ -369,16 +475,27 @@ def _per_sample_grads_vmap(model: nn.Module, x: torch.Tensor, y: torch.Tensor,
         logits = functional_call(model, (merged, buffers), (xi.unsqueeze(0),))
         return criterion(logits, yi.unsqueeze(0))
 
-    g = vmap(grad(loss_i), in_dims=(None, 0, 0))(diff, x, y)   # {name: (B, *shape)}
+    g = vmap(grad(loss_i), in_dims=(None, 0, 0),
+             randomness="different")(diff, x, y)               # {name: (B, *shape)}
     B = x.shape[0]
     return [[g[n][i] for n in fed_names] for i in range(B)]
 
 
 def _vmap_matches_loop(model, x, y, criterion, groups, *, rtol=1e-4, atol=1e-6) -> bool:
-    """One-shot self-validation: vmap grads == loop grads on this batch."""
+    """One-shot self-validation: vmap grads == loop grads on this batch.
+
+    Run with DROPOUT OFF, always.  With dropout live the loop and the vmap pass draw
+    DIFFERENT masks, so the two gradient sets never agree, the check returns False,
+    and the fast path is silently abandoned in favour of the B-way Python loop --
+    a ~64x slowdown on every DP step, caused entirely by the validator rather than by
+    any real disagreement.  The property being validated (does torch.func reproduce
+    the microbatch loop on this architecture?) is a property of the deterministic
+    computation graph, so testing it deterministically is also the correct test.
+    """
     try:
-        gl = _per_sample_tangent_grads_loop(model, x, y, criterion, groups)
-        gv = _per_sample_grads_vmap(model, x, y, criterion, groups)
+        with _forward_mode(model, dropout=False):
+            gl = _per_sample_tangent_grads_loop(model, x, y, criterion, groups)
+            gv = _per_sample_grads_vmap(model, x, y, criterion, groups)
     except Exception:
         return False
     if len(gl) != len(gv):
@@ -392,39 +509,58 @@ def _vmap_matches_loop(model, x, y, criterion, groups, *, rtol=1e-4, atol=1e-6) 
 
 def _per_sample_tangent_grads(model: nn.Module, x: torch.Tensor, y: torch.Tensor,
                               criterion: nn.Module, groups: Sequence[FedParam],
-                              *, vectorized: bool = False
+                              *, vectorized: bool = False, dropout: bool = False
                               ) -> List[List[torch.Tensor]]:
     """Per-sample tangent gradients for each federated parameter.
 
+    Runs the forward under `_forward_mode(model, dropout)`: BN always frozen/eval
+    (deterministic in the data -> Delta = 2C/B well defined), dropout ACTIVE iff
+    `dropout=True` (masks are data-independent scaffold randomness, so they cost
+    nothing in the budget -- see the module docstring).
+
     Uses the vmap fast path only for Euclidean-only groups with `vectorized=True`,
-    validated against the loop once per model.  Everything else (SPDNet, or first
-    validation failure) uses the microbatch loop.
+    validated against the loop once per model.  Everything else (SPDNet, or a first
+    validation failure) uses the microbatch loop.  The validation itself is run
+    deterministically -- see _vmap_matches_loop.
     """
     if not (vectorized and _euclidean_only(groups)):
-        return _per_sample_tangent_grads_loop(model, x, y, criterion, groups)
+        with _forward_mode(model, dropout):
+            return _per_sample_tangent_grads_loop(model, x, y, criterion, groups)
 
     state = getattr(model, "_dp_vmap_ok", None)
     if state is None:                                  # decide once, cache on model
-        state = _vmap_matches_loop(model, x, y, criterion, groups)
+        state = _vmap_matches_loop(model, x, y, criterion, groups)   # dropout OFF
         try:
             model._dp_vmap_ok = bool(state)
         except Exception:
             pass
-    if state:
-        return _per_sample_grads_vmap(model, x, y, criterion, groups)
-    return _per_sample_tangent_grads_loop(model, x, y, criterion, groups)
+    with _forward_mode(model, dropout):
+        if state:
+            return _per_sample_grads_vmap(model, x, y, criterion, groups)
+        return _per_sample_tangent_grads_loop(model, x, y, criterion, groups)
 
 
 def per_sample_fed_norms(model: nn.Module, x: torch.Tensor, y: torch.Tensor,
                          criterion: nn.Module, groups: Sequence[FedParam],
-                         *, vectorized: bool = False) -> List[float]:
+                         *, vectorized: bool = False, dropout: bool = False
+                         ) -> List[float]:
     """JOINT flat per-sample gradient norms over the federated parameters.
 
     These are the quantities whose median sets the global clip constant C
-    (federated parameters only, by construction)."""
+    (federated parameters only, by construction).
+
+    `dropout` should MATCH the setting used at DP training time (dp_local_step's
+    `dropout_active`): C is a quantile of the per-sample gradient-norm distribution,
+    and that distribution is not the same with dropout on and off.  Measuring C on a
+    deterministic forward and then clipping stochastic gradients against it
+    mis-calibrates the clip -- typically too low, since dropout fattens the norm
+    distribution.  Passing the flag through costs nothing and keeps the two
+    consistent.  (Measuring C on the PUBLIC split is what makes it data-independent;
+    the dropout setting is orthogonal to that.)
+    """
     norms: List[float] = []
     for tg in _per_sample_tangent_grads(model, x, y, criterion, groups,
-                                        vectorized=vectorized):
+                                        vectorized=vectorized, dropout=dropout):
         flat = torch.sqrt(sum((t * t).sum() for t in tg))
         norms.append(float(flat))
     return norms
@@ -432,8 +568,8 @@ def per_sample_fed_norms(model: nn.Module, x: torch.Tensor, y: torch.Tensor,
 
 def per_sample_block_norms(model: nn.Module, x: torch.Tensor, y: torch.Tensor,
                            criterion: nn.Module, groups: Sequence[FedParam],
-                           blocks: Sequence[str], *, vectorized: bool = False
-                           ) -> List[Dict[str, float]]:
+                           blocks: Sequence[str], *, vectorized: bool = False,
+                           dropout: bool = False) -> List[Dict[str, float]]:
     """Per-sample gradient norms, ONE PER BLOCK, for each sample of the batch.
 
     Returns [{block_key: ||grad_g||}, ...], one dict per sample.  The median of
@@ -445,7 +581,7 @@ def per_sample_block_norms(model: nn.Module, x: torch.Tensor, y: torch.Tensor,
     keys = sorted(set(blocks))
     out: List[Dict[str, float]] = []
     for tg in _per_sample_tangent_grads(model, x, y, criterion, groups,
-                                        vectorized=vectorized):
+                                        vectorized=vectorized, dropout=dropout):
         row: Dict[str, float] = {}
         for k in keys:
             sq = sum((t * t).sum() for t, b in zip(tg, blocks) if b == k)
@@ -460,6 +596,7 @@ def privatized_fed_grads(model: nn.Module, x: torch.Tensor, y: torch.Tensor,
                          generator: Optional[torch.Generator] = None,
                          *, vectorized: bool = False,
                          blocks: Optional[Sequence[str]] = None,
+                         dropout: bool = False,
                          ) -> Dict[str, torch.Tensor]:
     """g_tilde per federated parameter: per-sample BLOCKWISE clip -> average -> +P_x xi.
 
@@ -502,7 +639,7 @@ def privatized_fed_grads(model: nn.Module, x: torch.Tensor, y: torch.Tensor,
     accum = [torch.zeros_like(p) for p in params]
 
     for tg in _per_sample_tangent_grads(model, x, y, criterion, groups,
-                                        vectorized=vectorized):
+                                        vectorized=vectorized, dropout=dropout):
         # One clip scale PER BLOCK, from that block's OWN per-sample norm.  This is
         # the whole point: the trunk's scale no longer depends on the head's
         # gradient magnitude.
@@ -534,46 +671,78 @@ def dp_local_step(model: nn.Module, optimizer: "torch.optim.Optimizer",
                   apply_constraints: bool = False,
                   *, vectorized: bool = False,
                   blocks: Optional[Sequence[str]] = None,
+                  dropout_active: bool = True,
                   ) -> Tuple[float, torch.Tensor]:
     """One DP local optimisation step (Eq. local-step on the federated params).
 
     Control flow:
-      (a) ordinary batched backward in TRAIN mode -> updates BN running stats and
-          sets p.grad for ALL params; the LOCAL (non-private) params keep these
-          ordinary gradients (BN affine, and the classifier in 'bimap_only').
-          NOTE: BN running stats are FROZEN for the round (momentum 0, calibrated
-          on public data by calibrate_and_freeze_bn), so this train-mode forward
-          does NOT move them -- only the local params' grads are affected, and
-          those are never released.
-      (b) per-sample privatised gradients in EVAL mode (BN frozen -> deterministic
-          per-sample forward against public running stats, so a one-record
-          substitution moves exactly ONE summand of the average) for the FEDERATED
-          params.  Sensitivity: 2C/B for a single joint clip; for per-block clips
-          (`blocks` given, C/sigma dicts) the release is an anisotropic Gaussian
-          with mu0 = (2/B) sqrt(sum_g (C_g/sigma_g)^2).
+      (a) ordinary batched backward for the LOCAL (non-private) parameters -- BN
+          affine, and the classifier in 'bimap_only' mode.  SKIPPED entirely when no
+          local parameter requires grad (the full-FC + frozen-BN configuration): the
+          backward would then compute gradients that are immediately overwritten in
+          (c), so it is a wasted backward pass per step.  A no_grad forward still
+          supplies the logits the caller reports accuracy from.
+          NOTE: BN running stats are FROZEN for the round (momentum 0, calibrated on
+          public data by calibrate_and_freeze_bn), so this train-mode forward does
+          NOT move them; only the local params' grads are affected, and those are
+          never released.
+      (b) per-sample privatised gradients with BN in eval() -- frozen stats, so the
+          per-sample forward is deterministic in the data and a one-record
+          substitution moves exactly ONE summand of the average.  Sensitivity 2C/B
+          for a single joint clip; for per-block clips (`blocks` given, C/sigma
+          dicts) the release is an anisotropic Gaussian with
+          mu0 = (2/B) sqrt(sum_g (C_g/sigma_g)^2).
       (c) overwrite federated p.grad with g_tilde, then optimizer.step() (the
-          optimiser state updates data-independently from g_tilde), then the
-          manifold retraction / max-norm constraint.
+          optimiser state updates data-independently from g_tilde), then the manifold
+          retraction / max-norm constraint.
+
+    dropout_active (default True)
+        Keep nn.Dropout SAMPLING during the per-sample pass in (b), instead of
+        letting eval() silently turn it into the identity.  This is what makes the
+        DP arm train under the SAME regulariser as its non-private baseline: with
+        dropout inert, a DP EEGNet run at dropout_rate=0.5 actually trains at 0, and
+        part of the measured DP-vs-nonDP gap is regularisation, not privacy.
+
+        It is free in the budget.  The masks are data-independent randomness: with
+        the per-sample gradient of record l a function of (z_l, r_l), a one-record
+        substitution still moves exactly one summand, so Delta = 2C/B is unchanged;
+        conditionally on r the release is mu0-GDP, and r is independent of the data,
+        so r sits in the scaffold R with the client selection, minibatch draws and
+        noise, and Prop. (geom-free) is untouched.
+
+        Set False to reproduce the old (dropout-disabled) behaviour exactly.
 
     Local params are never released to the server, so they carry no privacy cost
     under HBC and are trained by the plain optimiser.  Returns (batch loss,
-    train-mode logits); the logits are the caller's accuracy source, so BN
-    running stats update exactly once per step (no second forward).
+    logits); the logits are the caller's accuracy source.
     """
-    # (a) ordinary backward: local-param grads + (with frozen BN) no stat update.
-    model.train()
-    optimizer.zero_grad()
-    logits = model(x)
-    loss = criterion(logits, y)
-    loss.backward()
+    fed_ids = {id(p) for (_, p, _) in groups}
+    has_local_grads = any(p.requires_grad and id(p) not in fed_ids
+                          for p in model.parameters())
 
-    # (b) privatised federated grads, BN frozen
-    was_training = model.training
-    model.eval()
-    g_tilde = privatized_fed_grads(model, x, y, criterion, groups, C, sigma,
-                                   generator, vectorized=vectorized, blocks=blocks)
-    if was_training:
+    optimizer.zero_grad(set_to_none=False)
+
+    if has_local_grads:
+        # (a) ordinary backward -> grads for the local params only (BN affine, or the
+        #     'bimap_only' head).  The federated grads it also computes are discarded
+        #     in (c).
         model.train()
+        logits = model(x)
+        loss = criterion(logits, y)
+        loss.backward()
+    else:
+        # Nothing local is trainable: the (a) backward would be pure waste.  Take the
+        # logits from a no_grad forward in the SAME mode as the private pass, so the
+        # reported training loss/accuracy describe the model that is actually being
+        # trained.
+        with _forward_mode(model, dropout_active), torch.no_grad():
+            logits = model(x)
+            loss = criterion(logits, y)
+
+    # (b) privatised federated grads: BN frozen (eval), dropout live iff requested.
+    g_tilde = privatized_fed_grads(model, x, y, criterion, groups, C, sigma,
+                                   generator, vectorized=vectorized, blocks=blocks,
+                                   dropout=dropout_active)
 
     # (c) override federated grads; local grads from (a) are left intact
     for (name, p, _) in groups:

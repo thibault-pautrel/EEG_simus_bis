@@ -47,7 +47,7 @@
 set -uo pipefail
 
 # >>> SET THE DATASET HERE (change this one line for other datasets) <<<
-DATASET="${DATASET:-Weibo2014}"   # BNCI2014_001, Weibo2014, Cho2017, Schirrmeister2017
+DATASET="${DATASET:-BNCI2014_001}"   # BNCI2014_001, Weibo2014, Cho2017, Schirrmeister2017
 
 # --- environment ------------------------------------------------------------
 BASE=/uds_data/listic/thibaultp/EEG_simus_bis
@@ -81,14 +81,14 @@ LOCAL_EPOCHS=1               # local epochs per round (1 round ~ 1 centralized e
 #   BNCI2014_001: 3 -> 9 subjects / 3 = 3 clients.
 #   Cho2017: 2 -> 52 subjects / 2 = 26 clients.
 #   Schirrmeister2017: 2 -> 14 subjects / 2 = 7 clients.
-SUBJ_PER_CLIENT="${SUBJ_PER_CLIENT:-2}"
+SUBJ_PER_CLIENT="${SUBJ_PER_CLIENT:-3}"
 CLIENT_FRACTION=1.0          # FULL/HALF participation
 
 # --- DP knobs ---------------------------------------------------------------
 # DP target: SWEEP these privacy budgets (target eps) in the 'dp' phase.
 # NOTE: this is the DP budget, distinct from SPDNet's ReEig floor EPS (hparams).
 # One point is not a privacy-utility tradeoff -- a reviewer will ask for a curve.
-DP_EPS_LIST=(10.0)           # e.g. (20.0 15.0 10.0 5.0 1.0); each -> its own subdir
+DP_EPS_LIST=(20.0)           # e.g. (20.0 15.0 10.0 5.0 1.0); each -> its own subdir
 DP_DELTA=1e-5
 DP_WARMUP_SRC=val            # clip C from held-out val -> C stays out of the budget
 
