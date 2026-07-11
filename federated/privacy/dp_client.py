@@ -26,8 +26,12 @@ ceil(m_max/B), so the reported budget is conservative).
 DP hyperparameters are read from the config, set by the run setup
 (federated.privacy.orchestration.setup_dp):
     config.dp_enabled : bool
-    config.dp_clip_C  : float   (global median-heuristic clip; inf disables clip)
-    config.dp_sigma   : float   (per-step noise std on the averaged grad; 0 disables)
+    config.dp_clip_C  : float   (whitened clip C_eff = sqrt(G) fed to the accountant;
+                                 == the real clip when G == 1; inf disables clipping)
+    config.dp_sigma   : float   (whitened noise scale s; 0 disables noise)
+    config.dp_per_block_clip : bool  (per-block {trunk, head} clipping)
+    config.dp_clip_C_blocks  : {block: C_g}      (the clips actually applied)
+    config.dp_sigma_blocks   : {block: sigma_g}  (= C_g * s; the noise actually added)
     config.dp_warmup_source : 'train' | 'val' | 'test'  (public split for C and BN)
     config.dp_vectorized_grads : bool (default True; vmap per-sample grads for
                                        Euclidean models, e.g. EEGNet; SPDNet always
@@ -45,8 +49,8 @@ import torch.nn as nn
 
 from federated.client import FLClient
 from federated.privacy.dp_grad import (
-    federated_param_groups, dp_local_step, calibrate_and_freeze_bn,
-    calibrate_and_freeze_local_fc,
+    federated_param_groups, federated_blocks, dp_local_step,
+    calibrate_and_freeze_bn, calibrate_and_freeze_local_fc,
 )
 
 __all__ = ["DPFLClient"]
@@ -72,6 +76,8 @@ class DPFLClient(FLClient):
     def _dp_active(self) -> bool:
         if not bool(getattr(self.config, "dp_enabled", False)):
             return False
+        # dp_clip_C / dp_sigma are always the WHITENED SCALARS (C_eff, s), even in
+        # per-block mode, so this test is well defined in both modes.
         C = float(getattr(self.config, "dp_clip_C", math.inf))
         sigma = float(getattr(self.config, "dp_sigma", 0.0))
         # sigma == 0 AND clipping disabled -> fall back to the exact non-private path
@@ -125,8 +131,17 @@ class DPFLClient(FLClient):
         if self.local_model is None or self.train_loader is None:
             raise RuntimeError("Model/data not prepared.")
 
-        C = float(getattr(self.config, "dp_clip_C", math.inf))
-        sigma = float(getattr(self.config, "dp_sigma", 0.0))
+        # Per-block ({trunk, head}) or joint clipping.  In per-block mode the clips
+        # and noise scales actually applied are the per-block dicts written by
+        # orchestration.setup_dp; config.dp_clip_C / dp_sigma remain the whitened
+        # pair (C_eff = sqrt(G), s) used by the accountant.
+        per_block = bool(getattr(self.config, "dp_per_block_clip", False))
+        if per_block:
+            C = dict(getattr(self.config, "dp_clip_C_blocks"))      # {block: C_g}
+            sigma = dict(getattr(self.config, "dp_sigma_blocks"))   # {block: sigma_g}
+        else:
+            C = float(getattr(self.config, "dp_clip_C", math.inf))
+            sigma = float(getattr(self.config, "dp_sigma", 0.0))
         B = int(self.config.batch_size)
         # 'bimap_only' (use_local_fc=True) keeps the FC out of the DP scope.
         federate_classifier = not bool(self.use_local_fc)
@@ -163,6 +178,7 @@ class DPFLClient(FLClient):
             model.parameters(), lr=learning_rate,
             weight_decay=getattr(self.config, "weight_decay", 0.0))
         groups = federated_param_groups(model, federate_classifier=federate_classifier)
+        blocks = federated_blocks(model, groups, per_block=per_block)
 
         # --- INDEPENDENT per-step subsampling (accountant-faithful) -------------
         # The accountant certifies C_q(G_mu0)^{otimes n_steps} with q = B/m_star and
@@ -189,7 +205,8 @@ class DPFLClient(FLClient):
             loss, logits = dp_local_step(
                 model, optimizer, inputs, labels, criterion,
                 groups, C=C, sigma=sigma, generator=self._dp_gen,
-                apply_constraints=apply_constraints, vectorized=vectorized)
+                apply_constraints=apply_constraints, vectorized=vectorized,
+                blocks=blocks)
             # Accuracy from the step's existing train-mode logits -- no second
             # forward, so BN running stats update exactly once per step.
             with torch.no_grad():

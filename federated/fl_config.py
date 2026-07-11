@@ -124,6 +124,16 @@ class FLConfig(ExperimentConfig):
     dp_accountant_bound: str = "upper"
     # Optional non-private warmup rounds before C-estimation / DP rounds.
     dp_warmup_rounds: int = 0
+    # Per-block (trunk / head) clipping.
+    #   False (default) -> a single joint clip C over all federated params, with
+    #     isotropic noise: the historical behaviour, bit-for-bit.
+    #   True  -> clip each per-sample gradient BLOCKWISE to C_g and add noise
+    #     sigma_g = C_g * s, with s calibrated by the SAME accountant at
+    #     C_eff = sqrt(G).  The release is an anisotropic Gaussian with
+    #     mu0 = (2/B) sqrt(sum_g (C_g/sigma_g)^2) = 2 sqrt(G)/(B s), so the composed
+    #     (eps, delta) is unchanged.  Removes the trunk's dependence on the head's
+    #     gradient scale (the head carries the sqrt(G) surcharge).
+    dp_per_block_clip: bool = False
 
     # NOTE: train/val/test split sizes are taken from the base ExperimentConfig
     # fields `val_size` / `test_size` (NOT FL-specific knobs) so the federated

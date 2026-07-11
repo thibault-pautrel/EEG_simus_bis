@@ -14,6 +14,44 @@ clipped to C, the clipped per-sample gradients are averaged, and tangent Gaussia
 noise P_x xi is added.  sigma is the std added to the *averaged* gradient, so the
 accountant's mu0 = 2C/(B sigma) holds exactly.
 
+------------------------------------------------------------------------------
+PER-BLOCK CLIPPING  (optional; config.dp_per_block_clip)
+------------------------------------------------------------------------------
+The federated parameters carry an orthogonal block decomposition (here G = 2:
+"trunk" = BiMap/conv feature extractor, "head" = classifier).  With a single joint
+clip, C is dominated by whichever block has the largest gradients -- the head --
+while the noise is ISOTROPIC, so the trunk is perturbed at a scale set by the
+head's sensitivity rather than its own.  Per-block clipping fixes this:
+
+    g_tilde_g = (1/B) sum_l clip_{C_g}( grad f(x; z_l)_g )  +  P_x xi_g ,
+    xi_g ~ N(0, sigma_g^2 I_{d_g}),          g = 1..G
+
+The release is then an ANISOTROPIC Gaussian mechanism with covariance
+Sigma = diag(sigma_g^2 I_{d_g}).  Its GDP parameter is the sensitivity measured in
+the Sigma-metric:
+
+    mu0 = sup ||Sigma^{-1/2}(theta(D) - theta(D'))||
+        = (2/B) * sqrt( sum_g (C_g / sigma_g)^2 ).
+
+Blockwise clipping bounds each block's per-sample contribution by C_g, so the
+sensitivities add IN QUADRATURE -- a factor sqrt(G) surcharge relative to a joint
+clip of the same per-block magnitudes.  Choosing
+
+    sigma_g = C_g * s                      (proportional calibration)
+
+collapses every term to 1/s^2, giving
+
+    mu0 = 2 * sqrt(G) / (B * s)  ==  mu0_from_clip(C_eff = sqrt(G), B, s),
+
+so the EXISTING accountant is reused verbatim at C_eff = sqrt(G) (see
+federated/privacy/orchestration.py).  accountant.py, prirfed_accountant.py and
+verify_accountant.py are untouched.  The per-coordinate SNR of block g becomes
+1/(s sqrt(d_g)): independent of C_g, i.e. a block's noise is charged to its
+DIMENSION, not to its gradient scale.
+
+config.dp_per_block_clip = False (default) reduces every path below to a single
+block "all" with float C and sigma -- the joint-clip behaviour, bit-for-bit.
+
 Scope.  BatchNorm parameters/buffers are always local (FedBN) and excluded; the
 classifier head is excluded too when `federate_classifier=False` ("bimap_only"
 mode), where it is trained by a plain non-private step (local, never released).
@@ -67,8 +105,10 @@ from geometry.stiefel import tangent_projection
 __all__ = [
     "FedParam",
     "federated_param_groups",
+    "federated_blocks",
     "tangent_noise",
     "per_sample_fed_norms",
+    "per_sample_block_norms",
     "privatized_fed_grads",
     "dp_local_step",
     "calibrate_and_freeze_bn",
@@ -109,6 +149,40 @@ def federated_param_groups(model: nn.Module,
                 continue
             groups.append((full, p, stiefel))
     return groups
+
+
+def federated_blocks(model: nn.Module, groups: Sequence[FedParam],
+                     *, per_block: bool) -> List[str]:
+    """Block key for each federated group (one entry per group, same order).
+
+    per_block=False -> ["all", ...]   single joint clip: the current behaviour.
+    per_block=True  -> "head" for classifier params, "trunk" for everything else.
+
+    The split is architecture-agnostic and consistent with clip_report's
+    'local-fc' mode: there, federate_classifier=False drops the classifier from
+    the DP scope, so the reported C_local IS the median of the TRUNK-block norms.
+    For SPDNet the trunk is the BiMap (Stiefel); for EEGNet it is the conv stack
+    (Euclidean).  BN never appears in `groups` (always local, FedBN).
+
+    In local-FC mode the classifier is not federated at all, so every group is
+    "trunk" and G collapses to 1 -- per-block clipping then reduces exactly to the
+    joint clip on the trunk (C_eff = sqrt(1) = 1), which is the correct behaviour.
+    """
+    if not per_block:
+        return ["all"] * len(groups)
+    from federated.param_groups import identify_classifier_param_names
+    head = set(identify_classifier_param_names(model))
+    return ["head" if name in head else "trunk" for (name, _, _) in groups]
+
+
+def _as_block_dict(v, keys: Sequence[str], what: str) -> Dict[str, float]:
+    """Accept a scalar (broadcast to every block) or a {block_key: value} dict."""
+    if isinstance(v, dict):
+        missing = [k for k in keys if k not in v]
+        if missing:
+            raise ValueError(f"{what}: missing block(s) {missing} (have {sorted(v)})")
+        return {k: float(v[k]) for k in keys}
+    return {k: float(v) for k in keys}
 
 
 # --------------------------------------------------------------------------- #
@@ -356,52 +430,111 @@ def per_sample_fed_norms(model: nn.Module, x: torch.Tensor, y: torch.Tensor,
     return norms
 
 
+def per_sample_block_norms(model: nn.Module, x: torch.Tensor, y: torch.Tensor,
+                           criterion: nn.Module, groups: Sequence[FedParam],
+                           blocks: Sequence[str], *, vectorized: bool = False
+                           ) -> List[Dict[str, float]]:
+    """Per-sample gradient norms, ONE PER BLOCK, for each sample of the batch.
+
+    Returns [{block_key: ||grad_g||}, ...], one dict per sample.  The median of
+    the pooled block-g norms is the clip constant C_g (see privacy/clipping.py).
+
+    With blocks == ["all"]*len(groups) the single value per sample is exactly the
+    joint norm returned by per_sample_fed_norms.
+    """
+    keys = sorted(set(blocks))
+    out: List[Dict[str, float]] = []
+    for tg in _per_sample_tangent_grads(model, x, y, criterion, groups,
+                                        vectorized=vectorized):
+        row: Dict[str, float] = {}
+        for k in keys:
+            sq = sum((t * t).sum() for t, b in zip(tg, blocks) if b == k)
+            row[k] = float(torch.sqrt(sq))
+        out.append(row)
+    return out
+
+
 def privatized_fed_grads(model: nn.Module, x: torch.Tensor, y: torch.Tensor,
                          criterion: nn.Module, groups: Sequence[FedParam],
-                         C: float, sigma: float,
+                         C, sigma,
                          generator: Optional[torch.Generator] = None,
-                         *, vectorized: bool = False
+                         *, vectorized: bool = False,
+                         blocks: Optional[Sequence[str]] = None,
                          ) -> Dict[str, torch.Tensor]:
-    """g_tilde per federated parameter: per-sample tangent clip -> average -> +P_x xi.
+    """g_tilde per federated parameter: per-sample BLOCKWISE clip -> average -> +P_x xi.
 
     Returns {name: g_tilde}; does NOT write into p.grad (the caller assigns, after
     its ordinary batched backward has set the local parameters' grads).
 
-    C = inf disables clipping (scale 1); sigma = 0 disables noise.  With C=inf and
-    sigma=0 this returns the plain tangent minibatch gradient of the federated
-    parameters (used only as an internal reduction check -- the DP client
-    short-circuits to the non-private path in that regime).
+    C, sigma
+        float  -> a single joint block (`blocks=None`): the historical behaviour,
+                  numerically identical to the pre-per-block implementation.
+        dict   -> {block_key: value}, used together with `blocks` (one key per
+                  federated group, from federated_blocks()).
+
+    Per-block mode implements, for each block g,
+
+        g_tilde_g = (1/B) sum_l clip_{C_g}( grad f(x; z_l)_g )  +  P_x xi_g ,
+        xi_g ~ N(0, sigma_g^2 I_{d_g}),
+
+    an anisotropic Gaussian mechanism with covariance diag(sigma_g^2 I_{d_g}) whose
+    GDP parameter is mu0 = (2/B) sqrt( sum_g (C_g/sigma_g)^2 ).  Under the
+    proportional calibration sigma_g = C_g * s set by orchestration.setup_dp this
+    equals 2 sqrt(G)/(B s) = mu0_from_clip(sqrt(G), B, s), which is why the existing
+    accountant is reused unchanged.
+
+    C = inf disables clipping for that block (scale 1); sigma = 0 disables its noise.
+    With a single block, C=inf and sigma=0 this returns the plain tangent minibatch
+    gradient of the federated parameters (an internal reduction check -- the DP
+    client short-circuits to the non-private path in that regime).
     """
+    if blocks is None:
+        blocks = ["all"] * len(groups)
+    if len(blocks) != len(groups):
+        raise ValueError(f"blocks has {len(blocks)} entries for {len(groups)} "
+                         "federated groups; expected one per group")
+    keys = sorted(set(blocks))
+    Cd = _as_block_dict(C, keys, "C")
+    Sd = _as_block_dict(sigma, keys, "sigma")
+
     params = [p for (_, p, _) in groups]
     B = x.shape[0]
     accum = [torch.zeros_like(p) for p in params]
-    finite_C = math.isfinite(C)
 
     for tg in _per_sample_tangent_grads(model, x, y, criterion, groups,
                                         vectorized=vectorized):
-        if finite_C:
-            flat = torch.sqrt(sum((t * t).sum() for t in tg))
-            scale = torch.clamp(C / (flat + 1e-12), max=1.0)
-        else:
-            scale = 1.0
-        for k, t in enumerate(tg):
-            accum[k] = accum[k] + scale * t
+        # One clip scale PER BLOCK, from that block's OWN per-sample norm.  This is
+        # the whole point: the trunk's scale no longer depends on the head's
+        # gradient magnitude.
+        scale = {}
+        for k in keys:
+            if math.isfinite(Cd[k]):
+                sq = sum((t * t).sum() for t, b in zip(tg, blocks) if b == k)
+                flat = torch.sqrt(sq)
+                scale[k] = torch.clamp(Cd[k] / (flat + 1e-12), max=1.0)
+            else:
+                scale[k] = 1.0
+        for idx, t in enumerate(tg):
+            accum[idx] = accum[idx] + scale[blocks[idx]] * t
 
     out: Dict[str, torch.Tensor] = {}
-    for k, (name, p, st) in enumerate(groups):
-        g_bar = accum[k] / B
-        if sigma > 0:
-            g_bar = g_bar + tangent_noise(p, sigma, st, generator)
+    for idx, (name, p, st) in enumerate(groups):
+        g_bar = accum[idx] / B
+        sigma_g = Sd[blocks[idx]]
+        if sigma_g > 0:
+            g_bar = g_bar + tangent_noise(p, sigma_g, st, generator)   # P_x xi_g
         out[name] = g_bar
     return out
 
 
 def dp_local_step(model: nn.Module, optimizer: "torch.optim.Optimizer",
                   x: torch.Tensor, y: torch.Tensor, criterion: nn.Module,
-                  groups: Sequence[FedParam], C: float, sigma: float,
+                  groups: Sequence[FedParam], C, sigma,
                   generator: Optional[torch.Generator] = None,
                   apply_constraints: bool = False,
-                  *, vectorized: bool = False) -> float:
+                  *, vectorized: bool = False,
+                  blocks: Optional[Sequence[str]] = None,
+                  ) -> Tuple[float, torch.Tensor]:
     """One DP local optimisation step (Eq. local-step on the federated params).
 
     Control flow:
@@ -413,8 +546,11 @@ def dp_local_step(model: nn.Module, optimizer: "torch.optim.Optimizer",
           does NOT move them -- only the local params' grads are affected, and
           those are never released.
       (b) per-sample privatised gradients in EVAL mode (BN frozen -> deterministic
-          per-sample forward against public running stats, well-defined 2C/B
-          sensitivity) for the FEDERATED params.
+          per-sample forward against public running stats, so a one-record
+          substitution moves exactly ONE summand of the average) for the FEDERATED
+          params.  Sensitivity: 2C/B for a single joint clip; for per-block clips
+          (`blocks` given, C/sigma dicts) the release is an anisotropic Gaussian
+          with mu0 = (2/B) sqrt(sum_g (C_g/sigma_g)^2).
       (c) overwrite federated p.grad with g_tilde, then optimizer.step() (the
           optimiser state updates data-independently from g_tilde), then the
           manifold retraction / max-norm constraint.
@@ -435,7 +571,7 @@ def dp_local_step(model: nn.Module, optimizer: "torch.optim.Optimizer",
     was_training = model.training
     model.eval()
     g_tilde = privatized_fed_grads(model, x, y, criterion, groups, C, sigma,
-                                   generator, vectorized=vectorized)
+                                   generator, vectorized=vectorized, blocks=blocks)
     if was_training:
         model.train()
 

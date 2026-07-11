@@ -8,11 +8,42 @@ Pipeline (matches the paper's accounting inputs (C, B, m_star, sigma, T, tau)):
   1. m_star = min_i m_i,  m_max = max_i m_i   (read off client.n_samples;
      data-independent: sizes are fixed under substitution adjacency).
   2. n_steps = T * tau,  tau = local_epochs * ceil(m_max / B)  (conservative).
-  3. C = global median-heuristic clip over federated params (once, on the current
-     global model; source configurable).  Skipped if config.dp_clip_C is preset.
+  3. Clip constants: one per BLOCK (config.dp_per_block_clip -> {trunk, head}) or a
+     single joint C, by the median heuristic over federated params (once, on the
+     current global model; source configurable).  Skipped if config.dp_clip_C is
+     preset (joint mode only).
   4. sigma calibrated by root-finding on the exact accountant to hit
      (target_eps, target_delta) at q = B/m_star.
-  5. Write config.dp_clip_C / config.dp_sigma; return a budget dict to log.
+  5. Write the clips / noise scales onto config; return a budget dict to log.
+
+PER-BLOCK CLIPPING AND THE ACCOUNTANT
+-------------------------------------
+With per-block clips C_g and per-block noise sigma_g the release is an ANISOTROPIC
+Gaussian mechanism, covariance Sigma = diag(sigma_g^2 I_{d_g}), whose GDP parameter
+is the sensitivity in the Sigma-metric:
+
+    mu0 = (2/B) * sqrt( sum_g (C_g / sigma_g)^2 ).
+
+Blockwise clipping bounds each block by C_g, so sensitivities add IN QUADRATURE (a
+sqrt(G) surcharge relative to a joint clip of the same per-block magnitudes).
+Setting
+
+    sigma_g = C_g * s
+
+collapses every term to 1/s^2, so
+
+    mu0 = 2 sqrt(G) / (B s)  ==  mu0_from_clip(C_eff = sqrt(G), B, s).
+
+=> we calibrate s with the EXISTING calibrate_sigma at C_eff = sqrt(G) and set
+sigma_g = C_g * s.  accountant.py, prirfed_accountant.py and verify_accountant.py
+are NOT touched, and the composed (eps, delta) is exactly what it always was.
+
+The PriRFed comparison is likewise unaffected: C enters BOTH calibrators only via
+mu0_from_clip, so sigma_A and sigma_B are both proportional to C and the tax
+sigma_A/sigma_B is C-invariant (verified empirically across all six clip_report
+cells).  Passing C_eff to compare_accountants therefore isolates the ACCOUNTING, as
+intended.  (Per-block clipping is orthogonal to the accounting and available to
+either method; a *utility* comparison against PriRFed must grant it to PriRFed too.)
 """
 
 from __future__ import annotations
@@ -27,7 +58,9 @@ from federated.privacy.accountant import (
     SubsampledGaussianAccountant, calibrate_sigma, mu0_from_clip,
     subsampling_rate, n_steps_conservative,
 )
-from federated.privacy.clipping import estimate_global_clip_median
+from federated.privacy.clipping import (
+    estimate_global_clip_median, estimate_block_clip_medians,
+)
 
 __all__ = ["client_dataset_sizes", "setup_dp"]
 
@@ -56,20 +89,34 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
     n_steps = n_steps_conservative(T, local_epochs, m_max, B)
 
     federate_classifier = not bool(getattr(config, "fl_local_fc", False))
+    per_block = bool(getattr(config, "dp_per_block_clip", False))
 
-    # --- clip constant C (median heuristic, global) ---
-    C = float(getattr(config, "dp_clip_C", math.nan))
-    if not math.isfinite(C):
-        C = estimate_global_clip_median(
-            clients, model, criterion, device,
-            federate_classifier=federate_classifier,
-            source=getattr(config, "dp_warmup_source", "train"),
-            max_per_client=int(getattr(config, "dp_warmup_max_per_client", 512)))
-        if verbose:
-            print(f"[DP] global median clip C = {C:.4g} "
-                  f"(source={getattr(config, 'dp_warmup_source', 'train')}, "
-                  f"federate_fc={federate_classifier})")
-    config.dp_clip_C = C
+    # --- clip constants: one per block (fixed a priori; no recalibration) ------
+    C_blocks = getattr(config, "dp_clip_C_blocks", None)
+    if C_blocks is None:
+        C_pre = float(getattr(config, "dp_clip_C", math.nan))
+        if math.isfinite(C_pre) and not per_block:
+            C_blocks = {"all": C_pre}                 # pinned by --dp-clip-C
+        else:
+            C_blocks = estimate_block_clip_medians(
+                clients, model, criterion, device,
+                federate_classifier=federate_classifier, per_block=per_block,
+                source=getattr(config, "dp_warmup_source", "val"),
+                max_per_client=int(getattr(config, "dp_warmup_max_per_client", 512)))
+            if verbose:
+                pretty = "  ".join(f"C[{k}]={v:.4g}" for k, v in sorted(C_blocks.items()))
+                print(f"[DP] median clip, {len(C_blocks)} block(s): {pretty} "
+                      f"(source={getattr(config, 'dp_warmup_source', 'val')}, "
+                      f"federate_fc={federate_classifier})")
+    C_blocks = {str(k): float(v) for k, v in C_blocks.items()}
+    G = len(C_blocks)
+
+    # --- the whitened pair fed to the accountant ------------------------------
+    # sigma_g = C_g * s  =>  mu0 = (2/B) sqrt(sum_g (C_g/sigma_g)^2) = 2 sqrt(G)/(B s)
+    #                            = mu0_from_clip(sqrt(G), B, s).
+    # G == 1 gives C_eff = 1 and mu0 = 2/(B s), i.e. sigma = C * s: the joint clip,
+    # unchanged.
+    C_eff = math.sqrt(float(G))
 
     # --- sigma: either an external override (PriRFed-native run) or calibrate ---
     target_eps = float(config.dp_target_eps)
@@ -82,34 +129,61 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
         # clip_report).  No calibration: report the DP-FedRie realized eps at this
         # sigma for reference (it will be << target, since sigma_A >> sigma_B; the
         # PriRFed-native (eps,delta) is the target by construction of sigma_A).
-        sigma = float(override)
-        acc = SubsampledGaussianAccountant(mu0_from_clip(C, B, sigma), q,
+        s = float(override)
+        acc = SubsampledGaussianAccountant(mu0_from_clip(C_eff, B, s), q,
                                            h=h, bound=bound)
         realized_eps = acc.epsilon(target_delta, n_steps)
         sigma_source = "override"
         if verbose:
-            print(f"[DP] sigma OVERRIDE = {sigma:.4f} (PriRFed-native run); "
-                  f"DP-FedRie realized eps at this sigma = {realized_eps:.4g} "
+            print(f"[DP] sigma OVERRIDE s = {s:.4f} (PriRFed-native run); "
+                  f"DP-FedRie realized eps at this s = {realized_eps:.4g} "
                   f"(<< target {target_eps}, as expected)")
     else:
-        sigma, realized_eps = calibrate_sigma(
-            C=C, B=B, m_star=m_star, n_steps=n_steps,
+        s, realized_eps = calibrate_sigma(
+            C=C_eff, B=B, m_star=m_star, n_steps=n_steps,
             target_eps=target_eps, target_delta=target_delta,
             h=h, bound=bound)
         sigma_source = "calibrated"
-    config.dp_sigma = sigma
+
+    sigma_blocks = {k: C_blocks[k] * s for k in C_blocks}
+
+    # Guard: the identity the whole privacy argument rests on.  If this ever fails,
+    # the reported (eps, delta) is WRONG -- do not train.
+    mu0 = mu0_from_clip(C_eff, B, s)
+    mu0_direct = (2.0 / B) * math.sqrt(
+        sum((C_blocks[k] / sigma_blocks[k]) ** 2 for k in C_blocks))
+    if not abs(mu0 - mu0_direct) <= 1e-9 * max(1.0, abs(mu0)):
+        raise AssertionError(
+            f"per-block mu0 identity violated: (2/B)*sqrt(sum (C_g/sigma_g)^2) = "
+            f"{mu0_direct!r} != mu0_from_clip(sqrt(G), B, s) = {mu0!r}")
+
+    # What DPFLClient reads each round:
+    config.dp_clip_C_blocks = C_blocks         # {block: C_g}
+    config.dp_sigma_blocks = sigma_blocks      # {block: sigma_g = C_g * s}
+    config.dp_per_block_clip = per_block
+    # What the ACCOUNTANT reads (the whitened pair): mu0 = 2*C_eff/(B*s)
+    config.dp_clip_C = C_eff
+    config.dp_sigma = s
 
     bound = str(getattr(config, "dp_accountant_bound", "upper"))
     budget = {
         "dp_enabled": True,
-        "C": C, "B": B, "m_star": m_star, "m_max": m_max,
+        # "C" / "sigma" are the WHITENED pair actually fed to the accountant:
+        # C = C_eff = sqrt(G), sigma = s.  In joint mode (G=1) C_eff = 1 and the
+        # per-block dicts below carry the single real clip, so nothing is lost.
+        "C": C_eff, "B": B, "m_star": m_star, "m_max": m_max,
         "q": q, "T": T, "local_epochs": local_epochs,
         "tau": local_epochs * int(math.ceil(m_max / B)), "n_steps": n_steps,
-        "sigma": sigma, "mu0": mu0_from_clip(C, B, sigma),
+        "sigma": s, "mu0": mu0,
+        "per_block_clip": per_block, "n_blocks": G,
+        "C_blocks": C_blocks, "sigma_blocks": sigma_blocks,
         "target_eps": target_eps, "delta": target_delta,
         "realized_eps": realized_eps, "accountant_bound": bound,
         "sigma_source": sigma_source,
         "accounting": "substitution + WOR, exact C_q(G_mu0)^{otimes n}, no CLT"
+                      + ("; per-block clip -> anisotropic Gaussian, "
+                         "mu0 = (2/B) sqrt(sum_g (C_g/sigma_g)^2) = 2 sqrt(G)/(B s)"
+                         if per_block else "")
                       + ("; certified upper bound" if bound == "upper" else ""),
     }
     # --- PriRFed comparison (BOTH rho=1 and rho=s/N), comparison-only ----------
@@ -123,8 +197,12 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
             from federated.privacy.prirfed_accountant import compare_accountants
             n_clients = int(len(clients))
             client_fraction = float(getattr(config, "fl_client_fraction", 1.0))
+            # C_eff (not the per-block C_g): C enters BOTH calibrators only via
+            # mu0_from_clip, so sigma_A and sigma_B are both linear in C and the tax
+            # sigma_A/sigma_B is C-invariant.  The comparison isolates the
+            # ACCOUNTING and is unchanged by the clipping scheme.
             cmp = compare_accountants(
-                C=C, B=B, m_star=m_star, m_max=m_max,
+                C=C_eff, B=B, m_star=m_star, m_max=m_max,
                 T=T, local_epochs=local_epochs,
                 target_eps=target_eps, target_delta=target_delta,
                 n_clients=n_clients, client_fraction=client_fraction,
@@ -160,6 +238,9 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
     if verbose:
         print(f"[DP] m_star={m_star} m_max={m_max} q={q:.4f} n_steps={n_steps}")
         tag = " (certified upper bound)" if bound == "upper" else ""
-        print(f"[DP] sigma={sigma:.4f} mu0={budget['mu0']:.5g} -> "
+        if per_block:
+            pretty = "  ".join(f"sigma[{k}]={v:.4g}" for k, v in sorted(sigma_blocks.items()))
+            print(f"[DP] per-block: {pretty}   (s={s:.4f}, C_eff=sqrt({G})={C_eff:.4f})")
+        print(f"[DP] sigma={s:.4f} mu0={budget['mu0']:.5g} -> "
               f"(eps={realized_eps:.4f}, delta={target_delta:.0e}){tag}")
     return budget

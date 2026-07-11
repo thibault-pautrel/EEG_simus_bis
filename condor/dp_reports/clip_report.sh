@@ -37,7 +37,7 @@ export TMPDIR=/uds_data/listic/thibaultp/tmp
 export PYTHONUNBUFFERED=1
 
 # --- knobs (env-overridable) ------------------------------------------------
-ALL_DATASETS="BNCI2014_001"
+ALL_DATASETS="BNCI2014_001 Cho2017 Weibo2014"
 # For a bare `condor_submit`, this default is what runs. Change it (or set env
 # DATASETS="...") to preview a different dataset.
 DATASETS="${DATASETS:-$ALL_DATASETS}"
@@ -52,7 +52,7 @@ ACCT_H="${ACCT_H:-0.01}"     # accountant PLRV grid spacing; 0.05 = faster/loose
                              # sigma rounds UP); 0.01 = tight. Fine for a feasibility preview.
 
 # DP_EPS_LIST MUST match federated.sh. Edit BOTH together.
-DP_EPS_LIST=(20.0 15.0 10.0 5.0 1.0)
+DP_EPS_LIST=(20.0)
 
 # --- per-(dataset, model) faithful config -----------------------------------
 # Mirrors federated.sh lookup_hparams (HIDDEN BATCH EPS) and lookup_rounds (T).

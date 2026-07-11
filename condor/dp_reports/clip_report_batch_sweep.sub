@@ -1,0 +1,19 @@
+# clip_report.sub — HTCondor submit for clip_report.sh (disposable).
+#   condor_submit clip_report_batch_sweep.sub   (then read clip_report.out)
+#
+# Runs whatever datasets clip_report.sh is set to (its DATASETS default = all five;
+# Schirrmeister/PhysionetMI auto-skip until their T is filled in lookup_cell).
+# To run just one dataset, edit the DATASETS default at the top of clip_report.sh.
+universe       = vanilla
+executable     = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_reports/clip_report_batch_sweep.sh
+initialdir     = /uds_data/listic/thibaultp/EEG_simus_bis
+output         = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_reports/clip_report_batch_sweep.out
+error          = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_reports/clip_report_batch_sweep.err
+log            = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_reports/clip_report_batch_sweep.log
+# PhysionetMI (106 subj) + Cho2017 (52 subj) load a lot of EEG into RAM.
+request_cpus   = 4
+request_memory = 16 GB
+request_disk   = 8 GB
+# +JobFlavour  = "tomorrow"     # uncomment/adjust if your pool needs a long slot
+queue
+#maybe gpus are needed

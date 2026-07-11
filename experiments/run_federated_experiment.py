@@ -324,6 +324,12 @@ def _build_arg_parser():
                    choices=["train", "val", "test"])
     p.add_argument("--spdnet-federation-mode", type=str, default="full",
                    choices=["full", "bimap_only"])
+    p.add_argument("--dp-per-block-clip", action="store_true",
+                   help="Clip trunk and head SEPARATELY (C_trunk, C_head) and add "
+                        "noise sigma_g = C_g * s. Same (eps,delta): the accountant is "
+                        "called at C_eff = sqrt(G), since "
+                        "mu0 = (2/B) sqrt(sum_g (C_g/sigma_g)^2) = 2 sqrt(G)/(B s). "
+                        "Removes the trunk's dependence on the head's gradient scale.")
     p.add_argument("--dp-accountant-h", type=float, default=0.01)
     p.add_argument("--dp-accountant-bound", type=str, default="upper",
                    choices=["upper", "exact"],
@@ -385,6 +391,7 @@ def main():
         spdnet_federation_mode=args.spdnet_federation_mode,
         dp_accountant_h=args.dp_accountant_h,
         dp_accountant_bound=args.dp_accountant_bound,
+        dp_per_block_clip=args.dp_per_block_clip,
     )
     # PriRFed-native (b): train at an externally supplied sigma (e.g. Thm-7 sigma_A).
     config.dp_sigma_override = (None if args.dp_sigma_override is None
