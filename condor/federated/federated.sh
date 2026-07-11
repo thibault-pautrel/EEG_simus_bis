@@ -58,7 +58,7 @@ CLIENT_FRACTION=1.0          # FULL/HALF participation
 
 # DP target: SWEEP these privacy budgets (target eps) in the 'dp' phase.
 # NOTE: this is the DP budget, distinct from SPDNet's ReEig floor EPS (hparams).
-DP_EPS_LIST=(20.0)   # edit / trim this list; each value -> its own subdir
+DP_EPS_LIST=(10.0)   # edit / trim this list; each value -> its own subdir
 DP_DELTA=1e-5
 DP_WARMUP_SRC=val            # clip C from held-out val -> C stays out of the budget
 
