@@ -67,7 +67,7 @@ request_disk          = 8000000
 #                                 lr*sqrt(d)/M) dominates; a tight max-norm is harmful.
 #   joint + maxnorm > joint      -> a general DP-SPDNet win, independent of allocation.
 #
-environment = "DATASET=BNCI2014_001 DP_PER_BLOCK='0 1' MODELS=spdnet AGGS=projavg SEEDS=7 DP_ALLOCS='equal_sensitivity' SPDNET_HEAD_MAXNORM='none 1.0 2.0'"
+environment = "DATASET=BNCI2014_001 DP_PER_BLOCK=1 MODELS=spdnet AGGS=projavg SEEDS=7 DP_ALLOCS='manual:0.981'"
 
 
 # ===========================================================================
