@@ -36,6 +36,16 @@ DP hyperparameters are read from the config, set by the run setup
     config.dp_vectorized_grads : bool (default True; vmap per-sample grads for
                                        Euclidean models, e.g. EEGNet; SPDNet always
                                        uses the microbatch loop)
+    config.dp_dropout_active : bool (default True; keep nn.Dropout SAMPLING during
+                                     the per-sample DP pass.  eval() would silently
+                                     turn it into the identity, so a DP EEGNet run at
+                                     dropout_rate=0.5 would actually train at 0 while
+                                     its non-private baseline trains at 0.5 -- part of
+                                     the measured DP gap would be REGULARISATION, not
+                                     privacy.  The masks are data-independent
+                                     randomness: they sit in the scaffold R, so
+                                     Delta = 2C/B and the budget are unchanged.
+                                     A no-op when the dropout probability is 0.)
 """
 
 from __future__ import annotations
@@ -51,6 +61,7 @@ from federated.client import FLClient
 from federated.privacy.dp_grad import (
     federated_param_groups, federated_blocks, dp_local_step,
     calibrate_and_freeze_bn, calibrate_and_freeze_local_fc,
+    assert_dp_safe_norm_layers,
 )
 
 __all__ = ["DPFLClient"]
@@ -150,6 +161,11 @@ class DPFLClient(FLClient):
         dropout_active = bool(getattr(self.config, "dp_dropout_active", True))
 
         model = self.local_model
+        # Fail fast if the model carries normalisation state that
+        # calibrate_and_freeze_bn cannot freeze (e.g. SPDNet's BatchNormSPDMean,
+        # whose running Frechet mean would be updated on the PRIVATE batch and
+        # would break the Delta = 2C/B per-sample sensitivity).
+        assert_dp_safe_norm_layers(model)
         model.train()
 
         # --- FREEZE local params on public data (record-level DP correctness) ---
@@ -174,9 +190,6 @@ class DPFLClient(FLClient):
                 criterion, self.device,
                 epochs=int(getattr(self.config, "dp_local_fc_epochs", 5)),
                 lr=learning_rate)
-        from federated.privacy.dp_grad import assert_dp_safe_norm_layers
-        if self.config.dp_enabled:
-            assert_dp_safe_norm_layers(self.model)
         optimizer = torch.optim.Adam(
             model.parameters(), lr=learning_rate,
             weight_decay=getattr(self.config, "weight_decay", 0.0))
@@ -211,8 +224,9 @@ class DPFLClient(FLClient):
                 apply_constraints=apply_constraints, vectorized=vectorized,
                 blocks=blocks,
                 dropout_active=dropout_active)
-            # Accuracy from the step's existing train-mode logits -- no second
-            # forward, so BN running stats update exactly once per step.
+            # Accuracy from the step's existing logits -- no second forward.  BN
+            # running stats are frozen (momentum 0) for the whole round, so they do
+            # not move regardless of which forward produced these logits.
             with torch.no_grad():
                 preds = logits.argmax(1)
                 total_correct += int((preds == labels).sum())

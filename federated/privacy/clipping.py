@@ -52,19 +52,27 @@ def _loader_for(client: Any, source: str):
             "test": client.test_loader}.get(source, client.train_loader)
 
 
-def collect_fed_norms(model, loader, criterion, groups, device,
-                      max_samples=512, *, dropout: bool = False):
-    """Per-sample federated grad norms over (up to max_samples of) a loader."""
-    model.eval()
+def collect_fed_norms(model: nn.Module, loader, criterion: nn.Module,
+                      groups: Sequence[FedParam], device: torch.device,
+                      max_samples: Optional[int] = 512,
+                      *, dropout: bool = False) -> List[float]:
+    """Per-sample federated grad norms over (up to max_samples of) a loader.
+
+    `dropout` MUST match the setting used at DP training time
+    (config.dp_dropout_active): C is a quantile of the per-sample gradient-norm
+    distribution, and dropout fattens that distribution (~+40% on EEGNet).
+    Measuring C on a deterministic forward and then clipping stochastic gradients
+    against it under-sets the clip and over-clips every sample.  A no-op for models
+    whose dropout probability is 0 (e.g. SPDNet at spdnet_dropout=0.0).
+    """
     norms: List[float] = []
     for x, y in loader:
         x = x.to(device, non_blocking=True)
         y = y.to(device, non_blocking=True)
-        norms.extend(per_sample_fed_norms(model, x, y, criterion, groups))
+        norms.extend(per_sample_fed_norms(model, x, y, criterion, groups,
+                                          dropout=dropout))
         if max_samples is not None and len(norms) >= max_samples:
             break
-        norms.extend(per_sample_fed_norms(model, x, y, criterion, groups,
-                                      dropout=dropout))
     return norms
 
 
@@ -72,7 +80,8 @@ def estimate_global_clip_median(clients: Sequence[Any], model: nn.Module,
                                 criterion: nn.Module, device: torch.device,
                                 *, federate_classifier: bool,
                                 source: str = "train",
-                                max_per_client: Optional[int] = 512) -> float:
+                                max_per_client: Optional[int] = 512,
+                                dropout: bool = False) -> float:
     """Global C = median of pooled per-sample federated grad norms across clients.
 
     Args:
@@ -89,7 +98,8 @@ def estimate_global_clip_median(clients: Sequence[Any], model: nn.Module,
     pooled: List[float] = []
     for c in clients:
         pooled.extend(collect_fed_norms(model, _loader_for(c, source), criterion,
-                                        groups, device, max_per_client))
+                                        groups, device, max_per_client,
+                                        dropout=dropout))
     if not pooled:
         raise ValueError("No per-sample gradient norms collected for clip median.")
     return float(np.median(pooled))
@@ -121,6 +131,7 @@ def estimate_block_clip_medians(clients: Sequence[Any], model: nn.Module,
         source: calibration split ('val' by default -- keeps C off the private
             training records).
         max_per_client: cap on per-sample norms collected per client.
+        dropout: must match config.dp_dropout_active -- see collect_fed_norms.
     """
     groups = federated_param_groups(model, federate_classifier=federate_classifier)
     if not groups:
@@ -128,7 +139,6 @@ def estimate_block_clip_medians(clients: Sequence[Any], model: nn.Module,
     blocks = federated_blocks(model, groups, per_block=per_block)
     keys = sorted(set(blocks))
 
-    model.eval()
     pooled: Dict[str, List[float]] = {k: [] for k in keys}
     for c in clients:
         loader = _loader_for(c, source)
@@ -136,7 +146,8 @@ def estimate_block_clip_medians(clients: Sequence[Any], model: nn.Module,
         for x, y in loader:
             x = x.to(device, non_blocking=True)
             y = y.to(device, non_blocking=True)
-            for row in per_sample_block_norms(model, x, y, criterion, groups, blocks, dropout=dropout):
+            for row in per_sample_block_norms(model, x, y, criterion, groups, blocks,
+                                              dropout=dropout):
                 for k in keys:
                     pooled[k].append(row[k])
             seen += int(x.shape[0])

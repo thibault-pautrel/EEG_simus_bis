@@ -98,11 +98,16 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
         if math.isfinite(C_pre) and not per_block:
             C_blocks = {"all": C_pre}                 # pinned by --dp-clip-C
         else:
+            # dropout MUST match DP training: dropout fattens the per-sample
+            # gradient-norm distribution (~+40% on EEGNet), so a C measured on a
+            # deterministic forward would under-set the clip and over-clip every
+            # sample.  No-op when the dropout probability is 0 (SPDNet).
             C_blocks = estimate_block_clip_medians(
                 clients, model, criterion, device,
                 federate_classifier=federate_classifier, per_block=per_block,
                 source=getattr(config, "dp_warmup_source", "val"),
-                max_per_client=int(getattr(config, "dp_warmup_max_per_client", 512)))
+                max_per_client=int(getattr(config, "dp_warmup_max_per_client", 512)),
+                dropout=bool(getattr(config, "dp_dropout_active", True)))
             if verbose:
                 pretty = "  ".join(f"C[{k}]={v:.4g}" for k, v in sorted(C_blocks.items()))
                 print(f"[DP] median clip, {len(C_blocks)} block(s): {pretty} "
@@ -122,7 +127,6 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
     target_eps = float(config.dp_target_eps)
     target_delta = float(getattr(config, "dp_target_delta", 1e-5))
     h = float(getattr(config, "dp_accountant_h", 0.01))
-    bound = str(getattr(config, "dp_accountant_bound", "upper"))
     override = getattr(config, "dp_sigma_override", None)
     if override is not None and math.isfinite(float(override)):
         # Train at exactly this sigma (e.g. PriRFed Theorem-7 sigma_A from
@@ -130,9 +134,8 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
         # sigma for reference (it will be << target, since sigma_A >> sigma_B; the
         # PriRFed-native (eps,delta) is the target by construction of sigma_A).
         s = float(override)
-        acc = SubsampledGaussianAccountant(mu0_from_clip(C_eff, B, s), q,
-                                           h=h, bound=bound)
-        realized_eps = acc.epsilon(target_delta, n_steps)
+        realized_eps = SubsampledGaussianAccountant(
+            mu0_from_clip(C_eff, B, s), q, h=h).epsilon(target_delta, n_steps)
         sigma_source = "override"
         if verbose:
             print(f"[DP] sigma OVERRIDE s = {s:.4f} (PriRFed-native run); "
@@ -141,8 +144,7 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
     else:
         s, realized_eps = calibrate_sigma(
             C=C_eff, B=B, m_star=m_star, n_steps=n_steps,
-            target_eps=target_eps, target_delta=target_delta,
-            h=h, bound=bound)
+            target_eps=target_eps, target_delta=target_delta, h=h)
         sigma_source = "calibrated"
 
     sigma_blocks = {k: C_blocks[k] * s for k in C_blocks}
@@ -165,7 +167,12 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
     config.dp_clip_C = C_eff
     config.dp_sigma = s
 
-    bound = str(getattr(config, "dp_accountant_bound", "upper"))
+    # The accountant no longer has an 'exact' vs 'upper' mode: the per-step profile
+    # is closed form and the composed PLD provably dominates it, so the reported eps
+    # is ALWAYS a certified upper bound.  `dp_accountant_bound` is accepted and
+    # ignored, kept only so old configs / run hashes still load.
+    acc = SubsampledGaussianAccountant(mu0, q, h=h)
+    certificate = acc.certify()          # min_gap >= 0  <=>  per-step PLD dominates
     budget = {
         "dp_enabled": True,
         # "C" / "sigma" are the WHITENED pair actually fed to the accountant:
@@ -178,19 +185,28 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
         "per_block_clip": per_block, "n_blocks": G,
         "C_blocks": C_blocks, "sigma_blocks": sigma_blocks,
         "target_eps": target_eps, "delta": target_delta,
-        "realized_eps": realized_eps, "accountant_bound": bound,
+        "realized_eps": realized_eps,
         "sigma_source": sigma_source,
-        "accounting": "f-DP / C_q(G_mu0)^{otimes n}, substitution adjacency, WOR minibatch; "
-        "closed-form per-step profile + dominating PLD, FFT composition"
+        "dropout_active": bool(getattr(config, "dp_dropout_active", True)),
+        "accounting": "f-DP / C_q(G_mu0)^{otimes n}, substitution adjacency, WOR "
+                      "minibatch; closed-form per-step profile + dominating PLD, "
+                      "FFT composition; certified upper bound"
                       + ("; per-block clip -> anisotropic Gaussian, "
                          "mu0 = (2/B) sqrt(sum_g (C_g/sigma_g)^2) = 2 sqrt(G)/(B s)"
-                         if per_block else "")
-                      + ("; certified upper bound" if bound == "upper" else ""),
-                      acc = SubsampledGaussianAccountant(mu0, q, h=h)
-        "certify": acc.certify()          # min_gap >= 0 <=> PLD dominates
-        "noise_floor": acc.noise_floor(n_steps)   # smallest resolvable delta
-        "h_effective": acc.h                  # may be < h if mu0 is small
+                         if per_block else ""),
+        # Machine-checkable evidence that the reported eps really is an upper bound.
+        "certify": certificate,                    # min_gap >= 0 <=> PLD dominates
+        "noise_floor": acc.noise_floor(n_steps),   # smallest RESOLVABLE delta
+        "h_requested": h,
+        "h_effective": acc.h,                      # < h when mu0 is small
     }
+    # The composed budget is only meaningful above the FFT round-off plateau.
+    if target_delta < 100.0 * budget["noise_floor"]:
+        raise ValueError(
+            f"target_delta={target_delta:.2e} is within 100x of the accountant's "
+            f"numerical noise floor ({budget['noise_floor']:.2e}) at n_steps={n_steps}: "
+            "the composed delta cannot be resolved in double precision.")
+
     # --- PriRFed comparison (BOTH rho=1 and rho=s/N), comparison-only ----------
     # Does NOT affect the trained sigma (that stays DP-FedRie's sigma_B above).
     # rho=1  : sound under observable participation (HBC) -> HEADLINE comparison.
@@ -210,8 +226,7 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
                 C=C_eff, B=B, m_star=m_star, m_max=m_max,
                 T=T, local_epochs=local_epochs,
                 target_eps=target_eps, target_delta=target_delta,
-                n_clients=n_clients, client_fraction=client_fraction,
-                bound=bound, h=h)
+                n_clients=n_clients, client_fraction=client_fraction, h=h)
             budget["prirfed"] = {
                 "n_clients": cmp.n_clients, "s_clients": cmp.s_clients, "rho": cmp.rho,
                 # rho = 1 (headline, sound under observable participation)
@@ -242,7 +257,7 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
 
     if verbose:
         print(f"[DP] m_star={m_star} m_max={m_max} q={q:.4f} n_steps={n_steps}")
-        tag = " (certified upper bound)" if bound == "upper" else ""
+        tag = " [certified upper bound]"
         if per_block:
             pretty = "  ".join(f"sigma[{k}]={v:.4g}" for k, v in sorted(sigma_blocks.items()))
             print(f"[DP] per-block: {pretty}   (s={s:.4f}, C_eff=sqrt({G})={C_eff:.4f})")

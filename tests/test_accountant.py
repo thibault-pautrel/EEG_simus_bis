@@ -11,7 +11,7 @@
 import math
 import numpy as np
 from scipy.stats import norm
-from accountant import (
+from federated.privacy.accountant import (
     step_profile, gaussian_profile, mu0_from_clip, subsampling_rate,
     n_steps_conservative, SubsampledGaussianAccountant, calibrate_sigma,
 )

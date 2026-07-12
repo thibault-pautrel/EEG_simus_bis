@@ -406,35 +406,89 @@ def _build_step_pld(mu0: float, q: float, eps_lo: float, eps_hi: float,
     return pld
 
 
-def _compose_pld(step: _PLD, n: int, fft_pad: int = 8) -> _PLD:
-    """Self-convolve the per-step PLD n times by FFT (exact discrete composition).
+def _truncate(pld: _PLD, tol: float = 1e-18) -> _PLD:
+    """Drop the negligible tails, CONSERVATIVELY, to keep the arrays small.
 
-    Total finite mass is (1 - p_inf)^n by construction, so the only renormalisation
-    applied is a round-off correction, which is asserted to be negligible.
+    Upper tail (cumulative mass <= tol) -> folded into p_inf, i.e. treated as an
+    INFINITE privacy loss.  Lower tail (cumulative mass <= tol) -> folded into the
+    lowest retained lattice point, i.e. every discarded loss is rounded UP.  Both
+    moves can only increase the loss, hence delta: truncation never breaks
+    domination, it only (very slightly) loosens it.  With tol = 1e-15 and the
+    O(log n) truncations of binary exponentiation the total slack (which shows up as
+    p_inf, i.e. as noise_floor) stays around 1e-17 -- twelve orders below any delta
+    we report.  Gaussian tails mean the retained support grows only like
+    sqrt(log(1/tol)), so a very small tol is nearly free.
     """
+    m = pld.mass
+    cum = np.cumsum(m)
+    total = float(cum[-1]) if cum.size else 0.0
+    if total <= 0.0:
+        return pld
+    # cum is non-decreasing -> searchsorted is valid here.
+    lo = int(np.searchsorted(cum, tol, side="right"))
+    # tail is non-INcreasing, so searchsorted would be silently wrong; scan instead.
+    tail = total - cum
+    below = np.flatnonzero(tail <= tol)
+    hi = int(below[0]) if below.size else m.size - 1             # keep [lo, hi]
+    lo = min(lo, m.size - 1)
+    hi = max(hi, lo)
+    kept = np.array(m[lo:hi + 1], dtype=float, copy=True)
+    kept[0] += float(m[:lo].sum())                    # sub-grid losses rounded UP
+    dropped_hi = float(m[hi + 1:].sum())              # supra-grid losses -> +inf
+    return _PLD(eps0=pld.eps0 + lo * pld.h, h=pld.h, mass=kept,
+                p_inf=pld.p_inf + dropped_hi)
+
+
+def _convolve(a: _PLD, b: _PLD) -> _PLD:
+    """Exact linear convolution of two PLDs on a shared lattice (FFT)."""
+    n = a.mass.size + b.mass.size - 1
+    size = 1 << max(1, (n - 1)).bit_length()
+    conv = np.fft.irfft(np.fft.rfft(a.mass, size) * np.fft.rfft(b.mass, size),
+                        n=size)[:n]
+    conv[conv < 0.0] = 0.0
+    want = (1.0 - a.p_inf) * (1.0 - b.p_inf)
+    tot = float(conv.sum())
+    if tot > 0.0:
+        drift = abs(tot - want) / max(want, 1e-300)
+        if drift > 1e-9:
+            raise AssertionError(
+                f"FFT convolution mass drift {drift:.3e} (L={n}); refuse to certify.")
+        conv *= want / tot                            # round-off correction only
+    return _PLD(eps0=a.eps0 + b.eps0, h=a.h, mass=conv, p_inf=1.0 - want)
+
+
+def _compose_pld(step: _PLD, n: int, tol: float = 1e-18) -> _PLD:
+    """n-fold self-composition by TRUNCATING BINARY EXPONENTIATION.
+
+    The obvious implementation -- zero-pad to L*n and take rfft(M)**n -- is what a
+    single-shot FFT power costs, and it fails twice over at realistic n.  At
+    n = T*tau = 154*6*15 = 13860 (the fl_local_epochs=6 default) the padded array is
+    16.7M points, and raising each Fourier coefficient to the 13860-th power
+    amplifies double-precision round-off until the composed mass drifts by ~1e-6 --
+    at which point the "certified" bound is certifying round-off.
+
+    Binary exponentiation instead performs O(log n) convolutions, and truncating the
+    negligible tails after each one keeps every array at the size of the ACTUAL
+    support (the composed loss concentrates at mean +- O(sqrt(n)) sd, not at the
+    worst case n * max-loss).  Arrays stay ~10^3-10^4 points instead of 10^7, and
+    the round-off never compounds.  Truncation is conservative in both tails
+    (see _truncate), so domination -- and hence the certificate -- survives.
+    """
+    if n < 1:
+        raise ValueError("n_steps must be >= 1")
     if n == 1:
         return step
-    L = step.mass.size
-    size = 1
-    while size < L * n + fft_pad:
-        size <<= 1
-    M = np.zeros(size)
-    M[:L] = step.mass
-    conv = np.fft.irfft(np.fft.rfft(M) ** n, n=size)
-
-    conv[conv < 0.0] = 0.0
-
-    p_inf = 1.0 - (1.0 - step.p_inf) ** n     # any step at +inf -> composed +inf
-    want = (1.0 - step.p_inf) ** n
-    tot = float(conv.sum())
-    drift = abs(tot - want) / max(want, 1e-300)
-    if drift > 1e-6:
-        raise AssertionError(
-            f"FFT composition mass drift {drift:.3e} (n={n}, L={L}, size={size}); "
-            "refuse to certify -- the lattice is too long for double precision.")
-    if tot > 0.0:
-        conv *= want / tot                    # round-off correction only
-    return _PLD(eps0=step.eps0 * n, h=step.h, mass=conv, p_inf=p_inf, noise=0.0)
+    result: Optional[_PLD] = None
+    base = _truncate(step, tol)
+    k = int(n)
+    while k:
+        if k & 1:
+            result = base if result is None else _truncate(_convolve(result, base), tol)
+        k >>= 1
+        if k:
+            base = _truncate(_convolve(base, base), tol)
+    assert result is not None
+    return result
 
 
 # --------------------------------------------------------------------------- #
@@ -456,6 +510,8 @@ class SubsampledGaussianAccountant:
         closed form, so there is no alpha-grid to size and no 'exact' vs 'upper'
         distinction: the reported delta is ALWAYS an upper bound.
     """
+
+    _warned = False        # module-level: warn once, not once per calibration probe
 
     def __init__(self, mu0: float, q: float, *, h: float = 0.01,
                  eps_lo: Optional[float] = None, eps_hi: Optional[float] = None,
@@ -523,17 +579,21 @@ class SubsampledGaussianAccountant:
         so the composed PLD carries ~1e-16 * n * (support size) of spurious mass in
         its far tail.  Below that level the reported delta is numerical noise, not a
         privacy quantity (it is still an over-estimate, hence safe -- but useless).
-        Measured on the PLATEAU: read delta far beyond any point the true composed
-        loss can reach (mean + 12 sd of the UN-subsampled Gaussian loss, which
-        upper-bounds the subsampled one).  The true delta there is astronomically
-        small, so whatever the FFT still reports IS the round-off plateau.
+        This is exactly the composed p_inf.  delta(eps) = E[(1 - e^{eps-ell})_+] +
+        p_inf >= p_inf for EVERY eps, so no delta below p_inf is representable --
+        p_inf is the floor by construction.  And p_inf is precisely where the
+        numerical slack lives: it accumulates the conservatively-folded upper tails
+        from _truncate (~1e-15 each, O(log n) of them) plus the step lattice's own
+        top-tail cut.  It is an honest over-estimate, not round-off, but a target
+        delta at or below it is still meaningless.
+
+        (Before the switch to truncating binary exponentiation this had to be
+        estimated by reading delta out on the FFT round-off plateau, since the
+        one-shot rfft(M)**n left ~1e-11 of spurious mass smeared across a 10^7-point
+        array.  Binary exponentiation keeps the arrays at the size of the actual
+        support, so that plateau is gone and the floor is simply p_inf.)
         """
-        pld = self._composed_pld(n_steps)
-        top = pld.eps0 + (pld.mass.size - 1) * pld.h
-        far = min(n_steps * 0.5 * self.mu0 ** 2
-                  + 12.0 * math.sqrt(n_steps) * self.mu0 + 5.0,
-                  top - 10.0 * pld.h)
-        return float(max(pld.delta(far) - pld.p_inf, 0.0)) + float(pld.p_inf)
+        return float(self._composed_pld(n_steps).p_inf)
 
     def delta(self, eps: float, n_steps: int) -> float:
         """Upper bound on delta(eps) after n_steps compositions."""
@@ -550,19 +610,38 @@ class SubsampledGaussianAccountant:
             return 0.0
         if not math.isfinite(self.mu0):
             return float("inf")
-        floor = self.noise_floor(n_steps)
-        if target_delta < 100.0 * floor:
-            raise ValueError(
-                f"target_delta={target_delta:.2e} is within 100x of this "
-                f"accountant's numerical noise floor ({floor:.2e}) at n_steps="
-                f"{n_steps}: the FFT composition cannot resolve it in double "
-                "precision. Raise delta, reduce n_steps, or move to an "
-                "arbitrary-precision PLD.")
         pld = self._composed_pld(n_steps)
+        # Resolve the degenerate cases FIRST.  sigma-calibration brackets by probing
+        # extreme sigma, where mu0 is enormous and the mechanism is simply not
+        # (eps, delta)-private for any finite eps; that must return +inf, not trip a
+        # numerical guard.
         if pld.delta(eps_hi) > target_delta:
             return float("inf")
         if pld.delta(0.0) <= target_delta:
             return 0.0
+
+        # Only now is the answer a finite eps that we are actually going to report.
+        # The composed delta carries ~noise_floor of FFT round-off: below ~10x the
+        # floor the answer IS the round-off and must not be reported; between 10x and
+        # 100x it is real but accurate to only a few percent -- which matters for a
+        # calibrated sigma but not for a comparison figure, so warn rather than
+        # refuse.  (PriRFed's Thm-7 per-round delta splitting lands in that band.)
+        floor = self.noise_floor(n_steps)
+        if target_delta < 10.0 * floor:
+            raise ValueError(
+                f"target_delta={target_delta:.2e} is below 10x this accountant's "
+                f"numerical noise floor ({floor:.2e}) at n_steps={n_steps}: the FFT "
+                "composition cannot resolve it in double precision, so the returned "
+                "eps would be round-off. Raise delta, reduce n_steps, or move to an "
+                "arbitrary-precision PLD.")
+        if target_delta < 100.0 * floor and not SubsampledGaussianAccountant._warned:
+            import warnings
+            SubsampledGaussianAccountant._warned = True
+            warnings.warn(
+                f"target_delta={target_delta:.2e} is within 100x of the accountant's "
+                f"numerical noise floor ({floor:.2e}) at n_steps={n_steps}: the "
+                "reported eps is a valid upper bound but is accurate to only a few "
+                "percent.", RuntimeWarning)
         return float(brentq(lambda e: pld.delta(e) - target_delta,
                             0.0, eps_hi, xtol=1e-6))
 

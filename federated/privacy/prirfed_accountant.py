@@ -149,13 +149,15 @@ def prirfed_theorem7_epsilon(
 
     # --- basic (linear) branch: dhat = 0 -> T*rho*delta_r = target_delta
     dr_basic = target_delta / (T * rho)
+    er_basic = et_basic = eps_basic = math.inf
     if 0.0 < dr_basic < 1.0:
-        er_basic = acc.epsilon(dr_basic, tau)
-        et_basic = _amplify(er_basic, rho)
-        eps_basic = T * et_basic if math.isfinite(et_basic) else math.inf
-    else:
-        er_basic = et_basic = math.inf
-        eps_basic = math.inf
+        try:
+            er_basic = acc.epsilon(dr_basic, tau)
+            et_basic = _amplify(er_basic, rho)
+            eps_basic = T * et_basic if math.isfinite(et_basic) else math.inf
+        except ValueError:
+            # delta_r below the accountant's numerical noise floor -> unusable split.
+            pass
 
     best_eps = eps_basic
     best = {"branch": "basic", "dhat": 0.0, "rho": float(rho),
@@ -168,7 +170,14 @@ def prirfed_theorem7_epsilon(
         delta_r = (target_delta - dhat) / (T * rho)
         if not (0.0 < delta_r < 1.0):
             continue
-        er = acc.epsilon(delta_r, tau)
+        try:
+            er = acc.epsilon(delta_r, tau)
+        except ValueError:
+            # delta_r below the accountant's numerical noise floor: as dhat -> target
+            # the per-round delta collapses, and the composed profile can no longer
+            # resolve it in double precision.  Skip the split rather than abort the
+            # whole Theorem-7 search (one bad grid point must not kill the comparison).
+            continue
         if not math.isfinite(er) or er <= 0.0:
             continue
         et = _amplify(er, rho)

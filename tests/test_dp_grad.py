@@ -12,37 +12,15 @@ Checks:
  [9] assert_dp_safe_norm_layers rejects an SPD-style running-mean layer
  [10] dropout_active=False reproduces the OLD behaviour bit-for-bit
 """
-import sys, types, math
+import math
 import torch
 import torch.nn as nn
 
-# ----------------------------------------------------------------- stubs
-geom = types.ModuleType("geometry"); st = types.ModuleType("geometry.stiefel")
-def tangent_projection(W, X):
-    M = W.transpose(-1, -2) @ X
-    return X - W @ (0.5 * (M + M.transpose(-1, -2)))
-st.tangent_projection = tangent_projection
-geom.stiefel = st
-sys.modules["geometry"], sys.modules["geometry.stiefel"] = geom, st
-
-fed = types.ModuleType("federated"); pg = types.ModuleType("federated.param_groups")
-def identify_bn_param_names(model):
-    out = []
-    for n, m in model.named_modules():
-        if isinstance(m, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d)):
-            out += [f"{n}.{p}" for p, _ in m.named_parameters(recurse=False)]
-    return out
-def identify_classifier_param_names(model):
-    return [n for n, _ in model.named_parameters() if n.startswith("fc.")]
-pg.identify_bn_param_names = identify_bn_param_names
-pg.identify_classifier_param_names = identify_classifier_param_names
-fed.param_groups = pg
-sys.modules["federated"], sys.modules["federated.param_groups"] = fed, pg
-
-from dp_grad import (                                             # noqa: E402
+from federated.privacy.dp_grad import (
     federated_param_groups, federated_blocks, privatized_fed_grads, dp_local_step,
     per_sample_block_norms, calibrate_and_freeze_bn, assert_dp_safe_norm_layers,
     _per_sample_tangent_grads, _forward_mode,
+    _per_sample_tangent_grads_loop, _per_sample_grads_vmap,
 )
 
 ok = lambda s: print(f"  ok  {s}")
@@ -152,7 +130,6 @@ ok("_dp_vmap_ok = True with dropout live (would be False under the old validator
 # ---------------------------------------------------------------- [5] vmap == loop
 print("\n[5] vmap == loop, deterministically")
 with _forward_mode(m2, dropout=False):
-    from dp_grad import _per_sample_tangent_grads_loop, _per_sample_grads_vmap
     gl = _per_sample_tangent_grads_loop(m2, x, y, crit, g2)
     gv = _per_sample_grads_vmap(m2, x, y, crit, g2)
 err = max(float((a - b).abs().max()) for ra, rb in zip(gl, gv) for a, b in zip(ra, rb))

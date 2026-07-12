@@ -330,11 +330,29 @@ def _build_arg_parser():
                         "called at C_eff = sqrt(G), since "
                         "mu0 = (2/B) sqrt(sum_g (C_g/sigma_g)^2) = 2 sqrt(G)/(B s). "
                         "Removes the trunk's dependence on the head's gradient scale.")
-    p.add_argument("--dp-accountant-h", type=float, default=0.01)
+    p.add_argument("--dp-accountant-h", type=float, default=0.01,
+                   help="Privacy-loss lattice spacing. Refined internally to "
+                        "min(h, mu0/40): the discretisation slack is O(h) PER STEP and "
+                        "accumulates over the composition, so it must scale with mu0. "
+                        "Leave at 0.01.")
     p.add_argument("--dp-accountant-bound", type=str, default="upper",
                    choices=["upper", "exact"],
-                   help="'upper' = certified-conservative reported eps (default); "
-                        "'exact' = match-at-grid (faster, not certified)")
+                   help="DEPRECATED -- accepted and IGNORED. The per-step f-DP profile "
+                        "is now closed form and the composed PLD provably dominates it "
+                        "(certify().min_gap >= 0), so the reported eps is ALWAYS a "
+                        "certified upper bound. There is no longer an 'exact' mode.")
+    p.add_argument("--dp-no-dropout", dest="dp_dropout_active", action="store_false",
+                   help="Run the per-sample DP pass with dropout DISABLED. This is the "
+                        "PRE-FIX behaviour: privatized_fed_grads ran under model.eval(), "
+                        "which turns nn.Dropout into the identity, so DP-EEGNet trained at "
+                        "effective dropout=0 while its non-DP baseline trained at 0.5 -- "
+                        "part of the reported DP gap was a REGULARISATION gap, not a "
+                        "privacy gap. Keep this OFF for real runs; use it only for the "
+                        "ablation that isolates the two. No-op for SPDNet "
+                        "(spdnet_dropout=0.0). Dropout masks are data-independent "
+                        "randomness, so conditioning on them leaves the 2C/B sensitivity "
+                        "-- and the whole privacy analysis -- untouched.")
+    p.set_defaults(dp_dropout_active=True)
 
     # Misc / output
     p.add_argument("--seed", type=int, default=42)
@@ -392,6 +410,7 @@ def main():
         dp_accountant_h=args.dp_accountant_h,
         dp_accountant_bound=args.dp_accountant_bound,
         dp_per_block_clip=args.dp_per_block_clip,
+        dp_dropout_active=args.dp_dropout_active,
     )
     # PriRFed-native (b): train at an externally supplied sigma (e.g. Thm-7 sigma_A).
     config.dp_sigma_override = (None if args.dp_sigma_override is None

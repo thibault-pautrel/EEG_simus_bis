@@ -116,11 +116,15 @@ class FLConfig(ExperimentConfig):
     # SPDNet federation mode: 'full' (BiMap + FC federated) or 'bimap_only'
     # (FC kept local, excluded from DP). 'bimap_only' implies fl_local_fc=True.
     spdnet_federation_mode: str = "full"
-    # Accountant privacy-loss grid spacing (smaller -> tighter; slower).
+    # Accountant privacy-loss lattice spacing (smaller -> tighter; slower).  The
+    # accountant refines this internally to min(h, mu0/40): the discretisation slack
+    # is O(h) PER STEP and accumulates over the composition, so h must be small
+    # relative to the scale of the privacy loss, which is mu0.
     dp_accountant_h: float = 0.01
-    # Accountant mode: 'upper' = certified-conservative (reported eps is a
-    # guaranteed upper bound, never optimistic); 'exact' = match-at-grid (faster,
-    # not certified).  Default 'upper' so the reported budget is always safe.
+    # DEPRECATED, accepted and IGNORED.  The per-step profile is now closed form and
+    # the composed PLD provably dominates it, so the reported eps is ALWAYS a
+    # certified upper bound; there is no longer an 'exact' vs 'upper' mode.  Kept as
+    # a field only so existing configs / run hashes still load.
     dp_accountant_bound: str = "upper"
     # Optional non-private warmup rounds before C-estimation / DP rounds.
     dp_warmup_rounds: int = 0
@@ -134,11 +138,34 @@ class FLConfig(ExperimentConfig):
     #     (eps, delta) is unchanged.  Removes the trunk's dependence on the head's
     #     gradient scale (the head carries the sqrt(G) surcharge).
     dp_per_block_clip: bool = False
-    dp_public_local_fc:   bool = False
+
+    # ---- previously read via getattr() but never declared -------------------
+    # Undeclared fields are excluded from to_dict() and hence from get_hash(), so a
+    # sound and an unsound variant of the mechanism collided on the same 8-char run
+    # hash.  Declared here so the hash separates them.  NOTE the defaults below
+    # reproduce the OLD getattr() defaults exactly -- changing one changes the
+    # mechanism, not just the bookkeeping.
+    #
+    # Personalise the LOCAL head on the PUBLIC split, then freeze it, in
+    # 'bimap_only' mode.  Trained on the private split the head would leak into the
+    # released federated gradients through backprop.  (Inert in 'full' mode: there
+    # is no local head.)
+    dp_public_local_fc:   bool = True
+    # Freeze BN scale/shift on the public split too: the affine params are local but
+    # they shape the RELEASED gradients through the shared forward.
     dp_freeze_bn_affine:  bool = True
     dp_local_fc_epochs:   int  = 5
+    # vmap per-sample grads for Euclidean models (EEGNet); SPDNet always loops.
     dp_vectorized_grads:  bool = True
-    dp_dropout_active:    bool = True        # NEW: dropout live during the DP pass
+    # Keep nn.Dropout SAMPLING during the per-sample DP pass.  eval() -- which the
+    # pass needs, to freeze BN -- otherwise turns dropout into the identity, so a DP
+    # EEGNet run at dropout_rate=0.5 actually trains at 0 while its non-private
+    # baseline trains at 0.5, and part of the measured DP gap is REGULARISATION, not
+    # privacy.  Free in the budget: the masks are data-independent randomness (they
+    # live in the scaffold R), so Delta = 2C/B is unchanged.  No-op wherever the
+    # dropout probability is 0 (e.g. spdnet_dropout=0.0).
+    dp_dropout_active:    bool = True
+    # Train at this exact sigma instead of calibrating (e.g. PriRFed's Thm-7 sigma_A).
     dp_sigma_override:    Optional[float] = None
 
     # NOTE: train/val/test split sizes are taken from the base ExperimentConfig

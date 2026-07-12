@@ -42,7 +42,9 @@ import torch
 
 from federated.fl_config import FLConfig
 from federated.server import create_fl_clients
-from federated.privacy.clipping import estimate_global_clip_median
+from federated.privacy.clipping import (
+    estimate_global_clip_median, estimate_block_clip_medians,
+)
 from federated.privacy.accountant import (
     calibrate_sigma, mu0_from_clip, subsampling_rate,
 )
@@ -168,14 +170,31 @@ def _build_and_estimate(dataset, model, args, device, seed):
     gm, n_channels = _global_model(cfg, clients, device)
     for c in clients:
         c.set_model(gm)
+    # `dropout` MUST match DP training (config.dp_dropout_active, default True).
+    # eval() silently turns nn.Dropout into the identity, so a C measured without it
+    # is ~40% BELOW the per-sample gradient norms EEGNet actually produces during the
+    # DP pass -- every sample would then be over-clipped.  A no-op for SPDNet
+    # (spdnet_dropout=0.0 above), so this only moves the EEGNet rows.
+    drop = bool(args.dp_dropout)
     C_full = estimate_global_clip_median(clients, gm, CRIT, device,
                                          federate_classifier=True,
-                                         source=args.warmup_source)
+                                         source=args.warmup_source, dropout=drop)
     C_local = estimate_global_clip_median(clients, gm, CRIT, device,
                                           federate_classifier=False,
-                                          source=args.warmup_source)
+                                          source=args.warmup_source, dropout=drop)
+    # Per-block ({trunk, head}) clips: what setup_dp ACTUALLY applies when
+    # config.dp_per_block_clip is on.  Reported alongside the joint C so the preview
+    # is faithful to the sweep; sigma is then calibrated at C_eff = sqrt(G), not at C.
+    blocks_full = blocks_local = None
+    if args.dp_per_block:
+        blocks_full = estimate_block_clip_medians(
+            clients, gm, CRIT, device, federate_classifier=True, per_block=True,
+            source=args.warmup_source, dropout=drop)
+        blocks_local = estimate_block_clip_medians(
+            clients, gm, CRIT, device, federate_classifier=False, per_block=True,
+            source=args.warmup_source, dropout=drop)
     sizes = [c.n_samples for c in clients]
-    return C_full, C_local, gm, clients, n_channels, sizes
+    return C_full, C_local, gm, clients, n_channels, sizes, blocks_full, blocks_local
 
 
 def _rows_for(dataset, model, args, device) -> List[Dict[str, Any]]:
@@ -186,15 +205,19 @@ def _rows_for(dataset, model, args, device) -> List[Dict[str, Any]]:
     #     single-seed C_s, exactly as setup_dp does inside each run_federated run.
     #     We then report mean+-std over seeds (NOT C-averaged-then-calibrated), so
     #     clip_report predicts the per-seed dp_budget of the actual FL runs. ---
-    per_seed = []                       # list of (seed, C_full, C_local)
+    per_seed = []                       # list of (seed, C_full, C_local, blk_f, blk_l)
     gm0 = clients0 = None
     n_channels = sizes = None
     for i, s in enumerate(seeds):
-        Cf, Cl, gm, clients, nch, szs = _build_and_estimate(dataset, model, args, device, s)
+        (Cf, Cl, gm, clients, nch, szs,
+         bf, bl) = _build_and_estimate(dataset, model, args, device, s)
         if i == 0:                      # timing + sizes are seed-invariant in what matters
             gm0, clients0, n_channels, sizes = gm, clients, nch, szs
-        per_seed.append((s, Cf, Cl))
-        print(f"    seed {s}: C_full={Cf:.4f}  C_local={Cl:.4f}")
+        per_seed.append((s, Cf, Cl, bf, bl))
+        extra = ""
+        if bf:
+            extra = "  blocks_full={" + " ".join(f"{k}={v:.4f}" for k, v in sorted(bf.items())) + "}"
+        print(f"    seed {s}: C_full={Cf:.4f}  C_local={Cl:.4f}{extra}")
 
     B = args.batch_size
     m_star, m_max = min(sizes), max(sizes)
@@ -221,14 +244,22 @@ def _rows_for(dataset, model, args, device) -> List[Dict[str, Any]]:
         Cs, sigB, sigA, epsB, taxes = [], [], [], [], []
         sigA_rho, taxes_rho = [], []          # rho<1 (paper-native amplified)
         branch = ""; branch_rho = ""; rho_val = 1.0; s_sel = len(clients0)
-        for (s, Cf, Cl) in per_seed:
+        blk_seed = []
+        for (s, Cf, Cl, bf, bl) in per_seed:
             C_s = Cf if ci == 1 else Cl
+            blk = (bf if ci == 1 else bl) if args.dp_per_block else None
+            # In per-block mode the accountant is fed the WHITENED pair: sigma_g = C_g*s
+            # collapses mu0 = (2/B) sqrt(sum_g (C_g/sigma_g)^2) to 2*sqrt(G)/(B*s), i.e.
+            # mu0_from_clip(C_eff = sqrt(G), B, s).  So calibrate at C_eff, NOT at C_s --
+            # otherwise the previewed sigma is not the s the run will use.
+            C_acc = math.sqrt(len(blk)) if blk else C_s
+            blk_seed.append(blk)
             cmp = compare_accountants(
-                C=C_s, B=B, m_star=m_star, m_max=m_max,
+                C=C_acc, B=B, m_star=m_star, m_max=m_max,
                 T=T_rounds, local_epochs=local_epochs,
                 target_eps=args.target_eps, target_delta=args.target_delta,
                 n_clients=len(clients0), client_fraction=args.client_fraction,
-                bound=args.dp_accountant_bound, h=args.dp_accountant_h)
+                h=args.dp_accountant_h)
             Cs.append(C_s); sigB.append(cmp.sigma_ours); sigA.append(cmp.sigma_prirfed)
             epsB.append(cmp.realized_eps_ours); taxes.append(cmp.sigma_ratio)
             branch = cmp.prirfed_branch
@@ -249,8 +280,22 @@ def _rows_for(dataset, model, args, device) -> List[Dict[str, Any]]:
         sigA_rho_std  = float(np.std(sigA_rho))  if has_rho else float("nan")
         tax_rho_mean  = float(np.mean(taxes_rho)) if has_rho else float("nan")
 
+        # sigma_g = C_g * s : the noise ACTUALLY added to block g.
+        blk_row: Dict[str, Any] = {}
+        if args.dp_per_block and blk_seed and blk_seed[0]:
+            keys = sorted(blk_seed[0])
+            for k in keys:
+                cg = float(np.mean([b[k] for b in blk_seed]))
+                blk_row[f"C_{k}"] = round(cg, 4)
+                blk_row[f"sigma_{k}"] = round(cg * sigB_mean, 4)
+            blk_row["n_blocks"] = len(keys)
+            blk_row["C_eff"] = round(math.sqrt(len(keys)), 4)
+
         rows.append({
             "dataset": dataset, "model": model, "mode": mode,
+            "per_block": int(bool(args.dp_per_block)),
+            "dp_dropout": int(bool(args.dp_dropout)),
+            **blk_row,
             "n_clients": len(clients0), "n_channels": n_channels,
             "hidden_dim": getattr(gm0, "hidden_dim", ""),
             "n_seeds": len(seeds), "seeds": ",".join(str(s) for s in seeds),
@@ -335,7 +380,8 @@ def _tax_vs_T_rows(dataset, model, args, device) -> List[Dict[str, Any]]:
     # seed-averaged clips (tax is C-invariant; absolute sigma uses the mean clip)
     Cf_s, Cl_s, sizes = [], [], None
     for i, s in enumerate(seeds):
-        Cf, Cl, _gm, _cl, _nch, szs = _build_and_estimate(dataset, model, args, device, s)
+        Cf, Cl, _gm, _cl, _nch, szs, _bf, _bl = _build_and_estimate(
+            dataset, model, args, device, s)
         Cf_s.append(Cf); Cl_s.append(Cl)
         if i == 0:
             sizes = szs
@@ -345,7 +391,6 @@ def _tax_vs_T_rows(dataset, model, args, device) -> List[Dict[str, Any]]:
     steps_per_epoch = int(math.ceil(m_max / B))
     n_total = args.epoch_budget * steps_per_epoch     # fixed-total budget
     h = args.dp_accountant_h
-    bound = args.dp_accountant_bound
     print(f"\n### tax-vs-T {dataset}/{model}: C_full={C_full:.3f} C_local={C_local:.3f} "
           f"mode={args.tax_vs_t_mode} n_total={n_total} (m*={m_star})")
 
@@ -365,14 +410,14 @@ def _tax_vs_T_rows(dataset, model, args, device) -> List[Dict[str, Any]]:
                 sB, _ = calibrate_sigma(
                     C=C, B=B, m_star=m_star, n_steps=n_steps,
                     target_eps=args.target_eps, target_delta=args.target_delta,
-                    h=h, bound=bound)
+                    h=h)
                 sigB_cache[key] = sB
             sigB = sigB_cache[key]
             try:
                 sigA, _eA, info = calibrate_sigma_prirfed(
                     C=C, B=B, m_star=m_star, tau=tau, T=T,
                     target_eps=args.target_eps, target_delta=args.target_delta,
-                    h=h, bound=bound)
+                    h=h)
                 branch = info["branch"]
             except ValueError:
                 # Thm-7 tax exceeds the sigma_hi_cap (1e9): noise required is
@@ -433,10 +478,24 @@ def main():
                         "depends on T, not just epoch_budget=T*E_local). Must divide "
                         "epoch_budget; local_epochs = epoch_budget // fl_rounds.")
     p.add_argument("--dp-accountant-bound", type=str, default="upper",
-                   choices=["upper", "exact"])
+                   choices=["upper", "exact"],
+                   help="DEPRECATED, accepted and IGNORED. The per-step profile is now "
+                        "closed form and the composed PLD provably dominates it, so the "
+                        "reported eps is ALWAYS a certified upper bound.")
     p.add_argument("--dp-accountant-h", type=float, default=0.01,
-                   help="accountant privacy-loss grid spacing (smaller=tighter, slower; "
-                        "use 0.02-0.05 to keep large-T FFT calibration tractable)")
+                   help="accountant privacy-loss lattice spacing. Refined internally to "
+                        "min(h, mu0/40) -- the slack is O(h) PER STEP and accumulates over "
+                        "the composition, so it must scale with mu0. Leave at 0.01.")
+    p.add_argument("--dp-per-block", action="store_true",
+                   help="report the per-block {trunk, head} clips C_g and the noise "
+                        "sigma_g = C_g*s that setup_dp actually applies, calibrating s at "
+                        "C_eff=sqrt(G). MUST match federated.sh DP_PER_BLOCK, or the "
+                        "previewed sigma is not the sigma you train with.")
+    p.add_argument("--no-dp-dropout", dest="dp_dropout", action="store_false",
+                   help="measure C with dropout DISABLED (the pre-fix behaviour). Only for "
+                        "reproducing old reports: C would then be ~40%% below the per-sample "
+                        "norms EEGNet actually produces during the DP pass.")
+    p.set_defaults(dp_dropout=True)
     p.add_argument("--warmup-source", type=str, default="train",
                    choices=["train", "val", "test"])
     p.add_argument("--seed", type=int, default=42,
