@@ -288,6 +288,14 @@ def _build_arg_parser():
                    help="SPDNet BiMap output dim (<= n_channels). Default: n_channels//2.")
     p.add_argument("--epsilon", type=float, default=1e-4)
     p.add_argument("--use-batch-norm", action="store_true")
+    p.add_argument("--spdnet-classifier-max-norm", type=float, default=None,
+                   help="Row-wise max-norm on the SPDNet classifier, applied after "
+                        "every optimiser step (EEGNet has always had one at 0.25; "
+                        "SPDNet had none). Default None = NO-OP, so existing results "
+                        "are reproduced exactly. Under DP the head's gradient is "
+                        "noise-dominated and Adam is scale-free, so an unconstrained "
+                        "head random-walks and the logits decay to noise late in "
+                        "training. Free in the budget (post-processing). Try 1.0.")
     p.add_argument("--dropout", type=float, default=0.0)
     tn = p.add_mutually_exclusive_group()
     tn.add_argument("--trace-normalize", dest="trace_normalize", action="store_true")
@@ -326,10 +334,33 @@ def _build_arg_parser():
                    choices=["full", "bimap_only"])
     p.add_argument("--dp-per-block-clip", action="store_true",
                    help="Clip trunk and head SEPARATELY (C_trunk, C_head) and add "
-                        "noise sigma_g = C_g * s. Same (eps,delta): the accountant is "
-                        "called at C_eff = sqrt(G), since "
-                        "mu0 = (2/B) sqrt(sum_g (C_g/sigma_g)^2) = 2 sqrt(G)/(B s). "
-                        "Removes the trunk's dependence on the head's gradient scale.")
+                        "anisotropic noise sigma_g = C_g * s / sqrt(w_g). Same "
+                        "(eps,delta) for EVERY allocation w: the accountant is called "
+                        "at C_eff = 1, since mu0 = (2/B) sqrt(sum_g (C_g/sigma_g)^2) "
+                        "= 2/(B s) whenever sum_g w_g = 1. Removes the trunk's "
+                        "dependence on the head's gradient scale. See "
+                        "--dp-block-alloc, which chooses w.")
+    p.add_argument("--dp-block-alloc", type=str, default="equal_sensitivity",
+                   choices=["equal_sensitivity", "equal_snr", "manual"],
+                   help="NOISE ALLOCATION across blocks, at FIXED (eps,delta). The "
+                        "budget constrains only sum_g r_g^2 (r_g = C_g/sigma_g), so "
+                        "any w on the simplex is admissible: sigma_g = C_g*s/sqrt(w_g) "
+                        "gives mu0 = 2/(B*s) for every w. It is a FREE design "
+                        "parameter and it sets each block's per-coordinate SNR, "
+                        "sqrt(w_g/d_g)/s.  'equal_sensitivity' = w_g = 1/G, the legacy "
+                        "sigma_g = C_g*s rule (reproduced bit-for-bit); it starves "
+                        "whichever block carries the signal when the clips are very "
+                        "unequal.  'equal_snr' = w_g proportional to the block's "
+                        "EFFECTIVE (tangent, for Stiefel) dimension -> equal "
+                        "per-coordinate SNR; recommended.  'manual' = set "
+                        "--dp-block-w-head.  Requires --dp-per-block-clip (with a "
+                        "joint clip G=1 and the allocation is inert).")
+    p.add_argument("--dp-block-w-head", type=float, default=None,
+                   help="Weight w_head on the classifier block when "
+                        "--dp-block-alloc=manual. w_head -> 1 recovers the joint "
+                        "clip's noise shape; w_head = 0.5 is the legacy rule. The "
+                        "remainder (1 - w_head) is split over the other blocks in "
+                        "proportion to their dimension.")
     p.add_argument("--dp-accountant-h", type=float, default=0.01,
                    help="Privacy-loss lattice spacing. Refined internally to "
                         "min(h, mu0/40): the discretisation slack is O(h) PER STEP and "
@@ -410,7 +441,10 @@ def main():
         dp_accountant_h=args.dp_accountant_h,
         dp_accountant_bound=args.dp_accountant_bound,
         dp_per_block_clip=args.dp_per_block_clip,
+        dp_block_alloc=args.dp_block_alloc,
+        dp_block_w_head=args.dp_block_w_head,
         dp_dropout_active=args.dp_dropout_active,
+        spdnet_classifier_max_norm=args.spdnet_classifier_max_norm,
     )
     # PriRFed-native (b): train at an externally supplied sigma (e.g. Thm-7 sigma_A).
     config.dp_sigma_override = (None if args.dp_sigma_override is None

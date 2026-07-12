@@ -139,6 +139,29 @@ class FLConfig(ExperimentConfig):
     #     gradient scale (the head carries the sqrt(G) surcharge).
     dp_per_block_clip: bool = False
 
+    # ---- NOISE ALLOCATION across the federated blocks (per-block mode only) ----
+    # At FIXED (eps, delta) the budget constrains only the RADIUS of r_g := C_g/sigma_g:
+    #     sum_g r_g^2 = R^2,  R = B*mu0/2,
+    # so EVERY point on that sphere is admissible. Writing r_g = R*sqrt(w_g) with
+    # sum_g w_g = 1 gives sigma_g = C_g * s / sqrt(w_g), s = 1/R, and
+    #     mu0 = 2/(B*s)   for EVERY w.
+    # The allocation therefore moves noise BETWEEN blocks without moving the budget:
+    # it is a free design parameter, not something the privacy analysis fixes. It
+    # controls the per-coordinate SNR of each block, SNR_g = sqrt(w_g/d_g)/s, with d_g
+    # the block's EFFECTIVE dimension (TANGENT dim for Stiefel; see dp_grad.block_dims).
+    #   'equal_sensitivity' (default) w_g = 1/G -- the LEGACY sigma_g = C_g*s rule,
+    #       reproduced bit-for-bit. Splits the sensitivity budget evenly between blocks,
+    #       which starves whichever block carries the learning signal when the clips are
+    #       very unequal (SPDNet: C_head/C_trunk ~ 7).
+    #   'equal_snr'  w_g proportional to d_g -> equal per-coordinate SNR across blocks:
+    #       a block's noise is charged to its DIMENSION, not its gradient scale.
+    #   'manual'     w_head = dp_block_w_head; the rest is split by dimension.
+    #       w_head -> 1 recovers the joint clip's noise shape; 0.5 is the legacy rule.
+    # Inert when a single block exists (joint clip, or local-FC: the head is not
+    # federated, so G = 1 and sigma = C*s exactly as before).
+    dp_block_alloc: str = "equal_sensitivity"
+    dp_block_w_head: Optional[float] = None
+
     # ---- previously read via getattr() but never declared -------------------
     # Undeclared fields are excluded from to_dict() and hence from get_hash(), so a
     # sound and an unsound variant of the mechanism collided on the same 8-char run
@@ -167,6 +190,18 @@ class FLConfig(ExperimentConfig):
     dp_dropout_active:    bool = True
     # Train at this exact sigma instead of calibrating (e.g. PriRFed's Thm-7 sigma_A).
     dp_sigma_override:    Optional[float] = None
+
+    # Row-wise max-norm on the SPDNet classifier, applied after every optimiser step
+    # (mirrors EEGNet's max_norm(0.25); EEGNet has always had one, SPDNet never did).
+    # None (default) -> NO-OP, so every existing SPDNet result is reproduced exactly.
+    # Under DP the head's gradient is noise-dominated and Adam is scale-free, so an
+    # unconstrained head performs a random walk whose displacement grows like
+    # lr*sqrt(n_steps); over T*tau ~ 8e3 steps that is comparable to the init scale and
+    # the logits degrade to noise. The constraint is data-independent post-processing of
+    # an already-private iterate, so it is FREE in the budget (Prop. geometry-free).
+    # Start at 1.0: SPDNet's features are LogEig-Vech coordinates, whose scale differs
+    # from EEGNet's, so 0.25 is likely too tight.
+    spdnet_classifier_max_norm: Optional[float] = None
 
     # NOTE: train/val/test split sizes are taken from the base ExperimentConfig
     # fields `val_size` / `test_size` (NOT FL-specific knobs) so the federated
@@ -238,6 +273,28 @@ class FLConfig(ExperimentConfig):
                 raise ValueError("dp_target_delta must be in (0, 1)")
             if self.dp_target_eps <= 0:
                 raise ValueError("dp_target_eps must be positive")
+            # Noise allocation across blocks (free at fixed budget; see the field docs).
+            _modes = ("equal_sensitivity", "equal_snr", "manual")
+            if self.dp_block_alloc not in _modes:
+                raise ValueError(f"dp_block_alloc must be one of {_modes}; "
+                                 f"got {self.dp_block_alloc!r}")
+            if self.dp_block_alloc == "manual":
+                if self.dp_block_w_head is None:
+                    raise ValueError("dp_block_alloc='manual' requires dp_block_w_head "
+                                     "in (0, 1) (the weight on the classifier block).")
+                if not 0.0 < float(self.dp_block_w_head) < 1.0:
+                    raise ValueError("dp_block_w_head must lie in (0, 1); got "
+                                     f"{self.dp_block_w_head!r}")
+            if self.dp_block_alloc != "equal_sensitivity" and not self.dp_per_block_clip:
+                import warnings
+                warnings.warn(
+                    f"dp_block_alloc={self.dp_block_alloc!r} has no effect without "
+                    "--dp-per-block-clip: with a joint clip there is a single block "
+                    "(G=1), so w = {'all': 1} and sigma = C*s regardless.",
+                    stacklevel=2)
+        if self.spdnet_classifier_max_norm is not None \
+                and float(self.spdnet_classifier_max_norm) <= 0:
+            raise ValueError("spdnet_classifier_max_norm must be positive or None")
     
     def get_hash(self) -> str:
         """Generate unique hash including FL parameters."""

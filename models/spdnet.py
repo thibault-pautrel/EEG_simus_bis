@@ -80,6 +80,10 @@ if SPDNET_AVAILABLE:
             dropout: Dropout before the classifier.
             seed: Seed for reproducible BiMap initialization.
             trace_normalize: Normalize inputs to unit trace (scale invariance).
+            classifier_max_norm: Row-wise max-norm on the classifier weight, applied
+                by apply_constraints() after every optimizer step. None (default) is
+                a NO-OP, so existing runs are reproduced bit-for-bit. See
+                apply_constraints() for why DP runs want this set.
         """
 
         def __init__(
@@ -92,6 +96,7 @@ if SPDNET_AVAILABLE:
             dropout: float = 0.5,
             seed: Optional[int] = 42,
             trace_normalize: bool = True,
+            classifier_max_norm: Optional[float] = None,
         ):
             super().__init__()
             if hidden_dim > input_dim:
@@ -104,6 +109,7 @@ if SPDNET_AVAILABLE:
             self.epsilon = epsilon
             self.seed = seed
             self.trace_normalize = trace_normalize
+            self.classifier_max_norm = classifier_max_norm
 
             if use_batch_norm and not BATCHNORM_AVAILABLE:
                 warnings.warn("BatchNormSPDMean requested but unavailable; disabling.")
@@ -159,6 +165,37 @@ if SPDNET_AVAILABLE:
             W = self.bimap.weight
             W.data.copy_(_uf(W.data))
 
+        @torch.no_grad()
+        def apply_constraints(self) -> None:
+            """Row-wise max-norm on the classifier weight (mirrors EEGNet's).
+
+            NO-OP unless `classifier_max_norm` is set, so every pre-existing SPDNet
+            result -- private or not -- is reproduced bit-for-bit.
+
+            Why DP runs want it.  The training loop (federated/privacy/dp_grad.py,
+            dp_local_step) already calls model.apply_constraints() after every step,
+            guarded by hasattr; EEGNet defines it (max_norm 0.25 on the classifier),
+            SPDNet historically did NOT, so its head was completely unconstrained.
+            Under DP the head receives a noise-dominated gradient and Adam is
+            scale-free, so the head performs a random walk whose displacement grows
+            like lr*sqrt(n_steps): over T*tau ~ 8e3 steps that is comparable to the
+            init scale (nn.Linear inits at 1/sqrt(fan_in) ~ 0.086 here), the logits
+            degrade to noise, and accuracy collapses to chance LATE in training after
+            peaking early -- exactly the signature observed in the per-block runs.
+
+            Free in the budget: this is a deterministic, data-independent map applied
+            to an ALREADY-PRIVATE iterate, i.e. post-processing (Prop. geometry-free),
+            so it enters the scaffold and leaves (eps, delta) untouched.
+
+            Suggested starting value: 1.0.  EEGNet's 0.25 is tuned for its pooled conv
+            features; SPDNet's are LogEig-Vech coordinates on a different scale.
+            """
+            if self.classifier_max_norm is None:
+                return
+            self.classifier.weight.data = torch.renorm(
+                self.classifier.weight.data, p=2, dim=0,
+                maxnorm=float(self.classifier_max_norm))
+
         def forward(self, x: torch.Tensor) -> torch.Tensor:
             x = self._f32(x)
             if self.trace_normalize:
@@ -182,6 +219,7 @@ if SPDNET_AVAILABLE:
         dropout: float = 0.5,
         seed: Optional[int] = 42,
         trace_normalize: bool = True,
+        classifier_max_norm: Optional[float] = None,
     ) -> "SPDNet":
         """Factory for the single-layer SPDNet.
 
@@ -195,6 +233,7 @@ if SPDNET_AVAILABLE:
             input_dim=n_channels, n_classes=n_classes, hidden_dim=hidden_dim,
             use_batch_norm=use_batch_norm, epsilon=epsilon, dropout=dropout,
             seed=seed, trace_normalize=trace_normalize,
+            classifier_max_norm=classifier_max_norm,
         )
 
     def fix_batch_norm_dtype(model: nn.Module, device: torch.device) -> None:
@@ -233,4 +272,14 @@ if __name__ == "__main__":
     W = m.bimap.weight.detach()
     err = torch.norm(W.T @ W - torch.eye(W.shape[1])).item()
     assert err < 1e-4, err
-    print(f"models/spdnet.py: ok (forward {tuple(out.shape)}, post-projection ortho_err={err:.2e})")
+    # apply_constraints: no-op by default, active when classifier_max_norm is set
+    m.apply_constraints()                       # must not raise, must not change W
+    m2 = create_spdnet(n_classes=4, n_channels=22, hidden_dim=11, seed=0,
+                       classifier_max_norm=0.5)
+    with torch.no_grad():
+        m2.classifier.weight.mul_(50.0)
+    m2.apply_constraints()
+    rows = m2.classifier.weight.norm(dim=1)
+    assert (rows <= 0.5 + 1e-5).all(), rows
+    print(f"models/spdnet.py: ok (forward {tuple(out.shape)}, post-projection "
+          f"ortho_err={err:.2e}, max-norm rows<={float(rows.max()):.3f})")

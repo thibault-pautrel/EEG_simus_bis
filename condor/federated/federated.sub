@@ -1,16 +1,23 @@
 # file: condor/federated/federated.sub
-# Federated full matrix for ONE dataset -- ONE sequential job. The dataset and the
-# (phase / FC / aggregation / seed) loops are all inside federated.sh; to run
-# another dataset, edit the DATASET= line there and resubmit. No submit vars.
+#
+# ONE sequential job per submit. Every sweep axis (models / aggs / seeds / phases / eps
+# / allocations / max-norm / clip mode) is read from the ENVIRONMENT, so federated.sh is
+# never edited between submissions -- editing the script between runs is precisely how
+# the spc_for / clip_report mismatch happened.
 #
 #   mkdir -p /uds_data/listic/thibaultp/EEG_simus_bis/condor/federated/logs
 #   condor_submit federated.sub
 #
-# The job runs, sequentially and one python process at a time:
-#   spdnet x {nodp,dp} x {fullfc,localfc} x {projavg,rlavg,retavg} x seeds, then
-#   eegnet x {nodp,dp} x {fullfc,localfc} x {fedavg}                 x seeds.
-# Resume after preemption: completed runs (fl_results.json) are skipped unless
-# FORCE=1 is set in the environment.
+# HTCondor `environment` quoting: the WHOLE string is double-quoted, and any single
+# value containing spaces is single-quoted INSIDE it:
+#   DP_ALLOCS='equal_sensitivity equal_snr'
+# Without the inner quotes Condor splits it into separate variables.
+#
+# ---------------------------------------------------------------------------
+#  EDIT ONE LINE: exactly ONE `environment =` line may be uncommented.
+#  If two are live, the LAST one wins -- and you will not be told.
+# ---------------------------------------------------------------------------
+
 universe              = vanilla
 executable            = /bin/bash
 arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/federated/federated.sh"
@@ -21,24 +28,96 @@ request_cpus          = 4
 request_memory        = 32000
 request_disk          = 8000000
 
-# ---------------------------------------------------------------------------
-# GPU: STRONGLY recommended for the DP phase. DP local training does per-sample
-# microbatched backward passes (B per-sample grads per step), which is ~B times
-# heavier than the non-DP path and slow on CPU. The tangent_noise patch draws
-# noise on a CPU generator and moves it to the parameter device, so CUDA is safe.
-# Check for usable GPU slots first:   condor_status -constraint 'TotalGpus>0'
-# then uncomment:
-#request_gpus         = 1
+# GPU: NOT needed for SPDNet, and probably not even helpful. Benchmarked on 4 CPU
+# threads against the real yetanotherspdnet: one DP local step (B=24 per-sample
+# backwards -- the microbatch loop SPDNet is FORCED onto, since CongruenceRectangular is
+# a custom autograd Function and not vmap-able) takes 24.8 ms, so one 154-round run is
+# ~10 min of training. The model is 900 params on 16x16 matrices; GPU kernel-launch
+# latency plus cuSOLVER's inefficiency on tiny eigh would likely make it SLOWER, on top
+# of the queue wait. EEGNet is the one that benefits (211 ms/step, real convs over 512
+# timepoints) -- request a GPU only for the EEGNet-heavy stages.
+#request_gpus          = 1
+
+
+# ===========================================================================
+#  STAGE 2b -- HEAD MAX-NORM.  4 new runs (+2 skipped).  <<< SUBMIT THIS >>>
+# ===========================================================================
+# A 2x3 grid: {joint, equal_sensitivity} x {off, M=1.0, M=2.0}. The two 'none' cells are
+# the runs you ALREADY have -- is_stale() finds them current and SKIPs them, so they
+# become the control column for free. Nothing is overwritten. ~40 min on CPU.
 #
-# Pure non-DP (PHASES=(nodp) in the .sh) runs fine CPU-only, matching the
-# centralized pool. A practical workflow: submit non-DP CPU first to validate,
-# then submit the DP phase with request_gpus=1 enabled.
-# ---------------------------------------------------------------------------
+#   .../dp/eps20.0/fullfc/projavg/seed7                                      SKIP (have it)
+#   .../dp/eps20.0/mn1.0/fullfc/projavg/seed7                                NEW
+#   .../dp/eps20.0/mn2.0/fullfc/projavg/seed7                                NEW
+#   .../dp/eps20.0/pblock/alloc-equal_sensitivity/fullfc/projavg/seed7       SKIP (have it)
+#   .../dp/eps20.0/pblock/alloc-equal_sensitivity/mn1.0/fullfc/projavg/seed7 NEW
+#   .../dp/eps20.0/pblock/alloc-equal_sensitivity/mn2.0/fullfc/projavg/seed7 NEW
+#
+# Do NOT set FORCE=1 here: it bypasses the skip check and OVERWRITES the two control
+# runs with max-norm-ON results, at the max-norm-OFF paths.
+#
+# HOW TO READ IT -- THE LOSS CURVE WILL IMPROVE AND THAT IS NOT EVIDENCE. Bounding the
+# head bounds the logits, so avg_train_loss mechanically cannot exceed ln(4) = 1.3863
+# any more; the "collapse" vanishes from the plot whether or not anything got better.
+# Judge ONLY on best_test_acc. Reference: joint 0.3869, equal_sensitivity 0.3650.
+#   eq_sens + maxnorm > 0.387    -> the max-norm IS the fix. No python change. Done.
+#   eq_sens + maxnorm ~ 0.365, loss now flat -> COSMETIC: the head stopped exploding but
+#                                 the trunk still outruns it -> needs the per-group LR.
+#   M=1.0 WORSE than M=2.0       -> angular diffusion on the smaller sphere (rate ~
+#                                 lr*sqrt(d)/M) dominates; a tight max-norm is harmful.
+#   joint + maxnorm > joint      -> a general DP-SPDNet win, independent of allocation.
+#
+environment = "DATASET=BNCI2014_001 DP_PER_BLOCK='0 1' MODELS=spdnet AGGS=projavg SEEDS=7 DP_ALLOCS='equal_sensitivity' SPDNET_HEAD_MAXNORM='none 1.0 2.0'"
+
+
+# ===========================================================================
+#  STAGE 2 -- allocation probe.  DONE. Kept for the record.
+# ===========================================================================
+# seed 7, projavg, SPDNet; ALL at mu0 = 1.1202768, realized_eps = 19.999916:
+#   joint              best_test_acc 0.3869   final train loss 1.3333   stable
+#   equal_sensitivity                0.3650                     1.4207   COLLAPSE
+#   equal_snr                        0.3496                     1.4155   COLLAPSE
+#   manual:0.85                      0.3483                     1.4149   COLLAPSE
+#   manual:0.95                      0.3470                     1.3635   stable
+# Joint wins, but NO difference reaches significance on one seed: pooled test n = 778, so
+# 1 SE on a difference is 2.43 points and joint vs equal_sensitivity is only 0.90 SE. The
+# four per-block arms span 1.05 SE -- the ALLOCATION HAS NO DETECTABLE EFFECT ON PEAK
+# ACCURACY. What IS real is the COLLAPSE (train loss ABOVE ln(4) = confidently wrong),
+# and it tracks the trunk/head SPEED RATIO = SNR_trunk/SNR_head perfectly:
+#   1.59, 1.00, 0.67 -> collapse   |   0.37, 0.22 -> stable
+# The diagnostics killed two hypotheses: head_norm is IDENTICAL in all five arms (Adam's
+# step is lr*m/sqrt(v), so on a noise-dominated gradient the walk rate is set by lr and
+# is INDEPENDENT of sigma), and proj_defect / client_disp are flat from round 1.
+# Before committing to any new mechanism, get more seeds:
+#
+#environment = "DATASET=BNCI2014_001 DP_PER_BLOCK='0 1' MODELS=spdnet AGGS=projavg SEEDS='42 123 400 800 1200' DP_ALLOCS='equal_sensitivity manual:0.95'"
+
+
+# ===========================================================================
+#  STAGE 1 -- full joint baseline, all seeds/aggs/models.  40 runs, ~13 h CPU.
+# ===========================================================================
+# EEGNet dominates the cost (10 runs x 0.83 h). Needed because the old joint baseline
+# predates the accountant rewrite (mu0 1.1141 vs 1.1203) and -- for EEGNet only -- the
+# dropout fix. It OVERWRITES the existing joint results in place.
+# BACK UP FIRST:   cp -a fl_runs fl_runs.bak.$(date +%F)
+#
+#environment = "DATASET=BNCI2014_001 DP_PER_BLOCK=0 PHASES=dp DP_EPS_LIST=20.0"
+
+
+# ===========================================================================
+#  STAGE 3 -- full sweep.  PRUNE FIRST.
+# ===========================================================================
+# Defaults are 4 allocs x (3 spdnet aggs + 1 eegnet agg) x 10 seeds = 160 runs PER
+# DATASET. Drop whatever the probes killed; two allocations is 80 runs.
+#
+#environment = "DATASET=BNCI2014_001 DP_PER_BLOCK='0 1' DP_ALLOCS='equal_sensitivity equal_snr'"
+
 
 # Logs named by Condor cluster id so successive submits don't clobber each other.
-# Per-run training logs live under federated/<dataset>/<model>/<phase>/<fc>/<agg>/seed<seed>/run.log
-output                = /uds_data/listic/thibaultp/EEG_simus_bis/condor/federated/logs/federated_$(Cluster).out
-error                 = /uds_data/listic/thibaultp/EEG_simus_bis/condor/federated/logs/federated_$(Cluster).err
-log                   = /uds_data/listic/thibaultp/EEG_simus_bis/condor/federated/logs/federated_$(Cluster).log
+# Per-run logs: fl_runs/<ds>/<model>/dp/eps<e>[/pblock][/alloc-*][/mn<M>]/<fc>/<agg>/seed<s>/run.log
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/federated/logs/federated_$(Cluster).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/federated/logs/federated_$(Cluster).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/federated/logs/federated_$(Cluster).log
+
 # Exactly ONE job; all sequencing happens inside federated.sh.
 queue

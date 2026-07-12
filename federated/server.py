@@ -60,6 +60,7 @@ from federated.aggregation import (
     retavg_aggregate,
     identify_stiefel_keys,
     extract_stiefel_matrices_from_model,
+    polar_projection,
 )
 from federated.client import FLClient, DATASET_SAMPLING_RATES
 from data.data_utils import (
@@ -252,6 +253,10 @@ class FLServer:
             'per_client_test_acc': [],
             'per_client_test_f1': [],
             'agg_seconds': [],          # per-aggregation wall-clock (sub-task 3)
+            # --- stability / geometry diagnostics (see _geometry_diagnostics) ------
+            'proj_defect': [],          # ||mean(W_i) - Pi(mean(W_i))||_F : trunk dispersion
+            'client_disp': [],          # mean pairwise chordal Grassmann distance
+            'head_norm': [],            # ||W_classifier||_F of the aggregated model
         }
 
     def get_global_state(self) -> Dict[str, torch.Tensor]:
@@ -338,6 +343,67 @@ class FLServer:
 
         self.global_state_dict = current_state
         self.global_model.load_state_dict(self.global_state_dict)
+
+    # ---------------------------------------------------------------- #
+    #  Stability / geometry diagnostics
+    # ---------------------------------------------------------------- #
+    @staticmethod
+    def _geometry_diagnostics(client_stiefel_matrices) -> Dict[str, float]:
+        """Two cheap per-round scalars that separate the failure modes of DP training.
+
+        proj_defect   || mean_i(W_i) - Pi(mean_i(W_i)) ||_F.
+            How far the EXTRINSIC mean of the client frames sits from the manifold.
+            It is exactly 0 iff the clients agree, and grows with their dispersion, so
+            it is a direct, gauge-free measure of inter-client TRUNK drift. This is the
+            quantity to watch: the protocol deliberately drops the SCAFFOLD-style
+            control variate (for modularity + partial participation), so NOTHING
+            cancels client drift. Under a joint clip the trunk is noise-dominated and
+            barely moves, so drift never bites; once per-block clipping gives the trunk
+            real SNR, it can.
+
+        client_disp   mean_{i<j} || W_i W_i^T - W_j W_j^T ||_F  (chordal Grassmann).
+            Uses the PROJECTORS, not the frames. W and WQ (Q orthogonal) span the same
+            subspace and give the same model, so a frame-space distance
+            ||W_i - W_j|| would measure GAUGE, not disagreement.
+
+        Reading them: head_norm (below) growing monotonically -> the head is diffusing
+        (set spdnet_classifier_max_norm). proj_defect / client_disp growing while the
+        joint-clip arm stays flat -> the trunk now moves enough for client drift to
+        bite, which is a RESULT, not a bug.
+        """
+        diag: Dict[str, float] = {}
+        if not client_stiefel_matrices:
+            return diag
+        defects, disps = [], []
+        for name in client_stiefel_matrices[0]:
+            Ws = [m[name].detach().float() for m in client_stiefel_matrices]
+            Wbar = torch.stack(Ws).mean(0)
+            defects.append(float(torch.linalg.norm(Wbar - polar_projection(Wbar))))
+            k = len(Ws)
+            if k > 1:
+                Ps = [W @ W.T for W in Ws]            # subspace projectors (gauge-free)
+                dd = [float(torch.linalg.norm(Ps[i] - Ps[j]))
+                      for i in range(k) for j in range(i + 1, k)]
+                disps.append(sum(dd) / len(dd))
+        if defects:
+            diag['proj_defect'] = float(np.mean(defects))
+        if disps:
+            diag['client_disp'] = float(np.mean(disps))
+        return diag
+
+    def _head_norm(self) -> Optional[float]:
+        """||W_classifier||_F of the AGGREGATED global model.
+
+        Monotone growth under DP == the head is performing a random walk: its gradient
+        is noise-dominated, Adam is scale-free, and (for SPDNet) nothing bounded it
+        until spdnet_classifier_max_norm was added. That is the mechanism behind an
+        early peak followed by a slow collapse to chance.
+        """
+        with torch.no_grad():
+            for name, p in self.global_model.named_parameters():
+                if name.endswith('classifier.weight'):
+                    return float(torch.linalg.norm(p.detach().float()))
+        return None
 
     def run_round(
         self,
@@ -480,6 +546,10 @@ class FLServer:
         )
         agg_seconds = _time.perf_counter() - _agg_t0
 
+        # Geometry diagnostics MUST be taken here: client_stiefel_matrices is deleted
+        # in the cleanup immediately below.
+        diag = self._geometry_diagnostics(client_stiefel_matrices)
+
         # FIXED: Explicit cleanup to prevent memory corruption
         # This is critical for long-running experiments with many clients
         del client_state_dicts
@@ -492,6 +562,11 @@ class FLServer:
 
         # 5. Update global model
         self.update_global_model(aggregated_state)
+
+        # Head norm is read off the AGGREGATED model, so it must come after the update.
+        _hn = self._head_norm()
+        if _hn is not None:
+            diag['head_norm'] = _hn
 
         # FIXED: Clean up aggregated state after updating
         del aggregated_state
@@ -591,6 +666,8 @@ class FLServer:
         self.round_history['per_client_test_acc'].append(per_client_test_acc)
         self.round_history['per_client_test_f1'].append(per_client_test_f1)
         self.round_history['agg_seconds'].append(agg_seconds)
+        for _k, _v in diag.items():
+            self.round_history.setdefault(_k, []).append(_v)
 
         round_metrics = {
             'round': round_num,
@@ -609,6 +686,7 @@ class FLServer:
             'std_test_f1': std_test_f1,
             'agg_seconds': agg_seconds,              # per-aggregation wall-clock
         }
+        round_metrics.update(diag)                   # proj_defect / client_disp / head_norm
 
         if verbose:
             print(f"\n[Round {round_num}] Results:")
@@ -616,6 +694,9 @@ class FLServer:
             print(f"         Avg Val Loss: {avg_val_loss:.4f}, Acc: {avg_val_acc:.4f} ± {std_val_acc:.4f}")
             print(f"         Test (pooled): Acc {global_test_acc:.4f}, F1 {global_test_f1:.4f}  |  "
                   f"per-client Acc {avg_test_acc:.4f} ± {std_test_acc:.4f}")
+            if diag:
+                print("         Diag: " + "  ".join(f"{k}={v:.4g}"
+                                                    for k, v in sorted(diag.items())))
 
         return round_metrics
 
@@ -637,13 +718,19 @@ class FLServer:
         return rnd, {m: self.round_history[m][pos] for m in report_metrics}
 
     def get_final_metrics(self) -> Dict[str, float]:
-        """Get metrics from the final round."""
+        """Get metrics from the final round.
+
+        Skips EMPTY history keys: the geometry diagnostics ('proj_defect',
+        'client_disp') are only populated for Stiefel aggregations, so they stay empty
+        for EEGNet/fedavg and taking values[-1] on them would raise IndexError.
+        """
         if len(self.round_history['round']) == 0:
             return {}
 
         return {
             key: values[-1]
             for key, values in self.round_history.items()
+            if values
         }
 
     def save_global_model(self, path: str):

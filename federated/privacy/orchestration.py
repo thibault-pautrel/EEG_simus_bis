@@ -16,34 +16,73 @@ Pipeline (matches the paper's accounting inputs (C, B, m_star, sigma, T, tau)):
      (target_eps, target_delta) at q = B/m_star.
   5. Write the clips / noise scales onto config; return a budget dict to log.
 
-PER-BLOCK CLIPPING AND THE ACCOUNTANT
--------------------------------------
+PER-BLOCK CLIPPING, AND THE NOISE ALLOCATION
+-------------------------------------------
 With per-block clips C_g and per-block noise sigma_g the release is an ANISOTROPIC
 Gaussian mechanism, covariance Sigma = diag(sigma_g^2 I_{d_g}), whose GDP parameter
 is the sensitivity in the Sigma-metric:
 
     mu0 = (2/B) * sqrt( sum_g (C_g / sigma_g)^2 ).
 
-Blockwise clipping bounds each block by C_g, so sensitivities add IN QUADRATURE (a
-sqrt(G) surcharge relative to a joint clip of the same per-block magnitudes).
-Setting
+Write r_g := C_g / sigma_g.  The budget constrains only the RADIUS of the vector r:
 
-    sigma_g = C_g * s
+    sum_g r_g^2 = R^2,        R = B * mu0 / 2,
 
-collapses every term to 1/s^2, so
+so EVERY point on that sphere is admissible AT THE SAME (eps, delta).  The
+allocation of noise between blocks is therefore a FREE DESIGN PARAMETER, not
+something the privacy analysis fixes.  Parametrise it as
 
-    mu0 = 2 sqrt(G) / (B s)  ==  mu0_from_clip(C_eff = sqrt(G), B, s).
+    r_g = R * sqrt(w_g),      sum_g w_g = 1,      w_g > 0,
 
-=> we calibrate s with the EXISTING calibrate_sigma at C_eff = sqrt(G) and set
-sigma_g = C_g * s.  accountant.py, prirfed_accountant.py and verify_accountant.py
-are NOT touched, and the composed (eps, delta) is exactly what it always was.
+equivalently
+
+    sigma_g = C_g * s / sqrt(w_g),        s := 1/R = 2 / (B * mu0),
+
+which gives, IDENTICALLY IN w,
+
+    mu0 = (2/B) sqrt( sum_g (sqrt(w_g)/s)^2 ) = 2 / (B*s) = mu0_from_clip(1, B, s).
+
+=> we calibrate s with the EXISTING calibrate_sigma at C_eff = 1 and set
+sigma_g = C_g * s / sqrt(w_g).  accountant.py, prirfed_accountant.py and
+verify_accountant.py are NOT touched, and the composed (eps, delta) is exactly what
+it always was.  The accountant never sees the allocation.
+
+WHY THE ALLOCATION MATTERS (and why the old rule was the wrong point)
+---------------------------------------------------------------------
+The per-coordinate SNR of block g is
+
+    SNR_g = C_g / (sigma_g * sqrt(d_g)) = sqrt(w_g / d_g) / s,
+
+with d_g the block's EFFECTIVE dimension -- the TANGENT dimension for a Stiefel
+block, since the ambient noise is projected by P_x (see dp_grad.block_dims).  So w
+is exactly the dial that trades SNR between the trunk and the head:
+
+  'equal_sensitivity'  w_g = 1/G.  This is the LEGACY rule sigma_g = C_g * s (it
+        sets r_trunk = r_head, i.e. it splits the sensitivity budget evenly between
+        blocks).  It was adopted because it lets calibrate_sigma be reused at
+        C_eff = sqrt(G) -- a software convenience, not a design principle.  When the
+        clips are very unequal (SPDNet: C_head/C_trunk ~ 7) it hands the trunk a
+        large SNR gain PAID FOR by the head, which is a losing trade whenever the
+        head carries the discriminative signal.
+
+  'equal_snr'          w_g proportional to d_g.  Equal per-coordinate SNR across
+        blocks: a block's noise is charged to its DIMENSION, not to its gradient
+        scale.  Recommended default.
+
+  'manual'             w_head set explicitly.  w_head -> 1 recovers the noise SHAPE
+        of the joint clip; w_head = 1/2 is the legacy rule.  Sweep it.
+
+BACKWARD COMPATIBILITY.  At w_g = 1/G this is ALGEBRAICALLY IDENTICAL to the old
+code: s_new = s_old / sqrt(G) and sigma_g = C_g * s_new * sqrt(G) = C_g * s_old.
+(Verified to machine precision against the logged BNCI2014_001/SPDNet runs.)
+Only dp_budget["C"] changes, from sqrt(G) to 1; mu0, sigma_g and realized_eps do not.
 
 The PriRFed comparison is likewise unaffected: C enters BOTH calibrators only via
 mu0_from_clip, so sigma_A and sigma_B are both proportional to C and the tax
-sigma_A/sigma_B is C-invariant (verified empirically across all six clip_report
-cells).  Passing C_eff to compare_accountants therefore isolates the ACCOUNTING, as
-intended.  (Per-block clipping is orthogonal to the accounting and available to
-either method; a *utility* comparison against PriRFed must grant it to PriRFed too.)
+sigma_A/sigma_B is C-invariant.  Passing C_eff to compare_accountants therefore
+isolates the ACCOUNTING, as intended.  NOTE that sigma_A is now reported relative to
+C_eff = 1 (it was relative to sqrt(G)), so re-read it from a REGENERATED clip_report
+before using --dp-sigma-override.
 """
 
 from __future__ import annotations
@@ -61,8 +100,14 @@ from federated.privacy.accountant import (
 from federated.privacy.clipping import (
     estimate_global_clip_median, estimate_block_clip_medians,
 )
+from federated.privacy.dp_grad import (
+    federated_param_groups, federated_blocks, block_dims,
+)
 
-__all__ = ["client_dataset_sizes", "setup_dp"]
+__all__ = ["client_dataset_sizes", "block_weights", "setup_dp"]
+
+# Admissible values of config.dp_block_alloc.
+BLOCK_ALLOC_MODES = ("equal_sensitivity", "equal_snr", "manual")
 
 
 def client_dataset_sizes(clients: Sequence[Any]) -> Tuple[int, int]:
@@ -71,6 +116,73 @@ def client_dataset_sizes(clients: Sequence[Any]) -> Tuple[int, int]:
     if not sizes:
         raise ValueError("No clients to size for DP accounting.")
     return min(sizes), max(sizes)
+
+
+def block_weights(config: Any, C_blocks: Dict[str, float],
+                  dims: Dict[str, int]) -> Dict[str, float]:
+    """Noise-allocation weights w_g (summing to 1) over the federated blocks.
+
+    sigma_g = C_g * s / sqrt(w_g)  =>  mu0 = 2/(B*s) for ANY w on the simplex, so the
+    allocation moves noise BETWEEN blocks without moving the budget.  It is a free
+    design parameter, and the per-coordinate SNR it controls is
+
+        SNR_g = C_g / (sigma_g * sqrt(d_g)) = sqrt(w_g / d_g) / s.
+
+    Modes (config.dp_block_alloc):
+      'equal_sensitivity'  w_g = 1/G.  The LEGACY rule sigma_g = C_g * s (r_g equal
+            across blocks).  Reproduced bit-for-bit; kept as the default so no
+            existing result silently changes.
+      'equal_snr'          w_g proportional to d_g -> equal per-coordinate SNR.
+            A block's noise is charged to its DIMENSION, not its gradient scale.
+      'manual'             w_head = config.dp_block_w_head; the remainder is split
+            over the other blocks in proportion to their dimension.  w_head -> 1
+            recovers the joint clip's noise shape; w_head = 1/2 is the legacy rule.
+
+    Inert when a single block exists (joint clip, or local-FC where the head is not
+    federated): returns {block: 1.0}, and sigma = C * s exactly as before.
+    """
+    keys = sorted(C_blocks)
+    G = len(keys)
+    if G == 1:
+        return {keys[0]: 1.0}
+
+    mode = str(getattr(config, "dp_block_alloc", "equal_sensitivity"))
+    if mode not in BLOCK_ALLOC_MODES:
+        raise ValueError(f"dp_block_alloc must be one of {BLOCK_ALLOC_MODES}; "
+                         f"got {mode!r}")
+
+    if mode == "equal_sensitivity":
+        w = {k: 1.0 / G for k in keys}
+
+    elif mode == "equal_snr":
+        tot = float(sum(dims[k] for k in keys))
+        if tot <= 0:
+            raise ValueError(f"degenerate block dimensions: {dims!r}")
+        w = {k: dims[k] / tot for k in keys}
+
+    else:                                              # manual
+        wh = getattr(config, "dp_block_w_head", None)
+        if wh is None:
+            raise ValueError("dp_block_alloc='manual' requires dp_block_w_head "
+                             "in (0, 1) (the weight on the classifier block).")
+        wh = float(wh)
+        if not 0.0 < wh < 1.0:
+            raise ValueError(f"dp_block_w_head must lie in (0, 1); got {wh}")
+        if "head" not in keys:
+            raise ValueError(f"dp_block_alloc='manual' weights the 'head' block, "
+                             f"but the federated blocks are {keys}. In local-FC the "
+                             "head is not federated (G=1) and the allocation is inert.")
+        rest = [k for k in keys if k != "head"]
+        tot = float(sum(dims[k] for k in rest))
+        if tot <= 0:
+            raise ValueError(f"degenerate non-head block dimensions: {dims!r}")
+        w = {"head": wh}
+        w.update({k: (1.0 - wh) * dims[k] / tot for k in rest})
+
+    total = sum(w.values())
+    if abs(total - 1.0) > 1e-9:
+        raise AssertionError(f"block weights must sum to 1; got {total!r} ({w!r})")
+    return w
 
 
 def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
@@ -117,11 +229,25 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
     G = len(C_blocks)
 
     # --- the whitened pair fed to the accountant ------------------------------
-    # sigma_g = C_g * s  =>  mu0 = (2/B) sqrt(sum_g (C_g/sigma_g)^2) = 2 sqrt(G)/(B s)
-    #                            = mu0_from_clip(sqrt(G), B, s).
-    # G == 1 gives C_eff = 1 and mu0 = 2/(B s), i.e. sigma = C * s: the joint clip,
-    # unchanged.
-    C_eff = math.sqrt(float(G))
+    # Effective NOISE dimension per block.  Stiefel blocks use the TANGENT dimension:
+    # the ambient draw is projected by P_x, so the noise lives in T_W St(n,p), which
+    # has n*p - p(p+1)/2 coordinates, not n*p.  This is what the SNR -- and hence any
+    # dimension-aware allocation -- must be measured against.
+    _groups = federated_param_groups(model, federate_classifier=federate_classifier)
+    _blocks = federated_blocks(model, _groups, per_block=per_block)
+    dims = block_dims(_groups, _blocks)
+    if sorted(dims) != sorted(C_blocks):
+        raise AssertionError(f"block mismatch: dims={sorted(dims)} vs "
+                             f"clips={sorted(C_blocks)}")
+
+    # NOISE ALLOCATION.  r_g := C_g/sigma_g; the budget fixes only sum_g r_g^2 = R^2,
+    # so any w on the simplex is admissible AT THE SAME (eps, delta):
+    #     r_g = R sqrt(w_g)   <=>   sigma_g = C_g * s / sqrt(w_g),   s = 1/R,
+    #     mu0 = (2/B) sqrt(sum_g w_g)/s = 2/(B s) = mu0_from_clip(1, B, s).
+    # The accountant is therefore called at C_eff = 1 and NEVER SEES the allocation.
+    # w = 1/G reproduces the legacy sigma_g = C_g * s exactly (s_new = s_old/sqrt(G)).
+    w = block_weights(config, C_blocks, dims)
+    C_eff = 1.0
 
     # --- sigma: either an external override (PriRFed-native run) or calibrate ---
     target_eps = float(config.dp_target_eps)
@@ -147,7 +273,9 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
             target_eps=target_eps, target_delta=target_delta, h=h)
         sigma_source = "calibrated"
 
-    sigma_blocks = {k: C_blocks[k] * s for k in C_blocks}
+    # sigma_g = C_g * s / sqrt(w_g).  With w_g = 1/G this is C_g * s * sqrt(G), which
+    # equals the legacy C_g * s_old since s = s_old/sqrt(G): bit-for-bit compatible.
+    sigma_blocks = {k: C_blocks[k] * s / math.sqrt(w[k]) for k in C_blocks}
 
     # Guard: the identity the whole privacy argument rests on.  If this ever fails,
     # the reported (eps, delta) is WRONG -- do not train.
@@ -184,6 +312,13 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
         "sigma": s, "mu0": mu0,
         "per_block_clip": per_block, "n_blocks": G,
         "C_blocks": C_blocks, "sigma_blocks": sigma_blocks,
+        # NOISE ALLOCATION.  w sums to 1 and is free at fixed (eps, delta):
+        # sigma_g = C_g * s / sqrt(w_g), mu0 = 2/(B s) for every w.  block_snr is the
+        # per-coordinate SNR sqrt(w_g/d_g)/s, the quantity the allocation trades.
+        "block_alloc": str(getattr(config, "dp_block_alloc", "equal_sensitivity")),
+        "block_w": w,
+        "block_dims": dims,
+        "block_snr": {k: math.sqrt(w[k] / dims[k]) / s for k in C_blocks},
         "target_eps": target_eps, "delta": target_delta,
         "realized_eps": realized_eps,
         "sigma_source": sigma_source,
@@ -192,7 +327,9 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
                       "minibatch; closed-form per-step profile + dominating PLD, "
                       "FFT composition; certified upper bound"
                       + ("; per-block clip -> anisotropic Gaussian, "
-                         "mu0 = (2/B) sqrt(sum_g (C_g/sigma_g)^2) = 2 sqrt(G)/(B s)"
+                         "mu0 = (2/B) sqrt(sum_g (C_g/sigma_g)^2) = 2/(B s) under "
+                         "sigma_g = C_g s/sqrt(w_g), sum_g w_g = 1 (allocation is "
+                         "free at fixed budget)"
                          if per_block else ""),
         # Machine-checkable evidence that the reported eps really is an upper bound.
         "certify": certificate,                    # min_gap >= 0 <=> PLD dominates
@@ -260,7 +397,12 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
         tag = " [certified upper bound]"
         if per_block:
             pretty = "  ".join(f"sigma[{k}]={v:.4g}" for k, v in sorted(sigma_blocks.items()))
-            print(f"[DP] per-block: {pretty}   (s={s:.4f}, C_eff=sqrt({G})={C_eff:.4f})")
+            snr = "  ".join(f"SNR[{k}]={budget['block_snr'][k]:.3f}"
+                            for k in sorted(sigma_blocks))
+            wpretty = "  ".join(f"w[{k}]={w[k]:.3f} (d={dims[k]})" for k in sorted(w))
+            print(f"[DP] alloc={budget['block_alloc']}:  {wpretty}")
+            print(f"[DP] per-block: {pretty}   (s={s:.4f}, C_eff=1)")
+            print(f"[DP] per-coord {snr}   <- what the allocation trades")
         print(f"[DP] sigma={s:.4f} mu0={budget['mu0']:.5g} -> "
               f"(eps={realized_eps:.4f}, delta={target_delta:.0e}){tag}")
     return budget

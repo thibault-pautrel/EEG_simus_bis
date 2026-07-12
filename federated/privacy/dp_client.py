@@ -26,12 +26,15 @@ ceil(m_max/B), so the reported budget is conservative).
 DP hyperparameters are read from the config, set by the run setup
 (federated.privacy.orchestration.setup_dp):
     config.dp_enabled : bool
-    config.dp_clip_C  : float   (whitened clip C_eff = sqrt(G) fed to the accountant;
-                                 == the real clip when G == 1; inf disables clipping)
-    config.dp_sigma   : float   (whitened noise scale s; 0 disables noise)
+    config.dp_clip_C_blocks  : {block: C_g}      THE CLIPS ACTUALLY APPLIED
+    config.dp_sigma_blocks   : {block: sigma_g}  THE NOISE ACTUALLY ADDED
+                                (= C_g * s / sqrt(w_g); see orchestration)
+    config.dp_clip_C  : float   ACCOUNTANT ONLY -- the whitened clip C_eff = 1.
+    config.dp_sigma   : float   ACCOUNTANT ONLY -- the whitened scale s.
+                                NEVER read these two as the clip/noise: they are the
+                                pair fed to mu0_from_clip, not the mechanism.
     config.dp_per_block_clip : bool  (per-block {trunk, head} clipping)
-    config.dp_clip_C_blocks  : {block: C_g}      (the clips actually applied)
-    config.dp_sigma_blocks   : {block: sigma_g}  (= C_g * s; the noise actually added)
+    config.dp_block_alloc    : 'equal_sensitivity' | 'equal_snr' | 'manual'
     config.dp_warmup_source : 'train' | 'val' | 'test'  (public split for C and BN)
     config.dp_vectorized_grads : bool (default True; vmap per-sample grads for
                                        Euclidean models, e.g. EEGNet; SPDNet always
@@ -87,12 +90,17 @@ class DPFLClient(FLClient):
     def _dp_active(self) -> bool:
         if not bool(getattr(self.config, "dp_enabled", False)):
             return False
-        # dp_clip_C / dp_sigma are always the WHITENED SCALARS (C_eff, s), even in
-        # per-block mode, so this test is well defined in both modes.
-        C = float(getattr(self.config, "dp_clip_C", math.inf))
-        sigma = float(getattr(self.config, "dp_sigma", 0.0))
+        # Read the REAL clips/noise (the block dicts), NOT config.dp_clip_C /
+        # config.dp_sigma -- those are the whitened pair (C_eff = 1, s) that exists
+        # for the ACCOUNTANT only.
+        Cb = dict(getattr(self.config, "dp_clip_C_blocks", None) or {})
+        Sb = dict(getattr(self.config, "dp_sigma_blocks", None) or {})
+        if not Cb or not Sb:
+            return False                       # setup_dp has not run
+        no_noise = all(float(v) == 0.0 for v in Sb.values())
+        no_clip = all(not math.isfinite(float(v)) for v in Cb.values())
         # sigma == 0 AND clipping disabled -> fall back to the exact non-private path
-        return not (sigma == 0.0 and not math.isfinite(C))
+        return not (no_noise and no_clip)
 
     def _public_loader(self):
         """The held-out split used for the clip C and the BN freeze (default val)."""
@@ -142,17 +150,30 @@ class DPFLClient(FLClient):
         if self.local_model is None or self.train_loader is None:
             raise RuntimeError("Model/data not prepared.")
 
-        # Per-block ({trunk, head}) or joint clipping.  In per-block mode the clips
-        # and noise scales actually applied are the per-block dicts written by
-        # orchestration.setup_dp; config.dp_clip_C / dp_sigma remain the whitened
-        # pair (C_eff = sqrt(G), s) used by the accountant.
+        # Per-block ({trunk, head}) or joint clipping.  In BOTH modes the clips and
+        # noise scales actually applied come from the per-block dicts written by
+        # orchestration.setup_dp.
+        #
+        # BUG FIX.  The joint branch previously read config.dp_clip_C / config.dp_sigma
+        # -- but setup_dp writes the WHITENED pair (C_eff, s) there, for the ACCOUNTANT.
+        # A joint-clip run therefore clipped every per-sample gradient to C_eff instead
+        # of the median clip (e.g. 1.0 instead of 31.68 on BNCI2014_001/SPDNet),
+        # normalising nearly every sample to unit norm and destroying the magnitude
+        # weighting across samples.  mu0 was unaffected (the ratio sigma/C is
+        # preserved), so the reported (eps, delta) was correct -- but the MECHANISM was
+        # not the one the docstrings claimed, and the joint baseline was not
+        # reproducible against pre-refactor runs.
         per_block = bool(getattr(self.config, "dp_per_block_clip", False))
+        C_blocks = dict(getattr(self.config, "dp_clip_C_blocks"))     # {block: C_g}
+        S_blocks = dict(getattr(self.config, "dp_sigma_blocks"))      # {block: sigma_g}
         if per_block:
-            C = dict(getattr(self.config, "dp_clip_C_blocks"))      # {block: C_g}
-            sigma = dict(getattr(self.config, "dp_sigma_blocks"))   # {block: sigma_g}
+            C, sigma = C_blocks, S_blocks
         else:
-            C = float(getattr(self.config, "dp_clip_C", math.inf))
-            sigma = float(getattr(self.config, "dp_sigma", 0.0))
+            if set(C_blocks) != {"all"}:
+                raise AssertionError(f"joint clip expects a single block 'all'; "
+                                     f"got {sorted(C_blocks)}")
+            C = float(C_blocks["all"])          # the REAL clip
+            sigma = float(S_blocks["all"])      # the REAL noise std
         B = int(self.config.batch_size)
         # 'bimap_only' (use_local_fc=True) keeps the FC out of the DP scope.
         federate_classifier = not bool(self.use_local_fc)

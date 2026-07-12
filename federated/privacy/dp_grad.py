@@ -34,20 +34,42 @@ the Sigma-metric:
         = (2/B) * sqrt( sum_g (C_g / sigma_g)^2 ).
 
 Blockwise clipping bounds each block's per-sample contribution by C_g, so the
-sensitivities add IN QUADRATURE -- a factor sqrt(G) surcharge relative to a joint
-clip of the same per-block magnitudes.  Choosing
+sensitivities add IN QUADRATURE.
 
-    sigma_g = C_g * s                      (proportional calibration)
+NOISE ALLOCATION IS A FREE PARAMETER.  Write r_g := C_g / sigma_g.  The budget
+constrains only the RADIUS of r:
 
-collapses every term to 1/s^2, giving
+    mu0 = (2/B) * sqrt( sum_g r_g^2 )   =>   sum_g r_g^2 = R^2,  R = B*mu0/2,
 
-    mu0 = 2 * sqrt(G) / (B * s)  ==  mu0_from_clip(C_eff = sqrt(G), B, s),
+so ANY point on that sphere is admissible at the SAME (eps, delta).  Parametrise it
+as r_g = R * sqrt(w_g) with sum_g w_g = 1, i.e.
 
-so the EXISTING accountant is reused verbatim at C_eff = sqrt(G) (see
-federated/privacy/orchestration.py).  accountant.py, prirfed_accountant.py and
-verify_accountant.py are untouched.  The per-coordinate SNR of block g becomes
-1/(s sqrt(d_g)): independent of C_g, i.e. a block's noise is charged to its
-DIMENSION, not to its gradient scale.
+    sigma_g = C_g * s / sqrt(w_g),        s := 1/R = 2/(B*mu0),
+
+which gives, identically in w,
+
+    mu0 = (2/B) * sqrt( sum_g (sqrt(w_g)/s)^2 ) = 2/(B*s) = mu0_from_clip(1, B, s).
+
+The existing accountant is therefore reused verbatim at C_eff = 1 and NEVER SEES THE
+ALLOCATION (see federated/privacy/orchestration.py).  accountant.py,
+prirfed_accountant.py and verify_accountant.py are untouched.
+
+The per-coordinate SNR of block g is
+
+    SNR_g = C_g / (sigma_g * sqrt(d_g)) = sqrt(w_g / d_g) / s,
+
+with d_g the block's EFFECTIVE (tangent, for Stiefel) dimension -- see block_dims().
+So w is exactly the dial that trades SNR between the trunk and the head.
+
+  * w_g = 1/G          'equal_sensitivity'.  This is the legacy sigma_g = C_g * s
+                       rule (it sets r_trunk = r_head).  It splits the sensitivity
+                       budget evenly between blocks, which STARVES whichever block
+                       carries the learning signal whenever the clips are very
+                       unequal (on SPDNet, C_head/C_trunk ~ 7).
+  * w_g ∝ d_g          'equal_snr'.  Equal per-coordinate SNR across blocks: a
+                       block's noise is charged to its DIMENSION, not to its
+                       gradient scale.  Recommended default.
+  * w_head -> 1        recovers the noise SHAPE of the joint clip.
 
 config.dp_per_block_clip = False (default) reduces every path below to a single
 block "all" with float C and sigma -- the joint-clip behaviour, bit-for-bit.
@@ -127,6 +149,7 @@ __all__ = [
     "FedParam",
     "federated_param_groups",
     "federated_blocks",
+    "block_dims",
     "tangent_noise",
     "per_sample_fed_norms",
     "per_sample_block_norms",
@@ -272,6 +295,41 @@ def federated_blocks(model: nn.Module, groups: Sequence[FedParam],
     from federated.param_groups import identify_classifier_param_names
     head = set(identify_classifier_param_names(model))
     return ["head" if name in head else "trunk" for (name, _, _) in groups]
+
+
+def block_dims(groups: Sequence[FedParam], blocks: Sequence[str]) -> Dict[str, int]:
+    """Effective NOISE dimension of each block.
+
+    For a STIEFEL block the ambient draw xi ~ N(0, sigma^2 I_{n x p}) is projected by
+    P_x onto T_W St(n, p), whose dimension is
+
+        dim T_W St(n, p) = n*p - p(p+1)/2                  (NOT the ambient n*p).
+
+    By orthonormal invariance the projected noise is i.i.d. N(0, sigma^2) in ANY
+    orthonormal basis of the tangent space, so the TANGENT dimension is the one the
+    per-coordinate SNR
+
+        SNR_g = C_g / (sigma_g * sqrt(d_g))
+
+    is measured against -- and hence the one any dimension-aware noise allocation must
+    use.  Example: BiMap W in St(22, 16) -> 22*16 - 16*17/2 = 352 - 136 = 216, not 352.
+    Using the ambient dimension instead biases the 'equal_snr' allocation by ~35% on
+    SPDNet.  Euclidean blocks (classifier, conv) contribute their plain numel().
+    """
+    if len(blocks) != len(groups):
+        raise ValueError(f"blocks has {len(blocks)} entries for {len(groups)} "
+                         "federated groups; expected one per group")
+    dims: Dict[str, int] = {}
+    for (_, p, is_stiefel), b in zip(groups, blocks):
+        if is_stiefel:
+            # Convention (aggregation.py / spdnet.py): TALL weight, (n_in, n_out),
+            # n_in >= n_out, W^T W = I_{n_out}.
+            n, k = int(p.shape[0]), int(p.shape[1])
+            d_g = n * k - k * (k + 1) // 2          # dim T_W St(n, k)
+        else:
+            d_g = int(p.numel())
+        dims[b] = dims.get(b, 0) + d_g
+    return dims
 
 
 def _as_block_dict(v, keys: Sequence[str], what: str) -> Dict[str, float]:
@@ -615,10 +673,10 @@ def privatized_fed_grads(model: nn.Module, x: torch.Tensor, y: torch.Tensor,
         xi_g ~ N(0, sigma_g^2 I_{d_g}),
 
     an anisotropic Gaussian mechanism with covariance diag(sigma_g^2 I_{d_g}) whose
-    GDP parameter is mu0 = (2/B) sqrt( sum_g (C_g/sigma_g)^2 ).  Under the
-    proportional calibration sigma_g = C_g * s set by orchestration.setup_dp this
-    equals 2 sqrt(G)/(B s) = mu0_from_clip(sqrt(G), B, s), which is why the existing
-    accountant is reused unchanged.
+    GDP parameter is mu0 = (2/B) sqrt( sum_g (C_g/sigma_g)^2 ).  Under the allocation
+    sigma_g = C_g * s / sqrt(w_g) set by orchestration.setup_dp (sum_g w_g = 1) this
+    equals 2/(B s) = mu0_from_clip(1, B, s) for EVERY admissible w, which is why the
+    existing accountant is reused unchanged and never sees the allocation.
 
     C = inf disables clipping for that block (scale 1); sigma = 0 disables its noise.
     With a single block, C=inf and sigma=0 this returns the plain tangent minibatch
