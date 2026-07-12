@@ -123,7 +123,41 @@ def run_federated_experiment(
             seed=config.seed,
             **spdnet_params
         )
+        # Head max-norm. Set EXPLICITLY rather than relying on get_model_params()'s
+        # field->kwarg mapping, so the knob works regardless of how that method
+        # selects fields. None (the default) leaves apply_constraints() a NO-OP, so
+        # every pre-existing SPDNet run -- centralized, FL non-DP, FL DP -- is
+        # reproduced bit-for-bit: the attribute is a plain float, not a Parameter or
+        # Buffer, so state_dict() is unchanged and old checkpoints still load.
+        global_model.classifier_max_norm = getattr(
+            config, "spdnet_classifier_max_norm", None)
         print(f"[SPDNet] single layer: {data_info['n_channels']} -> {global_model.hidden_dim}")
+        if global_model.classifier_max_norm is not None:
+            # FAIL FAST. Both training paths invoke the constraint through
+            #     if hasattr(model, "apply_constraints"): model.apply_constraints()
+            # (client.py:341 for non-DP, dp_grad.dp_local_step for DP). On a spdnet.py
+            # that predates apply_constraints(), that hasattr is False -- so the line
+            # above sets a plain attribute NOTHING EVER READS, the run completes, the
+            # flag is faithfully recorded in fl_results.json's config, and the output is
+            # BIT-IDENTICAL to the max-norm-off run. A silent no-op that looks like a
+            # negative result is the worst possible failure mode, so refuse to start.
+            if not hasattr(global_model, "apply_constraints"):
+                raise RuntimeError(
+                    "--spdnet-classifier-max-norm was given "
+                    f"(={global_model.classifier_max_norm}), but this SPDNet has no "
+                    "apply_constraints() method, so the constraint would be SILENTLY "
+                    "IGNORED and the run would be bit-identical to max-norm-off. "
+                    "Deploy the spdnet.py that defines apply_constraints()."
+                )
+            _rows = global_model.classifier.weight.shape[0]
+            print(f"[SPDNet] classifier max-norm: {global_model.classifier_max_norm} "
+                  f"(row-wise, applied after every optimiser step; free in the DP "
+                  f"budget -- post-processing of an already-private iterate)")
+            print(f"[SPDNet]   -> this bounds ||W_cls||_F by "
+                  f"sqrt({_rows}) * {global_model.classifier_max_norm} = "
+                  f"{_rows ** 0.5 * float(global_model.classifier_max_norm):.4f}; "
+                  f"if head_norm in round_history ever EXCEEDS that, the constraint "
+                  f"is not being applied.")
 
         # Fix BatchNorm dtype if needed
         global_model.to(device)
