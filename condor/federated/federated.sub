@@ -1,22 +1,11 @@
 # file: condor/federated/federated.sub
 #
-# ONE sequential job per submit. Every sweep axis (models / aggs / seeds / phases / eps
-# / allocations / max-norm / clip mode) is read from the ENVIRONMENT, so federated.sh is
-# never edited between submissions -- editing the script between runs is precisely how
-# the spc_for / clip_report mismatch happened.
-#
-#   mkdir -p /uds_data/listic/thibaultp/EEG_simus_bis/condor/federated/logs
+# ONE sequential job per submit. Every sweep axis is read from the ENVIRONMENT.
 #   condor_submit federated.sub
 #
-# HTCondor `environment` quoting: the WHOLE string is double-quoted, and any single
-# value containing spaces is single-quoted INSIDE it:
-#   DP_ALLOCS='equal_sensitivity equal_snr'
-# Without the inner quotes Condor splits it into separate variables.
-#
-# ---------------------------------------------------------------------------
-#  EDIT ONE LINE: exactly ONE `environment =` line may be uncommented.
-#  If two are live, the LAST one wins -- and you will not be told.
-# ---------------------------------------------------------------------------
+# HTCondor quoting: the WHOLE string is double-quoted; any value containing spaces is
+# single-quoted INSIDE it.  Exactly ONE `environment =` line may be uncommented (if two
+# are live the LAST one wins, silently).
 
 universe              = vanilla
 executable            = /bin/bash
@@ -28,96 +17,119 @@ request_cpus          = 4
 request_memory        = 32000
 request_disk          = 8000000
 
-# GPU: NOT needed for SPDNet, and probably not even helpful. Benchmarked on 4 CPU
-# threads against the real yetanotherspdnet: one DP local step (B=24 per-sample
-# backwards -- the microbatch loop SPDNet is FORCED onto, since CongruenceRectangular is
-# a custom autograd Function and not vmap-able) takes 24.8 ms, so one 154-round run is
-# ~10 min of training. The model is 900 params on 16x16 matrices; GPU kernel-launch
-# latency plus cuSOLVER's inefficiency on tiny eigh would likely make it SLOWER, on top
-# of the queue wait. EEGNet is the one that benefits (211 ms/step, real convs over 512
-# timepoints) -- request a GPU only for the EEGNet-heavy stages.
+# GPU not needed for SPDNet: one DP local step is 24.8 ms on 4 CPU threads (900 params,
+# 16x16 eigh). GPU kernel-launch latency would likely make it slower.
 #request_gpus          = 1
 
 
 # ===========================================================================
-#  STAGE 2b -- HEAD MAX-NORM.  4 new runs (+2 skipped).  <<< SUBMIT THIS >>>
+#  STAGE 4 -- UTILITY TUNING: batch x lr x lr-schedule.  18 runs, ~3 h CPU.
+#  <<< SUBMIT THIS >>>
 # ===========================================================================
-# A 2x3 grid: {joint, equal_sensitivity} x {off, M=1.0, M=2.0}. The two 'none' cells are
-# the runs you ALREADY have -- is_stale() finds them current and SKIPs them, so they
-# become the control column for free. Nothing is overwritten. ~40 min on CPU.
+# JOINT CLIP ONLY (DP_PER_BLOCK=0). Per-block is falsified: five allocations, monotone
+# decline in w_head, and at w=0.981 -- where its noise IS joint's isotropic noise
+# (2.3542/2.3511 vs 2.3562/2.3562) -- it loses by 4.5 pts, its worst result. The cost is
+# in the per-sample CLIPPING (per-block ROTATES each gradient; joint rescales it), which
+# no amount of B/lr tuning touches.
 #
-#   .../dp/eps20.0/fullfc/projavg/seed7                                      SKIP (have it)
-#   .../dp/eps20.0/mn1.0/fullfc/projavg/seed7                                NEW
-#   .../dp/eps20.0/mn2.0/fullfc/projavg/seed7                                NEW
-#   .../dp/eps20.0/pblock/alloc-equal_sensitivity/fullfc/projavg/seed7       SKIP (have it)
-#   .../dp/eps20.0/pblock/alloc-equal_sensitivity/mn1.0/fullfc/projavg/seed7 NEW
-#   .../dp/eps20.0/pblock/alloc-equal_sensitivity/mn2.0/fullfc/projavg/seed7 NEW
+# HIDDEN_LIST is deliberately NOT set: hidden stays at the lookup_hparams default (16),
+# so no /h tag appears. (For the record, h=16 -> 10 would drop d from 764 to 389 and buy
+# ~1.40x SNR on its own. Not swept here by choice.)
 #
-# Do NOT set FORCE=1 here: it bypasses the skip check and OVERWRITES the two control
-# runs with max-norm-ON results, at the max-norm-OFF paths.
+# 3 x 3 x 2 x 3 seeds = 54 runs:
+#   B in {24, 96, 192}  x  lr in {3e-3, 1e-2, 3e-2}  x  {none, cosine}  x  seed in {7, 42, 123}
 #
-# HOW TO READ IT -- THE LOSS CURVE WILL IMPROVE AND THAT IS NOT EVIDENCE. Bounding the
-# head bounds the logits, so avg_train_loss mechanically cannot exceed ln(4) = 1.3863
-# any more; the "collapse" vanishes from the plot whether or not anything got better.
-# Judge ONLY on best_test_acc. Reference: joint 0.3869, equal_sensitivity 0.3650.
-#   eq_sens + maxnorm > 0.387    -> the max-norm IS the fix. No python change. Done.
-#   eq_sens + maxnorm ~ 0.365, loss now flat -> COSMETIC: the head stopped exploding but
-#                                 the trunk still outruns it -> needs the per-group LR.
-#   M=1.0 WORSE than M=2.0       -> angular diffusion on the smaller sphere (rate ~
-#                                 lr*sqrt(d)/M) dominates; a tight max-norm is harmful.
-#   joint + maxnorm > joint      -> a general DP-SPDNet win, independent of allocation.
+# ~9 h CPU. The job is RESUMABLE: is_stale() skips any cell whose fl_results.json is
+# already complete and current, so a preemption costs only the run that was in flight.
+# Do NOT set FORCE=1 -- it bypasses that check and restarts everything.
 #
-environment = "DATASET=BNCI2014_001 DP_PER_BLOCK=1 MODELS=spdnet AGGS=projavg SEEDS=7 DP_ALLOCS='manual:0.981'"
+# WHY 3 SEEDS AND NOT 1. Pooled test n = 778, so 1 SE on a DIFFERENCE of two accuracies
+# is 2.45 pts on a single seed. Every effect measured so far (joint vs per-block: 2.18
+# pts; the max-norm cost: 2.18/2.44 pts) is 0.9-1.0 SE -- i.e. formally indistinguishable
+# from noise. Three seeds cut the SE on a difference of MEANS to ~1.4 pts, and because
+# the same three seeds run in every cell the comparison is PAIRED (same init, same split,
+# same data order), which is tighter still. Read the mean over seeds, and report the
+# spread. A config that wins on seed 7 and loses on 42 and 123 has not won.
+#
+# WHY B:  SNR = phi(C) * sqrt(w) / (s * sqrt(d)),  s = 2/(B*mu0).  Verified against
+# accountant.py at eps=20, delta=1e-5, T=154:
+#     B= 24  tau=55  n_steps=8470  s=0.07439  SNR=0.486  (CURRENT)
+#     B= 96  tau=14  n_steps=2156  s=0.02847  SNR=1.271   sqrt(n)*SNR = 1.32x
+#     B=192  tau= 7  n_steps=1078  s=0.01820  SNR=1.988   sqrt(n)*SNR = 1.46x
+#   realized_eps stays 20.000 in every cell -- B changes sigma, never the budget.
+#   And B is COMPUTE-NEUTRAL: total per-sample backward passes = n_steps*B ~ T*m_max,
+#   independent of B. Eight times fewer steps, eight times the size.
+#
+# WHY lr MUST BE SWEPT WITH B -- this is the one way the sweep gives a wrong answer:
+#   at B=192 there are 1078 optimiser steps, not 8470. Adam must cover the same distance
+#   in 8x fewer steps, so the base lr has to RISE. A B=192 run at lr=3e-3 will look like
+#   a failure of large batches when it is a failure of the step size. Hence lr up to 3e-2.
+#
+# WHY cosine:  Adam's diffusion is lr*sqrt(n*d) and is INDEPENDENT of sigma -- which is
+#   exactly why head_norm was identical across all five allocation arms, and why ||W||^2
+#   grew linearly in t (R^2 = 0.998, the signature of a random walk). So in the late,
+#   noise-dominated phase lr ALONE sets how fast the iterate wanders off what it learned.
+#   Free in the budget (post-processing). It also makes the experiments consistent with
+#   the paper's own O(1/sqrt(T)) theorem: constant-step SGD does not converge, it
+#   converges to a noise ball of radius ~ lr.
+#
+# DO NOT lower T: sqrt(n)*SNR (the drift/diffusion ratio that decides whether the model
+# learns at all) FALLS to 0.76x at T=50. Keep lookup_rounds.
+#
+# READ IT IN THIS ORDER:
+#  1. tune_b24_lr3e-3 SEED 7 MUST give best_test_acc = 0.386889 EXACTLY. It is the
+#     current config re-run through the new tagging -- a free regression test on the
+#     plumbing. If it differs, STOP: the tuning path changed the mechanism.
+#     (Seeds 42 and 123 of that same cell are NEW: they are the first honest measurement
+#     of how much of the 0.3869 was ever real. Expect them to differ by a couple of
+#     points -- that spread IS the error bar every earlier conclusion was missing.)
+#  2. Compare B COLUMNS at each one's OWN BEST lr. Not cell-by-cell.
+#  3. Cosine must raise the PEAK, not merely flatten the tail. best_test_acc is
+#     val-selected, so post-peak rot was ALREADY being discarded -- a flatter loss curve
+#     with the same best_test_acc is cosmetic. That is the exact trap the max-norm set.
+#  4. If lr=3e-2 wins at B=192 you are at the edge of the grid: extend to 1e-1.
+#
+environment = "DATASET=BNCI2014_001 DP_PER_BLOCK=0 MODELS=spdnet AGGS=projavg SEEDS='7 42 123' BATCH_LIST='24 96 192' LR_LIST='3e-3 1e-2 3e-2' LR_SCHEDULES='none cosine'"
 
 
 # ===========================================================================
-#  STAGE 2 -- allocation probe.  DONE. Kept for the record.
+#  STAGE 5 -- per-block ABLATION at the winning operating point.  2 runs.
 # ===========================================================================
-# seed 7, projavg, SPDNet; ALL at mu0 = 1.1202768, realized_eps = 19.999916:
-#   joint              best_test_acc 0.3869   final train loss 1.3333   stable
-#   equal_sensitivity                0.3650                     1.4207   COLLAPSE
-#   equal_snr                        0.3496                     1.4155   COLLAPSE
-#   manual:0.85                      0.3483                     1.4149   COLLAPSE
-#   manual:0.95                      0.3470                     1.3635   stable
-# Joint wins, but NO difference reaches significance on one seed: pooled test n = 778, so
-# 1 SE on a difference is 2.43 points and joint vs equal_sensitivity is only 0.90 SE. The
-# four per-block arms span 1.05 SE -- the ALLOCATION HAS NO DETECTABLE EFFECT ON PEAK
-# ACCURACY. What IS real is the COLLAPSE (train loss ABOVE ln(4) = confidently wrong),
-# and it tracks the trunk/head SPEED RATIO = SNR_trunk/SNR_head perfectly:
-#   1.59, 1.00, 0.67 -> collapse   |   0.37, 0.22 -> stable
-# The diagnostics killed two hypotheses: head_norm is IDENTICAL in all five arms (Adam's
-# step is lr*m/sqrt(v), so on a noise-dominated gradient the walk rate is set by lr and
-# is INDEPENDENT of sigma), and proj_defect / client_disp are flat from round 1.
-# Before committing to any new mechanism, get more seeds:
+# Fill in <H> <B> <LR> from Stage 4. This is the ONLY per-block run the paper needs:
+# "the anisotropic allocation is free at fixed (eps,delta) and it does not help, because
+# per-sample per-block clipping rotates each gradient and that bias costs more than any
+# noise reshaping recovers."
 #
-#environment = "DATASET=BNCI2014_001 DP_PER_BLOCK='0 1' MODELS=spdnet AGGS=projavg SEEDS='42 123 400 800 1200' DP_ALLOCS='equal_sensitivity manual:0.95'"
+#environment = "DATASET=BNCI2014_001 DP_PER_BLOCK='0 1' MODELS=spdnet AGGS=projavg SEEDS=7 DP_ALLOCS='equal_sensitivity' BATCH_LIST=<B> LR_LIST=<LR> LR_SCHEDULES=<SCHED>"
 
 
 # ===========================================================================
-#  STAGE 1 -- full joint baseline, all seeds/aggs/models.  40 runs, ~13 h CPU.
+#  STAGE 6 -- seeds at the winner.  Everything above rests on seed 7.
 # ===========================================================================
-# EEGNet dominates the cost (10 runs x 0.83 h). Needed because the old joint baseline
-# predates the accountant rewrite (mu0 1.1141 vs 1.1203) and -- for EEGNet only -- the
-# dropout fix. It OVERWRITES the existing joint results in place.
-# BACK UP FIRST:   cp -a fl_runs fl_runs.bak.$(date +%F)
+# 1 SE on a difference of two accuracies (n=778) is 2.45 pts. Every gap measured so far
+# is 1-2 SE. Nothing goes in the paper until this runs.
 #
-#environment = "DATASET=BNCI2014_001 DP_PER_BLOCK=0 PHASES=dp DP_EPS_LIST=20.0"
+#environment = "DATASET=BNCI2014_001 DP_PER_BLOCK=0 MODELS=spdnet AGGS=projavg SEEDS='42 123 400 800 1200' BATCH_LIST=<B> LR_LIST=<LR> LR_SCHEDULES=<SCHED>"
 
 
 # ===========================================================================
-#  STAGE 3 -- full sweep.  PRUNE FIRST.
+#  RESULTS SO FAR -- seed 7, projavg, SPDNet, eps=20, ALL at mu0 = 1.1202768
 # ===========================================================================
-# Defaults are 4 allocs x (3 spdnet aggs + 1 eegnet agg) x 10 seeds = 160 runs PER
-# DATASET. Drop whatever the probes killed; two allocations is 80 runs.
-#
-#environment = "DATASET=BNCI2014_001 DP_PER_BLOCK='0 1' DP_ALLOCS='equal_sensitivity equal_snr'"
+# ALLOCATION (per-block), best_test_acc:
+#   w_head  0.50    0.717   0.85    0.95    0.981   | JOINT
+#           0.3650  0.3496  0.3483  0.3470  0.3419  | 0.3869
+#   Monotone decreasing, then a +4.5 pt discontinuity at joint. FALSIFIED.
+# HEAD MAX-NORM, best_test_acc:
+#            off     M=2.0   M=1.0
+#   joint    0.3869  0.3856  0.3650
+#   pblock   0.3650  0.3650  0.3406
+#   gap     +2.18   +2.06   +2.44    <- INVARIANT. Orthogonal. DEAD.
+# Chance on this 4-class task is 0.25. Non-private SPDNet is ~0.65-0.70. Every
+# conclusion above was drawn at 0.38 -- a regime where the model barely functions.
+# Fix the operating point (Stage 4) BEFORE trusting any of it.
 
-
-# Logs named by Condor cluster id so successive submits don't clobber each other.
-# Per-run logs: fl_runs/<ds>/<model>/dp/eps<e>[/pblock][/alloc-*][/mn<M>]/<fc>/<agg>/seed<s>/run.log
 output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/federated/logs/federated_$(Cluster).out
 error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/federated/logs/federated_$(Cluster).err
 log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/federated/logs/federated_$(Cluster).log
 
-# Exactly ONE job; all sequencing happens inside federated.sh.
 queue

@@ -28,33 +28,51 @@
 # LOCAL_EPOCHS=1 also means clip_report's --epoch-budget must equal T.
 #
 # ---------------------------------------------------------------------------
-# PER-BLOCK CLIPPING + NOISE ALLOCATION
+# PER-BLOCK CLIPPING -- FALSIFIED. USE JOINT (DP_PER_BLOCK=0). Read this before
+# re-running any allocation.
 # ---------------------------------------------------------------------------
-# Joint clip (DP_PER_BLOCK=0): ONE constant C over all federated params + ISOTROPIC
-# noise sigma. C is dominated by the block with the largest gradients -- the
-# classifier head -- and since sigma ~ C, the geometric trunk is perturbed at a scale
-# set by the HEAD's sensitivity, not its own.
+# THE THEORY (still correct, and still worth stating in the paper):
+# Per-block clipping releases an anisotropic Gaussian with
+#     mu0 = (2/B) sqrt( sum_g (C_g/sigma_g)^2 ).
+# Writing r_g = C_g/sigma_g, the budget constrains ONLY the radius sum_g r_g^2 = R^2,
+# R = B*mu0/2. So EVERY w on the simplex is admissible at the SAME (eps,delta); the
+# accountant is called at C_eff = 1 and the composed (eps,delta) is unchanged. The
+# allocation w is a FREE design parameter. Verified against accountant.py to 1e-9:
+# every arm below realised mu0 = 1.1202768 and eps = 19.999916.
 #
-# Per-block clip: clip each per-sample gradient BLOCKWISE (C_trunk, C_head) and add
-# ANISOTROPIC noise sigma_g = C_g * s / sqrt(w_g).  The release is an anisotropic
-# Gaussian with mu0 = (2/B) sqrt(sum_g (C_g/sigma_g)^2).  Writing r_g = C_g/sigma_g,
-# the budget constrains ONLY the radius:  sum_g r_g^2 = R^2, R = B*mu0/2.  So every
-# w on the simplex (sum_g w_g = 1) is admissible AT THE SAME (eps,delta), the
-# accountant is called at C_eff = 1, and the composed (eps,delta) is UNCHANGED.
+# THE MEASUREMENT (BNCI2014_001 / SPDNet / projavg / seed7 / eps=20, best_test_acc):
+#     w_head:   0.50     0.717    0.85     0.95     0.981      JOINT
+#               0.3650   0.3496   0.3483   0.3470   0.3419     0.3869
+# Monotone DECREASING in w_head across all five arms (p ~ 0.008 under a random-order
+# null), then a DISCONTINUOUS +4.5 pt jump to joint.
 #
-# => THE NOISE ALLOCATION w IS A FREE DESIGN PARAMETER (DP_ALLOCS below).  It sets
-# each block's per-coordinate SNR, sqrt(w_g/d_g)/s, with d_g the block's EFFECTIVE
-# dimension (the TANGENT dim for the Stiefel trunk: 216, not 352, on BNCI/SPDNet).
-# The old rule sigma_g = C_g*s is the single point w_g = 1/G ('equal_sensitivity'):
-# it splits the sensitivity budget evenly between blocks, which on SPDNet
-# (C_head/C_trunk ~ 7) hands the trunk a 5x SNR gain PAID FOR by a 1.4x head SNR
-# cut -- a losing trade when the head carries the discriminative signal.  Sweep w.
+# w_head = 0.981 = (C_h/C_t)^2 / (1 + (C_h/C_t)^2) is the point where per-block's noise
+# becomes joint's ISOTROPIC noise: sigma_head = 2.3542, sigma_trunk = 2.3511, against
+# joint's 2.3562/2.3562. At that point the ONLY difference from joint is the CLIPPING --
+# and per-block still loses by 4.5 points, its worst result.
 #
-# FULL-FC ONLY. In local-FC the head is not federated, so only ONE block exists,
-# G = 1, w = {all: 1}, and per-block clipping reduces EXACTLY to the joint clip.
+# => THE NOISE SHAPE IS NOT THE MECHANISM. Per-block clipping rescales the head and the
+# trunk blocks of each PER-SAMPLE gradient by DIFFERENT factors, i.e. it ROTATES the
+# gradient; a joint clip rescales uniformly and preserves direction. That bias is present
+# from step 1, at every allocation. It explains the flat sweep, the invariant ~2.2 pt gap
+# under three max-norm settings, and the lower early peak (best_round 40 vs joint's 124).
 #
-# OUTPUT PATHS. Per-block runs get a /pblock tag, and each allocation its own
-# /alloc-* tag, so nothing collides on the fl_results.json skip-check.
+# The head max-norm was also swept (2x3 grid, off/1.0/2.0 x joint/per-block): M=2.0 is a
+# null (-0.13 / +0.00 pts), M=1.0 COSTS ~2.2 pts in BOTH arms, and the joint-over-
+# per-block gap is INVARIANT to it (+2.18 / +2.06 / +2.44). Dead. Ablation only.
+#
+# FULL-FC ONLY in any case: in local-FC the head is not federated, G = 1, and per-block
+# reduces exactly to the joint clip.
+#
+# WHAT ACTUALLY MOVES UTILITY -- see the TUNING AXES block below.
+#     SNR_g = phi(C) * sqrt(w_g) / ( s * sqrt(d_g) ),   s = 2 / (B * mu0)
+# w is worth 1.00x (measured). The head max-norm is worth <1x (measured). The terms that
+# move are s (BATCH SIZE) and d (MODEL SIZE), both inherited unexamined from the
+# NON-PRIVATE sweep.
+#
+# OUTPUT PATHS. Per-block -> /pblock, allocation -> /alloc-*, max-norm -> /mn<M>,
+# tuning -> /tune_h*_b*_lr*[_cosine]. Anything that reaches the MECHANISM must reach the
+# PATH, or is_stale() finds a "current" result and silently SKIPs the new run.
 # ---------------------------------------------------------------------------
 set -uo pipefail
 
@@ -125,17 +143,20 @@ DP_ACCT_H="${DP_ACCT_H:-0.01}"
 #                         SAME code on the SAME node, which is the only way the
 #                         comparison is clean. Joint runs are untagged (.../fullfc/...)
 #                         and per-block runs get /pblock/alloc-*, so they never collide.
+# DEFAULT IS NOW 0 (JOINT). Per-block was falsified -- see the header.
 # shellcheck disable=SC2206
-DP_PER_BLOCK=(${DP_PER_BLOCK:-1})
+DP_PER_BLOCK=(${DP_PER_BLOCK:-0})
 
-# NOISE ALLOCATION sweep (per-block mode only; inert at G=1).  Every entry costs the
-# SAME (eps,delta) -- only the noise SHAPE moves -- so this is a pure utility sweep.
-#   equal_sensitivity : w_g = 1/G   LEGACY (what the collapsed per-block runs used)
-#   equal_snr         : w_g ~ d_g   equal per-coordinate SNR; recommended default
-#   manual:<w_head>   : explicit head weight; w_head -> 1 recovers joint's noise shape
-# Expected ordering on BNCI/SPDNet: equal_sensitivity < joint < equal_snr ~ 0.85.
+# NOISE ALLOCATION (per-block only; inert at G=1). SWEPT AND FALSIFIED -- see header.
+# Kept so the ablation figure can be regenerated, NOT because it is worth exploring.
+#   equal_sensitivity : w_g = 1/G  (the legacy sigma_g = C_g*s rule)
+#   equal_snr         : w_g ~ d_g
+#   manual:<w_head>   : explicit; 0.981 reproduces joint's ISOTROPIC noise exactly
+# The predicted ordering ("equal_sensitivity < joint < equal_snr ~ 0.85") in the previous
+# version of this comment was WRONG. Measured: strictly monotone DECREASING in w_head,
+# and every arm below joint. Do not re-derive an expectation from theory here.
 # shellcheck disable=SC2206
-DP_ALLOCS=(${DP_ALLOCS:-equal_sensitivity equal_snr manual:0.85 manual:0.95})
+DP_ALLOCS=(${DP_ALLOCS:-equal_sensitivity})
 
 # Row-wise max-norm on the SPDNet classifier. A LIST; 'none' = OFF (historical).
 # Applied every optimiser step -> post-processing of an already-private iterate ->
@@ -145,18 +166,20 @@ DP_ALLOCS=(${DP_ALLOCS:-equal_sensitivity equal_snr manual:0.85 manual:0.95})
 # CALIBRATION. head_norm (Frobenius over 4 rows) ends at ~4.05-4.15 in EVERY arm, so
 # the per-row norm is ~2.07. M=2.0 barely binds; M=1.0 halves it.
 #
-# WHAT IT CAN AND CANNOT DO -- read this before believing a result.
-#   head_norm is IDENTICAL in joint (no collapse) and equal_sensitivity (collapse):
-#   1.188 -> 4.148 vs 1.188 -> 4.047, matching at every round, despite sigma_head
-#   differing by 40%. Adam's step is lr*m/sqrt(v), so on a noise-dominated gradient the
-#   walk rate is set by lr and is INDEPENDENT of sigma. The max-norm therefore acts on
-#   the ONE quantity that does NOT discriminate the collapsing arms from the stable
-#   ones. It is NOT predicted to fix the collapse.
-#   It WILL bound the logits, so avg_train_loss can no longer run above ln(4)=1.3863.
-#   That may be COSMETIC. Read best_test_acc, NOT the loss curve.
-#   And it cuts both ways: renorming to radius M truncates the head's RADIAL noise
-#   accumulation, but the ANGULAR diffusion rate on a sphere of radius M scales as
-#   lr*sqrt(d)/M -- a TIGHTER M makes the head's DIRECTION diffuse FASTER. Hence sweep.
+# SWEPT AND DEAD. 2x3 grid {joint, equal_sensitivity} x {off, 1.0, 2.0}, best_test_acc:
+#            off      M=2.0    M=1.0
+#   joint    0.3869   0.3856   0.3650
+#   pblock   0.3650   0.3650   0.3406
+# M=2.0 is a null (it only starts binding around r140, past both peaks). M=1.0 COSTS
+# ~2.2 pts in BOTH arms. The joint-over-per-block gap is INVARIANT (+2.18/+2.06/+2.44),
+# so the max-norm is ORTHOGONAL to the per-block deficit.
+# Mechanism of the cost: dL/dx = W_cls^T (p - y), so the entire error signal entering the
+# SPD trunk is PROPORTIONAL to ||W_cls||. Capping it at M=1.0 halves the trunk's signal,
+# while sigma_trunk was calibrated ONCE at init and never updated -> SNR_trunk silently
+# degrades ~2x over the run. Adam cannot rescue that: it is scale-free, so it cancels a
+# uniform shrink of the gradient but NOT a shrink of the signal-to-noise ratio.
+# NB the loss curve DOES improve under any max-norm (bounding the head bounds the logits,
+# so train loss cannot exceed ln(4)=1.3863). That is COSMETIC. Read best_test_acc.
 # shellcheck disable=SC2206
 SPDNET_HEAD_MAXNORM=(${SPDNET_HEAD_MAXNORM:-none})
 
@@ -168,10 +191,60 @@ SPDNET_HEAD_MAXNORM=(${SPDNET_HEAD_MAXNORM:-none})
 # A no-op for SPDNet (spdnet_dropout=0.0).
 DP_DROPOUT="${DP_DROPOUT:-1}"
 
-# BATCH SIZE: the DP runs use the batch tuned on the NON-private sweep
-# (lookup_hparams). Deliberate: a DP-specific batch would confound the DP-vs-nonDP
-# gap with a batch-size change, and would force re-running the non-private FL
-# baseline at the new B.
+# BATCH SIZE: the old comment here said keeping the non-private B was "deliberate", to
+# avoid confounding the DP-vs-nonDP gap. That reasoning is backwards. B is the single
+# largest lever on private utility (s = 2/(B*mu0)), it is COMPUTE-NEUTRAL, and refusing
+# to tune it does not make the comparison cleaner -- it just makes the private model
+# worse. B is a hyperparameter OF THE PRIVATE ALGORITHM. Tune it under DP (BATCH_LIST),
+# leave the non-private baseline at its own best B, and report "DP at its best config vs
+# non-DP at its best config" -- which is what the DP literature does and what the paper
+# should say explicitly.
+
+# --- UTILITY TUNING AXES (all FREE in the DP budget) ------------------------
+# The SNR the model actually trains on is
+#     SNR_g = phi(C) * sqrt(w_g) / ( s * sqrt(d_g) ),   s = 2 / (B * mu0)
+# The allocation w was swept and is WORTH NOTHING (four arms within 1.05 SE). The
+# head max-norm was swept and is HARMFUL. The terms that actually move are s (batch
+# size) and d (model size) -- and both are plain hyperparameters that were inherited
+# from the NON-PRIVATE sweep and never re-tuned for DP.
+#
+#   HIDDEN 16 -> 10 : d = 764 -> 389  (trunk 216->165, head 548->224) -> 1.40x SNR
+#   BATCH  24 -> 192: s = 0.0744 -> 0.0182                            -> 1.46x
+#                     and it is COMPUTE-NEUTRAL: total per-sample backward passes
+#                     = n_steps * B = T*tau*B ~ T*m_max, independent of B. tau falls
+#                     55 -> 7, so there are 8x fewer steps of 8x the size.
+#   Combined ~2.05x. Verified against accountant.py: realized_eps stays 20.000.
+#
+# CAUTION -- BATCH AND LR MUST BE SWEPT TOGETHER. At B=192 there are 1078 optimiser
+# steps, not 8470. Adam has to cover the same distance in 8x fewer steps, so the base
+# lr must RISE. A large-batch run at the small-batch lr will underperform and you will
+# wrongly conclude that B did not help.
+#
+# DO NOT lower T: sqrt(n)*SNR (the drift/diffusion ratio that decides whether the model
+# learns at all) FALLS to 0.76x at T=50. Fewer steps raise the per-step SNR but you no
+# longer travel far enough. Keep T at lookup_rounds.
+# shellcheck disable=SC2206
+HIDDEN_LIST=(${HIDDEN_LIST:-})        # empty -> lookup_hparams default (spdnet only)
+# shellcheck disable=SC2206
+BATCH_LIST=(${BATCH_LIST:-})          # empty -> lookup_hparams default
+# shellcheck disable=SC2206
+LR_LIST=(${LR_LIST:-})                # empty -> lookup_hparams default
+
+# LR SCHEDULE. Already implemented (server.compute_round_lr) and CLI-exposed; every run
+# so far used 'none' (current_lr pinned at 3e-3 for all 154 rounds).
+#   none   : constant (what you have been running)
+#   cosine : lr_min + (lr - lr_min) * 0.5 * (1 + cos(pi * t/T))
+#   step   : lr * 0.3 from round 0.7T
+# WHY IT SHOULD HELP: Adam's diffusion is lr*sqrt(n*d) and is INDEPENDENT of sigma --
+# that is why head_norm was identical in every arm, and why ||W||^2 grew linearly in t
+# (R^2 = 0.998, the signature of a random walk). So in the late, noise-dominated phase
+# lr ALONE sets how fast the iterate wanders off what it learned. Decay kills that
+# without touching the early drift. Free in the budget (post-processing).
+# It also makes the experiments consistent with the paper's own O(1/sqrt(T)) theorem:
+# constant-step SGD does not converge, it converges to a noise ball of radius ~ lr.
+# shellcheck disable=SC2206
+LR_SCHEDULES=(${LR_SCHEDULES:-none})
+LR_MIN="${LR_MIN:-1e-4}"
 
 # shellcheck disable=SC2206
 MODELS=(${MODELS:-spdnet eegnet})      # sequential, in this order
@@ -306,10 +379,20 @@ for _pb in "${DP_PER_BLOCK[@]}"; do
   fi
 done
 echo "== SPDNet classifier max-norm: ${SPDNET_HEAD_MAXNORM[*]}   ('none' = OFF, untagged)"
-echo "   Free in the DP budget (post-processing). Each value -> its own /mn<val> tag."
-echo "   NOTE it also changes NON-DP SPDNet runs (client.py:341 calls apply_constraints)."
-echo "   Judge it on best_test_acc, NOT on the loss curve: bounding the head bounds the"
-echo "   logits, so train loss cannot exceed ln(4) even if nothing has actually improved."
+[ "${SPDNET_HEAD_MAXNORM[*]}" != "none" ] && \
+  echo "   WARNING: swept and DEAD (M=1.0 costs ~2.2 pts in BOTH arms). Ablation only."
+echo "== TUNING AXES (all FREE in the budget; mu0 and realized_eps are UNCHANGED)"
+echo "   hidden : ${HIDDEN_LIST[*]:-<lookup default>}   (d=764 at h=16 -> 389 at h=10; SNR ~ 1/sqrt(d))"
+echo "   batch  : ${BATCH_LIST[*]:-<lookup default>}   (s = 2/(B*mu0); COMPUTE-NEUTRAL: n_steps*B ~ T*m_max)"
+echo "   lr     : ${LR_LIST[*]:-<lookup default>}"
+echo "   sched  : ${LR_SCHEDULES[*]}  (lr_min=${LR_MIN})"
+if [ "${#BATCH_LIST[@]}" -gt 0 ] && [ "${#LR_LIST[@]}" -eq 0 ]; then
+  echo "   !! BATCH_LIST is set but LR_LIST is NOT. At B=192 there are 1078 optimiser"
+  echo "   !! steps, not 8470 -- Adam must cover the same distance in 8x fewer steps, so"
+  echo "   !! the base lr must RISE. A large-batch run at the small-batch lr will look"
+  echo "   !! like a failure of large batches when it is a failure of the step size."
+  echo "   !! SWEEP B AND LR TOGETHER."
+fi
 
 overall_rc=0
 FAILED=()
@@ -382,6 +465,33 @@ for MODEL in "${MODELS[@]}"; do
           esac
         fi
 
+      # TUNING loop: hidden_dim x batch x lr x lr_schedule. Every one of these reaches
+      # the MECHANISM (d, s, and the optimiser), so every one MUST reach the path -- the
+      # rule that the max-norm bug taught us. Empty list -> lookup_hparams default,
+      # untagged, so all existing results keep their paths and are SKIPped.
+      if [ "${#HIDDEN_LIST[@]}" -gt 0 ] && [ "$MODEL" = "spdnet" ]; then
+        H_VALUES=("${HIDDEN_LIST[@]}")
+      else
+        H_VALUES=("__default__")
+      fi
+      if [ "${#BATCH_LIST[@]}" -gt 0 ]; then B_VALUES=("${BATCH_LIST[@]}"); else B_VALUES=("__default__"); fi
+      if [ "${#LR_LIST[@]}"    -gt 0 ]; then L_VALUES=("${LR_LIST[@]}");    else L_VALUES=("__default__"); fi
+
+      for HID in "${H_VALUES[@]}"; do
+      for BAT in "${B_VALUES[@]}"; do
+      for LRV in "${L_VALUES[@]}"; do
+      for SCH in "${LR_SCHEDULES[@]}"; do
+        TUNE_TAG=""; USE_HIDDEN="$HIDDEN"; USE_BATCH="$BATCH"; USE_LR="$LR"
+        SCHED_ARGS=()
+        [ "$HID" != "__default__" ] && { USE_HIDDEN="$HID"; TUNE_TAG="${TUNE_TAG}_h${HID}"; }
+        [ "$BAT" != "__default__" ] && { USE_BATCH="$BAT"; TUNE_TAG="${TUNE_TAG}_b${BAT}"; }
+        [ "$LRV" != "__default__" ] && { USE_LR="$LRV";   TUNE_TAG="${TUNE_TAG}_lr${LRV}"; }
+        if [ "$SCH" != "none" ]; then
+          SCHED_ARGS=(--lr-schedule "$SCH" --lr-min "$LR_MIN")
+          TUNE_TAG="${TUNE_TAG}_${SCH}"
+        fi
+        [ -n "$TUNE_TAG" ] && TUNE_TAG="/tune${TUNE_TAG}"
+
       # MAX-NORM loop. Changes the MECHANISM (client.py:341 and dp_local_step both call
       # apply_constraints() after every step), so it MUST tag the output path: otherwise
       # a maxnorm-on run lands in the maxnorm-off directory and is_stale() sees a
@@ -405,10 +515,10 @@ for MODEL in "${MODELS[@]}"; do
 
         for AGG in $(aggs_for "$MODEL"); do
           for SEED in "${SEEDS[@]}"; do
-            OUT="$RESULTS_ROOT/${DATASET}/${MODEL}/${PHASE}${EPS_TAG}${CLIP_TAG}${ALLOC_TAG}${MN_TAG}/${FC}/${AGG}/seed${SEED}"
+            OUT="$RESULTS_ROOT/${DATASET}/${MODEL}/${PHASE}${EPS_TAG}${CLIP_TAG}${ALLOC_TAG}${MN_TAG}${TUNE_TAG}/${FC}/${AGG}/seed${SEED}"
             mkdir -p "$OUT"
             RESULT="$OUT/fl_results.json"
-            ID="${MODEL}/${PHASE}${EPS_TAG}${CLIP_TAG}${ALLOC_TAG}${MN_TAG}/${FC}/${AGG} seed=${SEED}"
+            ID="${MODEL}/${PHASE}${EPS_TAG}${CLIP_TAG}${ALLOC_TAG}${MN_TAG}${TUNE_TAG}/${FC}/${AGG} seed=${SEED}"
 
             if [ -z "${FORCE:-}" ] && [ -f "$RESULT" ] && ! is_stale "$RESULT"; then
               echo "-- ${ID} SKIP (found current results; FORCE=1 to rerun): $(date -Is) --"
@@ -420,9 +530,10 @@ for MODEL in "${MODELS[@]}"; do
 
             echo "-- ${ID} start: $(date -Is) -> $OUT/run.log --"
 
-            MODEL_ARGS=(--model "$MODEL" --batch-size "$BATCH" --learning-rate "$LR")
-            [ "$MODEL" = "spdnet" ] && MODEL_ARGS+=(--hidden-dim "$HIDDEN" --epsilon "$EPS")
+            MODEL_ARGS=(--model "$MODEL" --batch-size "$USE_BATCH" --learning-rate "$USE_LR")
+            [ "$MODEL" = "spdnet" ] && MODEL_ARGS+=(--hidden-dim "$USE_HIDDEN" --epsilon "$EPS")
             [ "${#MN_ARGS[@]}" -gt 0 ] && MODEL_ARGS+=("${MN_ARGS[@]}")
+            [ "${#SCHED_ARGS[@]}" -gt 0 ] && MODEL_ARGS+=("${SCHED_ARGS[@]}")
 
             python experiments/run_federated_experiment.py \
               --dataset "$DATASET" --task "$TASK" \
@@ -441,6 +552,7 @@ for MODEL in "${MODELS[@]}"; do
         done
       done
       done      # MN (head max-norm)
+      done; done; done; done   # SCH / LRV / BAT / HID  (tuning axes)
       done
     done      # PB (clipping mode)
     done
