@@ -397,7 +397,6 @@ def _build_arg_parser():
                    help="SPDNet BiMap output dim (<= n_channels). Default: n_channels//2.")
     p.add_argument("--epsilon", type=float, default=1e-4, help="SPDNet ReEig floor.")
     p.add_argument("--use-batch-norm", action="store_true", help="SPDNet SPD BatchNorm.")
-    p.add_argument("--dropout", type=float, default=0.0)
     tn = p.add_mutually_exclusive_group()
     tn.add_argument("--trace-normalize", dest="trace_normalize", action="store_true")
     tn.add_argument("--no-trace-normalize", dest="trace_normalize", action="store_false")
@@ -456,7 +455,7 @@ def main():
         cov_regularization=args.cov_regularization,
         model_type=args.model, spdnet_hidden_dim=args.hidden_dim,
         spdnet_use_batch_norm=args.use_batch_norm, spdnet_epsilon=args.epsilon,
-        spdnet_dropout=args.dropout, spdnet_trace_normalize=args.trace_normalize,
+        spdnet_trace_normalize=args.trace_normalize,
         batch_size=args.batch_size, epochs=args.epochs, learning_rate=args.learning_rate,
         weight_decay=args.weight_decay, early_stopping_patience=args.early_stopping_patience,
         val_size=args.val_size, test_size=args.test_size, resample=args.resample,

@@ -2,31 +2,36 @@
 """
 Federated aggregation for SPDNet (Stiefel BiMap weights) and EEGNet.
 
-Three strategies, selected by ``config.fl_aggregation``:
+Four rules, selected by config.fl_aggregation.  Writing w_i for the (normalised)
+client weights, W_i for the client BiMap weights and W_t for the current global one:
 
-  * fedavg  : extrinsic (Euclidean) average of every parameter, with NO
-              Stiefel projection.  For SPDNet this leaves the averaged BiMap
-              weight OFF the manifold (the average of column-orthonormal
-              matrices is not orthonormal) — this is the intended naive
-              baseline.  For EEGNet it is plain FedAvg.
-  * projavg : W_{t+1} = uf( (1/k) sum_i W_i )                     [RFedProj]
-  * rlavg   : W_{t+1} = uf( W_t + (1/k) sum_i P_{W_t}(W_i - W_t) ) [RFedRL]
+    fedavg    sum_i w_i W_i                                  NO projection
+    projavg   uf( sum_i w_i W_i )                            [RFedProj]
+    rlavg     uf( W_t + sum_i w_i P_{W_t}(W_i - W_t) )       [RFedRL]
+    retavg    R_{W_t}( sum_i w_i R_{W_t}^{-1}(W_i) )         [PriRFed, comparison]
 
-Only ``projavg`` and ``rlavg`` re-impose the Stiefel constraint; ``fedavg``
-does not.  Non-Stiefel weights (classifier, conv, …) are always averaged in
-Euclidean space.
+Only the last three re-impose the Stiefel constraint.  `fedavg` deliberately does
+not: the extrinsic mean of column-orthonormal matrices is not orthonormal, so for
+SPDNet the aggregated BiMap weight is left OFF the manifold.  That is the intended
+naive baseline, not a bug.  (The clients re-project it after their first optimiser
+step, since the BiMap weight is unparametrized and SPDNet.project_stiefel() runs after
+every step.)  For EEGNet, whose parameters are all Euclidean, fedavg is plain FedAvg
+and the three Riemannian rules coincide with it.
 
-BatchNorm parameters and buffers are NEVER aggregated — they are kept strictly
-local to each client (FedBN).  Clients protect their own BN state on receive /
-evaluate (see federated/client.py), and the server simply omits BN keys from
-the aggregated state dict, so its global BN is never broadcast.
+Non-Stiefel parameters (classifier, conv, ...) are averaged in Euclidean space under
+every rule.
 
-Convention (verified against yetanotherspdnet): a BiMap weight is a TALL matrix
-``W`` of shape ``(n_in, n_out)`` with ``n_in >= n_out`` and ``W^T W = I``; the
-layer computes ``Sigma -> W^T Sigma W``.  All Stiefel geometry lives in
-geometry/stiefel.py.
+BATCHNORM IS NEVER AGGREGATED.  It is kept strictly local to each client (FedBN):
+clients protect their own BN state on receive and on evaluate (federated/client.py),
+and the server omits BN keys from the aggregated dict entirely, so its own BN state --
+which is frozen at initialisation and never valid -- is never broadcast.
 
-References: McMahan et al. (2017); Absil et al. (2008); Li et al. (FedBN, 2021).
+CONVENTION (matching yetanotherspdnet and geometry/stiefel.py): a BiMap weight is a
+TALL matrix W of shape (n_in, n_out) with n_in >= n_out and W^T W = I; the layer
+computes Sigma -> W^T Sigma W.  All the Stiefel geometry lives in geometry/stiefel.py.
+
+References: McMahan et al. (2017); Absil et al. (2008); Li et al. (FedBN, 2021);
+Huang et al. (PriRFed, 2026).
 """
 
 from __future__ import annotations
@@ -38,12 +43,15 @@ import torch
 import torch.nn as nn
 
 from geometry.stiefel import (
-    polar_projection, lifting, retraction, inverse_polar_retraction,
+    inverse_polar_retraction, lifting, polar_projection, retraction,
 )
 
 __all__ = [
+    # re-exported so callers need only one import
     "polar_projection", "lifting", "retraction", "inverse_polar_retraction",
+    # aggregation rules
     "fedavg_aggregate", "projavg_aggregate", "rlavg_aggregate", "retavg_aggregate",
+    # key / matrix identification
     "identify_stiefel_keys", "identify_batchnorm_keys",
     "extract_stiefel_matrices_from_model", "extract_stiefel_matrices_from_models",
 ]
@@ -53,25 +61,32 @@ __all__ = [
 #  Key / matrix identification
 # --------------------------------------------------------------------------- #
 def identify_stiefel_keys(state_dict: Dict[str, torch.Tensor]) -> set:
-    """State-dict keys that are BiMap Stiefel weights ('...bimap.weight')."""
+    """State-dict keys holding a BiMap Stiefel weight ('...bimap.weight')."""
     return {k for k in state_dict
             if "bimap" in k.lower() and k.endswith(".weight")}
 
 
 def identify_batchnorm_keys(state_dict: Dict[str, torch.Tensor]) -> set:
-    """BatchNorm params + buffers, to be EXCLUDED from aggregation (FedBN).
+    """BatchNorm parameters and buffers, to be EXCLUDED from aggregation (FedBN).
 
-    Catches keys whose module is a BatchNorm layer (name contains 'batchnorm' /
-    'batch_norm' / '.bn'), plus any weight/bias/running_*/num_batches_tracked
-    whose sibling carries running_mean / running_var (the structural signature
-    of a normalization layer).  SPDNet BiMap and classifier weights have no such
-    sibling and are therefore never matched.
+    Two tests, because only the state dict is available here (federated/param_groups.py
+    does the same job by module type, which is what the client uses):
+
+      * the key's module name looks like a normalisation layer ('batchnorm',
+        'batch_norm', '.bn'), or
+      * the key is a weight/bias/running_*/num_batches_tracked whose SIBLING keys
+        include running_mean or running_var -- the structural signature of a
+        normalisation layer.
+
+    SPDNet's BiMap weight and the classifier have no such sibling, so they are never
+    matched.  This also keeps the integer `num_batches_tracked` buffer out of the
+    weighted average, where it has no meaning.
     """
     bn_keys = set()
     suffixes = ("running_mean", "running_var", "num_batches_tracked", "weight", "bias")
     for key in state_dict:
-        kl = key.lower()
-        if "batchnorm" in kl or "batch_norm" in kl or ".bn" in kl:
+        lowered = key.lower()
+        if "batchnorm" in lowered or "batch_norm" in lowered or ".bn" in lowered:
             bn_keys.add(key)
         elif any(key.endswith(f".{s}") for s in suffixes):
             base = key.rsplit(".", 1)[0]
@@ -81,7 +96,7 @@ def identify_batchnorm_keys(state_dict: Dict[str, torch.Tensor]) -> set:
 
 
 def extract_stiefel_matrices_from_model(model: nn.Module) -> Dict[str, torch.Tensor]:
-    """Read the BiMap weights, keyed by '<module>.weight' (matches state_dict)."""
+    """Read the BiMap weights off a model, keyed as in the state dict."""
     out: Dict[str, torch.Tensor] = {}
     for name, module in model.named_modules():
         if "BiMap" in type(module).__name__:
@@ -98,6 +113,7 @@ def extract_stiefel_matrices_from_models(models: List[nn.Module]) -> List[Dict[s
 #  Helpers
 # --------------------------------------------------------------------------- #
 def _normalize_weights(weights: Optional[List[float]], n: int) -> List[float]:
+    """Client weights summing to 1; uniform when none are given (or they sum to 0)."""
     if n == 0:
         raise ValueError("No client updates to aggregate")
     if weights is None:
@@ -108,19 +124,21 @@ def _normalize_weights(weights: Optional[List[float]], n: int) -> List[float]:
     return [w / total for w in weights]
 
 
-def safe_weighted_average(tensors: List[torch.Tensor], weights: List[float]) -> torch.Tensor:
+def _weighted_average(tensors: List[torch.Tensor], weights: List[float]) -> torch.Tensor:
     result = tensors[0].clone() * weights[0]
     for t, w in zip(tensors[1:], weights[1:]):
         result = result + t.clone() * w
     return result
 
 
-def _deep_copy_state_dict(sd: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
-    return OrderedDict((k, v.clone()) for k, v in sd.items())
+def _euclidean_keys(state_dict: Dict[str, torch.Tensor], bn_keys: set,
+                    stiefel_keys: set) -> List[str]:
+    """Keys averaged in Euclidean space, in a deterministic order."""
+    return [k for k in state_dict if k not in bn_keys and k not in stiefel_keys]
 
 
 # --------------------------------------------------------------------------- #
-#  fedavg — extrinsic Euclidean average, NO Stiefel projection (BN excluded)
+#  fedavg -- extrinsic Euclidean average, NO Stiefel projection
 # --------------------------------------------------------------------------- #
 def fedavg_aggregate(
     client_state_dicts: List[Dict[str, torch.Tensor]],
@@ -128,54 +146,52 @@ def fedavg_aggregate(
 ) -> Dict[str, torch.Tensor]:
     """Weighted Euclidean average of every non-BatchNorm parameter.
 
-    Stiefel (BiMap) weights are averaged like any other tensor and are NOT
-    re-projected, so the aggregated weight is the extrinsic mean and generally
-    lies off the Stiefel manifold (the intended naive baseline for SPDNet).
-    BatchNorm parameters/buffers are excluded (kept local — FedBN).
+    Stiefel (BiMap) weights are averaged like any other tensor and are NOT re-projected,
+    so for SPDNet the result is the extrinsic mean and generally lies off the manifold --
+    the naive baseline.  For EEGNet this is plain FedAvg.
     """
     n = len(client_state_dicts)
     weights = _normalize_weights(weights, n)
-    sds = [_deep_copy_state_dict(sd) for sd in client_state_dicts]
-    bn_keys = identify_batchnorm_keys(sds[0])
+    bn_keys = identify_batchnorm_keys(client_state_dicts[0])
 
     agg = OrderedDict()
-    for name in sds[0]:
+    for name in client_state_dicts[0]:
         if name in bn_keys:
             continue
-        agg[name] = safe_weighted_average([sd[name] for sd in sds], weights)
+        agg[name] = _weighted_average([sd[name] for sd in client_state_dicts], weights)
     return agg
 
 
 # --------------------------------------------------------------------------- #
-#  projavg (RFedProj) — uf of the extrinsic average of Stiefel weights
+#  projavg (RFedProj) -- uf of the extrinsic average
 # --------------------------------------------------------------------------- #
 def projavg_aggregate(
     client_stiefel_matrices: List[Dict[str, torch.Tensor]],
     client_state_dicts: List[Dict[str, torch.Tensor]],
     weights: Optional[List[float]] = None,
 ) -> Dict[str, torch.Tensor]:
-    """W_{t+1} = uf( sum_i w_i W_i ) for Stiefel keys; Euclidean average for the
-    rest.  BatchNorm keys excluded (FedBN)."""
+    """W_{t+1} = uf( sum_i w_i W_i ) on the Stiefel keys; Euclidean average elsewhere.
+
+    Needs no base point: the polar factor of the extrinsic average is well defined
+    wherever that average has full column rank, which holds unless the clients'
+    subspaces are pathologically opposed.
+    """
     n = len(client_stiefel_matrices)
     weights = _normalize_weights(weights, n)
     stiefel_keys = set(client_stiefel_matrices[0]) if client_stiefel_matrices else set()
     bn_keys = identify_batchnorm_keys(client_state_dicts[0])
 
     agg = OrderedDict()
-    for name in stiefel_keys:
-        avg = safe_weighted_average(
-            [client_stiefel_matrices[i][name] for i in range(n)], weights)
+    for name in sorted(stiefel_keys):
+        avg = _weighted_average([m[name] for m in client_stiefel_matrices], weights)
         agg[name] = polar_projection(avg)
-    for name in client_state_dicts[0]:
-        if name in bn_keys or name in stiefel_keys:
-            continue
-        agg[name] = safe_weighted_average(
-            [client_state_dicts[i][name] for i in range(n)], weights)
+    for name in _euclidean_keys(client_state_dicts[0], bn_keys, stiefel_keys):
+        agg[name] = _weighted_average([sd[name] for sd in client_state_dicts], weights)
     return agg
 
 
 # --------------------------------------------------------------------------- #
-#  rlavg (RFedRL) — retraction at W_t of the averaged tangent (lifting)
+#  rlavg (RFedRL) -- retraction of the averaged first-order liftings
 # --------------------------------------------------------------------------- #
 def rlavg_aggregate(
     client_stiefel_matrices: List[Dict[str, torch.Tensor]],
@@ -183,55 +199,12 @@ def rlavg_aggregate(
     global_model: nn.Module,
     weights: Optional[List[float]] = None,
 ) -> Dict[str, torch.Tensor]:
-    """W_{t+1} = uf( W_t + sum_i w_i P_{W_t}(W_i - W_t) ) for Stiefel keys;
-    Euclidean average for the rest.  W_t is the current global BiMap weight.
-    BatchNorm keys excluded (FedBN)."""
-    n = len(client_stiefel_matrices)
-    weights = _normalize_weights(weights, n)
-    global_stiefel = extract_stiefel_matrices_from_model(global_model)
-    stiefel_keys = set(global_stiefel)
-    bn_keys = identify_batchnorm_keys(client_state_dicts[0])
+    """W_{t+1} = uf( W_t + sum_i w_i P_{W_t}(W_i - W_t) ); Euclidean average elsewhere.
 
-    agg = OrderedDict()
-    for name in stiefel_keys:
-        base = global_stiefel[name].clone()
-        tangent = torch.zeros_like(base)
-        for i, w in enumerate(weights):
-            tangent = tangent + w * lifting(base, client_stiefel_matrices[i][name].clone())
-        agg[name] = retraction(base, tangent)
-    for name in client_state_dicts[0]:
-        if name in bn_keys or name in stiefel_keys:
-            continue
-        agg[name] = safe_weighted_average(
-            [client_state_dicts[i][name] for i in range(n)], weights)
-    return agg
-
-
-# --------------------------------------------------------------------------- #
-#  retavg (PriRFed, Huang et al. 2026 Eq. 8) — retraction of the averaged
-#  INVERSE-retractions of the uploaded local iterates.  COMPARISON BASELINE.
-# --------------------------------------------------------------------------- #
-def retavg_aggregate(
-    client_stiefel_matrices: List[Dict[str, torch.Tensor]],
-    client_state_dicts: List[Dict[str, torch.Tensor]],
-    global_model: nn.Module,
-    weights: Optional[List[float]] = None,
-) -> Dict[str, torch.Tensor]:
-    """W_{t+1} = R_{W_t}( sum_i w_i R_{W_t}^{-1}(W_i) )  for Stiefel keys;
-    Euclidean average for the rest.  W_t is the current global BiMap weight.
-    BatchNorm keys excluded (FedBN).
-
-    This is PriRFed's RetAvg aggregation (their Eq. 8), the inverse-retraction
-    counterpart of RLAvg's first-order lifting.  RLAvg lifts displacements by the
-    orthogonal projector P_{W_t}(W_i - W_t); RetAvg lifts them by the EXACT inverse
-    polar retraction R_{W_t}^{-1}(W_i), then retracts the average back.  It is kept
-    SELECTABLE alongside fedavg/projavg/rlavg purely as a baseline; the projection-
-    only paths are unaffected.
-
-    Cost vs the projection rules (per round, k clients, BiMap dim p): RetAvg solves
-    k continuous Lyapunov equations (one per client per Stiefel key, O(p^3) each)
-    for the inverse retractions, versus k cheap tangent projections for RLAvg and a
-    single sum for ProjAvg, plus one shared final polar factor (uf) for all three.
+    Each client displacement is lifted to the tangent space at the current global point
+    by the orthogonal projector P_{W_t}, averaged there, and retracted back.  W_t is
+    read off the global model, so this rule -- unlike projavg -- depends on the base
+    point.
     """
     n = len(client_stiefel_matrices)
     weights = _normalize_weights(weights, n)
@@ -240,16 +213,53 @@ def retavg_aggregate(
     bn_keys = identify_batchnorm_keys(client_state_dicts[0])
 
     agg = OrderedDict()
-    for name in stiefel_keys:
+    for name in sorted(stiefel_keys):
         base = global_stiefel[name].clone()
         tangent = torch.zeros_like(base)
-        for i, w in enumerate(weights):
-            tangent = tangent + w * inverse_polar_retraction(
-                base, client_stiefel_matrices[i][name].clone())
+        for w, matrices in zip(weights, client_stiefel_matrices):
+            tangent = tangent + w * lifting(base, matrices[name].clone())
         agg[name] = retraction(base, tangent)
-    for name in client_state_dicts[0]:
-        if name in bn_keys or name in stiefel_keys:
-            continue
-        agg[name] = safe_weighted_average(
-            [client_state_dicts[i][name] for i in range(n)], weights)
+    for name in _euclidean_keys(client_state_dicts[0], bn_keys, stiefel_keys):
+        agg[name] = _weighted_average([sd[name] for sd in client_state_dicts], weights)
+    return agg
+
+
+# --------------------------------------------------------------------------- #
+#  retavg (PriRFed, Huang et al. 2026, Eq. 8) -- COMPARISON BASELINE
+# --------------------------------------------------------------------------- #
+def retavg_aggregate(
+    client_stiefel_matrices: List[Dict[str, torch.Tensor]],
+    client_state_dicts: List[Dict[str, torch.Tensor]],
+    global_model: nn.Module,
+    weights: Optional[List[float]] = None,
+) -> Dict[str, torch.Tensor]:
+    """W_{t+1} = R_{W_t}( sum_i w_i R_{W_t}^{-1}(W_i) ); Euclidean average elsewhere.
+
+    The inverse-retraction counterpart of rlavg: where rlavg lifts a displacement by the
+    orthogonal projector P_{W_t}(W_i - W_t) -- a FIRST-ORDER approximation -- retavg
+    lifts it by the EXACT inverse polar retraction R_{W_t}^{-1}(W_i), then retracts the
+    average back.
+
+    Cost.  Per round, per Stiefel key, per client, the inverse retraction solves a
+    continuous Lyapunov equation (O(p^3) in the BiMap output dimension p), against a
+    single cheap tangent projection for rlavg and a single sum for projavg; all three
+    then share one polar factor.  That gap is what `agg_seconds` in the round history
+    measures.  Kept purely as a baseline; the projection-only rules are unaffected.
+    """
+    n = len(client_stiefel_matrices)
+    weights = _normalize_weights(weights, n)
+    global_stiefel = extract_stiefel_matrices_from_model(global_model)
+    stiefel_keys = set(global_stiefel)
+    bn_keys = identify_batchnorm_keys(client_state_dicts[0])
+
+    agg = OrderedDict()
+    for name in sorted(stiefel_keys):
+        base = global_stiefel[name].clone()
+        tangent = torch.zeros_like(base)
+        for w, matrices in zip(weights, client_stiefel_matrices):
+            tangent = tangent + w * inverse_polar_retraction(
+                base, matrices[name].clone())
+        agg[name] = retraction(base, tangent)
+    for name in _euclidean_keys(client_state_dicts[0], bn_keys, stiefel_keys):
+        agg[name] = _weighted_average([sd[name] for sd in client_state_dicts], weights)
     return agg

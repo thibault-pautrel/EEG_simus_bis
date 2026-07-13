@@ -1,37 +1,35 @@
 # file: federated/privacy/accountant.py
 """
-Certified f-DP / GDP accountant for DP-RFedProj (record-level, SUBSTITUTION
-adjacency, minibatch sampling WITHOUT replacement).
+Certified f-DP / GDP accountant for DP-RFedProj.
 
-Computes the budget of Theorem (gdp-subsampled):
+Record-level guarantee, SUBSTITUTION adjacency, minibatch subsampling WITHOUT
+replacement.  Computes the budget of Theorem (gdp-subsampled):
 
-    transcript V_T is  C_q(G_{mu0})^{otimes (T*tau)} - DP,
+    the transcript V_T is  C_q(G_{mu0})^{otimes (T*tau)} - DP,
 
-    mu0 = 2C / (B * sigma)          per-step GDP (noise on the AVERAGED grad)
+    mu0 = 2C / (B * sigma)          per-step GDP (the noise is on the AVERAGED gradient)
     q   = B / m_star                record-level subsampling rate, WOR
-    C_q(f) = min{ f_q, f_q^{-1} }**,  f_q = q*f + (1-q)*G_0   (Dong et al. 2022)
+    C_q(f) = min{ f_q, f_q^{-1} }**,   f_q = q*f + (1-q)*G_0    (Dong et al., 2022)
 
-and converts to (eps, delta) by the f-DP duality delta(eps) = 1 + f*(-e^eps).
+and converts it to (eps, delta) by the f-DP duality delta(eps) = 1 + f*(-e^eps).
+
+The budget depends ONLY on (C, B, m_star, sigma, T, tau).  It never sees the geometry,
+the aggregation rule, or the optimiser -- those are post-processing.  Torch-free
+(numpy / scipy only).
 
 =============================================================================
-WHAT CHANGED (and why the bound is now genuinely certified)
+WHY THE REPORTED eps IS A CERTIFIED UPPER BOUND, NOT AN ESTIMATE
 =============================================================================
-The previous implementation evaluated the per-step profile by (i) sampling
-C_q(G_mu0) on a finite alpha-grid, (ii) taking a lower convex hull, and (iii)
-Richardson-extrapolating two grid resolutions to "make it an upper bound".  Steps
-(i)-(ii) are OPTIMISTIC (the lower convex hull of sampled points lies ABOVE the
-true greatest convex minorant, since it satisfies fewer constraints), and (iii)
-is an extrapolation, not a bound.  All three are now GONE.
+THE PER-STEP PROFILE IS CLOSED FORM.  No alpha-grid, no convex hull, no
+extrapolation.  Two observations remove all three.
 
-Two observations remove them entirely.
-
-(1) THE CONVEX MINORANT IS IRRELEVANT.  delta is obtained from the convex
-    conjugate, and h** has the SAME conjugate as h.  So with
-    h := min{f_q, f_q^{-1}} we may skip ** altogether:
+(1) The convex minorant is irrelevant.  delta comes from the convex conjugate, and
+    h** has the SAME conjugate as h.  So with h := min{f_q, f_q^{-1}} we may skip **
+    altogether:
 
         delta(eps) = 1 - inf_{alpha in [0,1]} ( x*alpha + h(alpha) ),   x = e^eps.
 
-(2) BOTH CONJUGATE BRANCHES ARE CLOSED FORM.  Define
+(2) Both conjugate branches are closed form.  Define
 
         m(c) := inf_{alpha in [0,1]} ( c*alpha + f_q(alpha) ).
 
@@ -40,51 +38,40 @@ Two observations remove them entirely.
 
         delta(eps) = 1 - min{ m(x),  x * m(1/x) },       x = e^eps.        (*)
 
-    And m(c) itself is closed form.  With G_mu(alpha) = Phi(Phi^{-1}(1-alpha)-mu),
+    And m(c) is itself closed form.  With G_mu(alpha) = Phi(Phi^{-1}(1-alpha) - mu),
 
-        G_mu'(alpha) = -exp( mu * Phi^{-1}(1-alpha) - mu^2/2 ),
-        f_q'(alpha)  = -q*exp( mu0*Phi^{-1}(1-alpha) - mu0^2/2 ) - (1-q),
+        f_q'(alpha) = -q*exp( mu0*Phi^{-1}(1-alpha) - mu0^2/2 ) - (1-q),
 
-    which is strictly increasing on (0,1) with range (-inf, -(1-q)).  Therefore
-      * c <= 1-q : c + f_q' < 0 everywhere -> minimum at alpha = 1, m(c) = c
-                   (f_q(1) = 0);
-      * c >  1-q : unique stationary point, f_q'(alpha*) = -c, i.e.
+    strictly increasing on (0,1) with range (-inf, -(1-q)).  Therefore
+      * c <= 1-q : c + f_q' < 0 everywhere -> the minimum is at alpha = 1, m(c) = c;
+      * c >  1-q : a unique stationary point, f_q'(alpha*) = -c, i.e.
                    u* = ( log((c-1+q)/q) + mu0^2/2 ) / mu0,  alpha* = Phi(-u*),
                    m(c) = c*alpha* + f_q(alpha*).
 
-    (*) is exact to machine precision: only Phi, Phi^{-1}, log, exp.  No
-    alpha-grid, no hull, no extrapolation.  `n_alpha` is accepted for backward
-    compatibility and IGNORED.
+    (*) is exact to machine precision: only Phi, Phi^{-1}, log, exp.
 
-=============================================================================
-CERTIFICATION OF THE COMPOSED BUDGET
-=============================================================================
-Composition still needs a discrete privacy-loss distribution (PLD).  The one
-built here PROVABLY DOMINATES the true per-step mechanism, so by the
-dominating-pair composition theorem its n-fold self-convolution dominates the
-n-fold composition, and the reported delta is a true upper bound.  Three facts:
+THE COMPOSED BUDGET IS CERTIFIED.  Composition still needs a discrete privacy-loss
+distribution (PLD).  The one built here PROVABLY DOMINATES the true per-step
+mechanism, so by the dominating-pair composition theorem its n-fold self-convolution
+dominates the n-fold composition and the reported delta is a true upper bound.  Three
+facts:
 
-  (a) delta is CONVEX in x = e^eps.  Indeed m is concave in c (an infimum of
-      affine functions of c) and x*m(1/x) is its perspective, hence concave; a
-      min of concave functions is concave, so delta = 1 - concave is convex in x.
+  (a) delta is CONVEX in x = e^eps.  m is concave in c (an infimum of affine functions
+      of c) and x*m(1/x) is its perspective, hence concave; a min of concave functions
+      is concave, so delta = 1 - concave is convex in x.
 
-  (b) MASSES ARE MATCHED AT GRID POINTS by exact back-substitution, so the
-      PLD's profile equals the true profile on the lattice.  Between lattice
-      points the PLD's profile is AFFINE in x (the active index set is constant
-      there), and an affine interpolant of a convex function is >= it.  So
-      delta_PLD >= delta_true for every eps in [eps_lo, eps_hi].
+  (b) MASSES ARE MATCHED AT THE LATTICE POINTS, so the PLD's profile equals the true
+      profile there.  Between lattice points the PLD's profile is AFFINE in x (the
+      active index set is constant), and an affine interpolant of a convex function
+      lies ABOVE it.  So delta_PLD >= delta_true throughout [eps_lo, eps_hi].
 
-  (c) THE TWO TAILS ARE ROUNDED THE CONSERVATIVE WAY.  Mass above eps_hi goes to
-      p_inf (infinite privacy loss).  Mass below eps_lo is placed AT eps_lo by
-      the residual m_0 = 1 - p_inf - sum_{j>=1} m_j, i.e. every loss below the
-      grid is rounded UP.  Both moves can only increase the loss, hence delta.
+  (c) BOTH TAILS ARE ROUNDED THE CONSERVATIVE WAY.  Mass above eps_hi goes to p_inf
+      (infinite privacy loss); mass below eps_lo is placed AT eps_lo.  Both moves can
+      only increase the loss, hence delta.
 
 `certify()` re-derives the profile from the constructed PLD and checks (b)
-numerically; `verify()` cross-checks the q = 1 case against the analytic
-identity G_mu0^{otimes n} = G_{mu0*sqrt(n)}.
-
-Torch-free (numpy/scipy only).  The budget depends solely on
-(C, B, m_star, sigma, T, tau) -- never on geometry, aggregator, or optimiser.
+numerically; `verify()` cross-checks the q = 1 case against the analytic identity
+G_mu0^{otimes n} = G_{mu0*sqrt(n)}.
 """
 
 from __future__ import annotations
@@ -124,11 +111,10 @@ _EPS_HI_MAX = 60.0
 def mu0_from_clip(C: float, B: int, sigma: float) -> float:
     """Per-step GDP parameter mu0 = Delta/sigma = 2C/(B*sigma).
 
-    Sensitivity Delta = 2C/B is the SUBSTITUTION worst case; sigma is the std of
-    the ambient Gaussian added to the *averaged* clipped minibatch gradient.
-
-    Under per-block clipping (config.dp_per_block_clip) the caller passes the
-    whitened pair (C_eff = sqrt(G), s); see privacy/orchestration.py.
+    Sensitivity Delta = 2C/B is the SUBSTITUTION worst case; sigma is the std of the
+    ambient Gaussian added to the *averaged* clipped minibatch gradient.  C and sigma
+    are the clip and the noise ACTUALLY APPLIED by the mechanism -- orchestration.py
+    calibrates sigma at the real C, so there is no rescaled pair to confuse this with.
     """
     if sigma <= 0:
         return float("inf")
@@ -505,30 +491,21 @@ class SubsampledGaussianAccountant:
         adaptive: size the lattice to the essential support (faster, sound either way).
         grid_tail: Gaussian tail cut used to size the lattice (1e-16).
 
-    Deprecated / accepted-and-ignored (kept so existing callers keep working):
-        n_alpha, bound, target_eps_hint, n_hint.  The per-step profile is now
-        closed form, so there is no alpha-grid to size and no 'exact' vs 'upper'
-        distinction: the reported delta is ALWAYS an upper bound.
+    There is no 'exact' vs 'upper' mode: the per-step profile is closed form and the
+    composed PLD provably dominates it, so the reported delta is ALWAYS an upper bound.
     """
 
     _warned = False        # module-level: warn once, not once per calibration probe
 
     def __init__(self, mu0: float, q: float, *, h: float = 0.01,
                  eps_lo: Optional[float] = None, eps_hi: Optional[float] = None,
-                 adaptive: bool = True, grid_tail: float = 1e-16,
-                 # --- deprecated, ignored ---
-                 n_alpha: Optional[int] = None, bound: Optional[str] = None,
-                 target_eps_hint: Optional[float] = None,
-                 n_hint: Optional[int] = None):
+                 adaptive: bool = True, grid_tail: float = 1e-16):
         if mu0 < 0:
             raise ValueError("mu0 must be >= 0")
-        if bound not in (None, "exact", "upper"):
-            raise ValueError(f"bound must be 'exact' or 'upper', got {bound!r}")
         self.mu0 = float(mu0)
         self.q = float(q)
         self.h_requested = float(h)
         self.h = _effective_h(self.mu0, float(h))   # tied to the scale of the loss
-        self.bound = "certified"          # the only mode now
         self._adaptive = bool(adaptive)
         self._grid_tail = float(grid_tail)
 
@@ -702,15 +679,15 @@ def calibrate_sigma(*, C: float, B: int, m_star: int, n_steps: int,
     """Smallest sigma meeting (target_eps, target_delta) after n_steps.
 
     Monotone: larger sigma -> smaller mu0 -> smaller eps at fixed delta.  Returns
-    (sigma, realized_eps), with realized_eps the CERTIFIED upper bound at that
-    sigma (hence <= target_eps).  Root-finds in log-sigma (better conditioned).
+    (sigma, realized_eps), with realized_eps the CERTIFIED upper bound at that sigma
+    (hence <= target_eps).  Root-finds in log-sigma, which is better conditioned.
 
-    Deprecated kwargs (n_alpha, n_alpha_bracket, bound, target_eps_hint, n_hint)
-    are accepted and dropped: the per-step profile is closed form, so there is no
-    coarse/fine alpha grid to trade off.
+    sigma is LINEAR in C (they enter only through mu0 = 2C/(B*sigma)), so calibrating
+    at the real clip constant and rescaling afterwards are the same thing -- the real C
+    is simply the one that cannot be mistaken for the clip at training time.
+
+    `acc_kw` is forwarded to SubsampledGaussianAccountant (in practice: h).
     """
-    for dead in ("n_alpha", "n_alpha_bracket", "bound", "target_eps_hint", "n_hint"):
-        acc_kw.pop(dead, None)
     q = subsampling_rate(B, m_star)
 
     def eps_at(sigma: float) -> float:

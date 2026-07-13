@@ -1,15 +1,23 @@
 # file: federated/param_groups.py
 """
-Type-based identification of parameter groups (BatchNorm, classifier head).
+Type-based identification of the parameter groups that are NOT federated.
 
-Neutral home for helpers that were previously defined in federated/dp.py and
-imported back into the non-DP client — which coupled the non-DP path to the
-privacy module.  Both client.py and dp.py now import from here.
+Two groups are kept local, and both must be identified reliably:
 
-These use module-type inspection (robust) rather than string heuristics on
-state-dict keys.  The string-matching `identify_batchnorm_keys` in
-aggregation.py is kept separately for the aggregation step, where only the
-state-dict is available.
+  BatchNorm (always, FedBN).  Its parameters and buffers are never aggregated.  Under
+  DP they are additionally frozen on public data, because the running statistics and
+  the affine parameters both shape the RELEASED gradients through the shared forward.
+
+  The classifier head (local-FC / 'bimap_only' only).  Kept local, stripped from the
+  uploaded state dict, and excluded from the DP scope.
+
+These helpers inspect MODULE TYPES, which is robust.  The string-matching
+`identify_batchnorm_keys` in federated/aggregation.py does the same job for the
+aggregation step, where only a state dict is available and no module tree exists.  Both
+must agree; the type-based one is authoritative.
+
+Neutral home: importing these from the privacy module would couple the non-private
+client to it.  federated/client.py and federated/privacy/dp_grad.py both import here.
 """
 
 from __future__ import annotations
@@ -24,7 +32,7 @@ __all__ = [
     "identify_classifier_param_names",
 ]
 
-# torch normalization layers whose running stats must stay local under FedBN.
+# Torch normalisation layers whose running statistics must stay local under FedBN.
 _BN_TYPES = (
     nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d,
     nn.SyncBatchNorm,
@@ -32,15 +40,22 @@ _BN_TYPES = (
 
 
 def _is_bn(module: nn.Module) -> bool:
+    """True for a normalisation layer.
+
+    Custom SPD batch-norm modules (e.g. yetanotherspdnet's BatchNormSPDMean) do not
+    subclass the torch types, so fall back to matching the class name.  Note that DP runs
+    reject such layers outright (dp_grad.assert_dp_safe_norm_layers): they cannot be
+    frozen, so their running Frechet mean would be updated on the private batch.  This
+    fallback exists for the NON-private path, where SPD batch norm is allowed and simply
+    stays local.
+    """
     if isinstance(module, _BN_TYPES):
         return True
-    # Custom SPD batch-norm modules (e.g. BatchNormSPDMean) won't subclass the
-    # torch types; match by class name as a fallback.
     return "batchnorm" in type(module).__name__.lower()
 
 
 def identify_bn_param_names(model: nn.Module) -> Set[str]:
-    """Return {`<module>.weight`, `<module>.bias`} for every BatchNorm module."""
+    """{'<module>.weight', '<module>.bias'} for every normalisation layer."""
     names: Set[str] = set()
     for mod_name, module in model.named_modules():
         if _is_bn(module):
@@ -50,7 +65,7 @@ def identify_bn_param_names(model: nn.Module) -> Set[str]:
 
 
 def identify_bn_buffer_names(model: nn.Module) -> Set[str]:
-    """Return running_mean / running_var / num_batches_tracked buffer names."""
+    """running_mean / running_var / num_batches_tracked buffer names."""
     names: Set[str] = set()
     for mod_name, module in model.named_modules():
         if _is_bn(module):
@@ -61,42 +76,55 @@ def identify_bn_buffer_names(model: nn.Module) -> Set[str]:
 
 
 def identify_classifier_param_names(model: nn.Module) -> Set[str]:
-    """Return classifier-head parameter names ({weight, bias}).
+    """Classifier-head parameter names ({weight, bias}).
 
-    Architecture-agnostic: prefers a submodule literally named 'classifier'
-    (both EEGNet and SPDNet use that); otherwise falls back to the last
-    nn.Linear in the module tree.
+    Architecture-agnostic: prefers a submodule literally named 'classifier' (both EEGNet
+    and SPDNet have one); otherwise falls back to the last nn.Linear in the module tree.
     """
     names: Set[str] = set()
 
-    # Preferred: a submodule named 'classifier'.
     for mod_name, module in model.named_modules():
         if mod_name.split(".")[-1] == "classifier" and isinstance(module, nn.Linear):
             for p_name, _ in module.named_parameters(recurse=False):
                 names.add(f"{mod_name}.{p_name}")
             return names
 
-    # Fallback: last Linear encountered.
-    last_linear_name = None
+    last_linear = None
     for mod_name, module in model.named_modules():
         if isinstance(module, nn.Linear):
-            last_linear_name = mod_name
-    if last_linear_name is not None:
-        for p_name, _ in dict(model.named_modules())[last_linear_name].named_parameters(recurse=False):
-            names.add(f"{last_linear_name}.{p_name}")
+            last_linear = (mod_name, module)
+    if last_linear is not None:
+        mod_name, module = last_linear
+        for p_name, _ in module.named_parameters(recurse=False):
+            names.add(f"{mod_name}.{p_name}" if mod_name else p_name)
     return names
 
 
 if __name__ == "__main__":
-    class Toy(nn.Module):
+    class _Toy(nn.Module):
         def __init__(self):
             super().__init__()
             self.conv = nn.Conv2d(1, 4, 3)
             self.bn = nn.BatchNorm2d(4)
             self.classifier = nn.Linear(4, 2)
 
-    m = Toy()
-    assert identify_bn_param_names(m) == {"bn.weight", "bn.bias"}
-    assert identify_bn_buffer_names(m) == {"bn.running_mean", "bn.running_var", "bn.num_batches_tracked"}
-    assert identify_classifier_param_names(m) == {"classifier.weight", "classifier.bias"}
+    model = _Toy()
+    assert identify_bn_param_names(model) == {"bn.weight", "bn.bias"}
+    assert identify_bn_buffer_names(model) == {
+        "bn.running_mean", "bn.running_var", "bn.num_batches_tracked"}
+    assert identify_classifier_param_names(model) == {
+        "classifier.weight", "classifier.bias"}
+
+    # The BiMap weight must NEVER be mistaken for a normalisation or head parameter:
+    # it is the one thing that has to stay in the federated (and DP) scope.
+    class _ToySPD(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.bimap = nn.Linear(8, 4, bias=False)     # stands in for a BiMap
+            self.classifier = nn.Linear(4, 2)
+
+    spd = _ToySPD()
+    assert identify_bn_param_names(spd) == set()
+    assert "bimap.weight" not in identify_classifier_param_names(spd)
+
     print("federated/param_groups.py: ok")

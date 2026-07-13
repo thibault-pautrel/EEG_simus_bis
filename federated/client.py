@@ -1,75 +1,71 @@
-# file: federated/client.py (CORRECTED)
+# file: federated/client.py
 """
-Federated Learning Client for EEG motor imagery classification.
+Federated learning client.
 
-BatchNorm handling (FedBN — BN is kept strictly local, never aggregated):
-- Training: use batch statistics, update running stats
-- Validation/Test: use the client's own running statistics
-- Aggregation/Broadcast: BN params/buffers are never sent or overwritten
+Two parameter groups are kept STRICTLY LOCAL and never travel to the server:
 
-Flags:
-1. use_fedbn: keep BN params/buffers local (the server always enables this).
-2. use_local_fc: classifier head kept strictly local (never sent to the server,
-   never overwritten by the server's stale random-init FC).
-   - receive_global_model / evaluate_global_model skip local-FC (and BN) keys.
-   - train_local strips FC params from the returned state_dict.
+  BatchNorm (FedBN, always on).  Parameters (scale/shift) and buffers (running
+    mean/var/count) are neither uploaded nor overwritten on receive.  Training uses
+    batch statistics and updates the running ones; evaluation uses the client's own
+    running statistics.  Aggregating heterogeneous BN state across subjects caused
+    class collapse, so there is no knob for it.
+
+  Classifier head (local-FC / 'bimap_only', optional).  When use_local_fc is set the
+    head is stripped from the uploaded state dict and protected on receive, so the
+    server's head stays at its random initialisation and each client keeps a
+    personalised one.  Default is full-FC: the head IS federated, and under DP it is
+    inside the privacy scope.
+
+Both sets are identified by MODULE TYPE (federated/param_groups.py), not by string
+matching on state-dict keys, and cached at set_model() time.
+
+DP.  This class is the non-private path.  federated/privacy/dp_client.py subclasses
+it and overrides train_local only; everything here -- data preparation, receive,
+evaluate, the locality rules, the state-dict stripping -- is shared verbatim.
 """
 
-import torch
-import torch.nn as nn
-from torch.utils.data import DataLoader
-from torch.optim import Optimizer
-from typing import Dict, List, Tuple, Any, Optional, Set
+from __future__ import annotations
+
 import copy
-import numpy as np
-from tqdm import tqdm
-
 import sys
 from pathlib import Path
+from typing import Any, Dict, List, Sequence, Set, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+from sklearn.metrics import f1_score
+from tqdm import tqdm
+
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from data.data_utils import load_moabb_dataset, create_splits, filter_binary_task
 from data.datasets import build_dataset, make_loader
+from data.registry import DATASET_CONFIGS as _DATASET_META
 from data.registry import get_sampling_rate
-from training.evaluation import Evaluator
 
-
-# Dataset-specific sampling rates, re-exported from the registry (single source
-# of truth). Kept as a module-level name because server.py /
-# run_federated_experiment.py import it from here.
-from data.registry import DATASET_CONFIGS as _META
-DATASET_SAMPLING_RATES = {n: c['sampling_rate'] for n, c in _META.items()}
+# Single source of truth for the sampling rates; re-exported because server.py and
+# the runner import it from here.
+DATASET_SAMPLING_RATES = {name: cfg['sampling_rate']
+                          for name, cfg in _DATASET_META.items()}
 
 
 class FLClient:
-    """
-    Federated Learning Client with configurable BatchNorm and FC handling.
+    """One federated client: the data of a fixed group of subjects, plus a local model.
 
     Args:
-        client_id: Unique client identifier
-        subjects: List of subject IDs assigned to this client
-        dataset_name: MOABB dataset name
-        config: FLConfig with experiment parameters
-        device: Torch device for training
-        use_fedbn: If True, keep BN local (FedBN strategy).
-                   If False (default), use aggregated global BN.
-        use_local_fc: If True, keep classifier head strictly local.
-                      The FC is never sent to the server and never overwritten
-                      by the server's random-init weights.  Matches the
-                      local-FC strategy in the synthetic pipeline.
-                      Default: False (full aggregation including FC).
+        client_id: unique identifier.
+        subjects: subject IDs owned by this client.
+        dataset_name: MOABB dataset name ('synthetic' for the SPD pipeline).
+        config: FLConfig.
+        device: torch device.
+        use_fedbn: keep BatchNorm parameters and buffers local (the server always
+            enables this).
+        use_local_fc: keep the classifier head local and out of the aggregation.
     """
 
-    def __init__(
-        self,
-        client_id: int,
-        subjects: List[int],
-        dataset_name: str,
-        config: Any,
-        device: torch.device,
-        use_fedbn: bool = False,   # Default: use aggregated BN per specification
-        use_local_fc: bool = False, # Default: full aggregation including FC
-    ):
+    def __init__(self, client_id: int, subjects: List[Any], dataset_name: str,
+                 config: Any, device: torch.device,
+                 use_fedbn: bool = True, use_local_fc: bool = False):
         self.client_id = client_id
         self.subjects = subjects
         self.dataset_name = dataset_name
@@ -78,47 +74,38 @@ class FLClient:
         self.use_fedbn = use_fedbn
         self.use_local_fc = use_local_fc
 
-        # BN key sets — populated by set_model when use_fedbn=True.
-        # Using type-safe detection (identify_bn_param_names /
-        # identify_bn_buffer_names from dp.py, which inspect module types)
-        # rather than the heuristic string-matching in identify_batchnorm_keys
-        # (aggregation.py, designed for aggregation, not protection).
-        # Cached here so receive_global_model and evaluate_global_model
-        # don't re-scan the model on every round.
-        self._bn_param_names:  Set[str] = set()   # BN weight/bias (named_parameters)
-        self._bn_buffer_names: Set[str] = set()   # running_mean/var/num_batches_tracked
+        # Key sets populated by set_model(); cached so receive/evaluate do not re-scan
+        # the module tree every round.
+        self._bn_param_names: Set[str] = set()      # BN weight / bias
+        self._bn_buffer_names: Set[str] = set()     # running_mean / running_var / count
+        self._local_fc_param_names: Set[str] = set()  # classifier weight / bias
 
-        # FC key set — populated by set_model when use_local_fc=True.
-        # Identifies {classifier.weight, classifier.bias} via type-safe
-        # module inspection (identify_classifier_param_names from dp.py).
-        self._local_fc_param_names: Set[str] = set()
-
-        # Data attributes
         self.train_loader = None
         self.val_loader = None
         self.test_loader = None
         self.n_samples = 0
-        self.info = None
+        self.info: Dict[str, Any] = {}
 
-        # Training state
-        self.local_model = None
-        self.optimizer = None
+        self.local_model: nn.Module | None = None
 
-    def prepare_data_from_splits(
-        self,
-        X_train: np.ndarray, y_train: np.ndarray,
-        X_val: np.ndarray, y_val: np.ndarray,
-        X_test: np.ndarray, y_test: np.ndarray,
-        verbose: bool = True
-    ) -> Dict[str, Any]:
-        """Prepare local data from pre-split arrays."""
+    # ------------------------------------------------------------------ #
+    #  Data
+    # ------------------------------------------------------------------ #
+    def prepare_data_from_splits(self, X_train, y_train, X_val, y_val,
+                                 X_test, y_test, verbose: bool = True) -> Dict[str, Any]:
+        """Build the three loaders from this client's slice of the GLOBAL split.
+
+        The split itself is made once, server-side, with the centralized
+        (val_size, test_size, data_split_seed); this only ingests the arrays.
+        """
         from data.data_utils import resolve_resample
-        native_sfreq = get_sampling_rate(self.dataset_name)  # None for synthetic
-        # Match the rate the server actually loaded at (config.resample, default
-        # 128 Hz; None for synthetic) so the EEGNet temporal kernel is sized right.
-        native_sfreq = resolve_resample(getattr(self.config, 'resample', None), native_sfreq)
 
-        # data_type: 'raw' (EEGNet) | 'covariance' (SPDNet from EEG) | 'spd' (SPDNet precomputed)
+        # Match the rate the server actually loaded at, so the EEGNet temporal kernel
+        # is sized against the true sampling rate (None for synthetic SPD).
+        sfreq = resolve_resample(getattr(self.config, 'resample', None),
+                                 get_sampling_rate(self.dataset_name))
+
+        # 'raw' (EEGNet) | 'covariance' (SPDNet from EEG) | 'spd' (precomputed SPD)
         kind = self.config.data_type.lower()
         ds_kwargs = dict(
             normalization_type=getattr(self.config, 'normalization_type', 'per_trial'),
@@ -126,445 +113,228 @@ class FLClient:
             shrinkage=getattr(self.config, 'cov_shrinkage', 0.0),
             regularization=getattr(self.config, 'cov_regularization', None),
         )
-        train_dataset = build_dataset(X_train, y_train, kind, **ds_kwargs)
-        val_dataset   = build_dataset(X_val,   y_val,   kind, **ds_kwargs)
-        test_dataset  = build_dataset(X_test,  y_test,  kind, **ds_kwargs)
+        train_ds = build_dataset(X_train, y_train, kind, **ds_kwargs)
+        val_ds = build_dataset(X_val, y_val, kind, **ds_kwargs)
+        test_ds = build_dataset(X_test, y_test, kind, **ds_kwargs)
 
-        bs = self.config.batch_size
-        self.train_loader = make_loader(train_dataset, bs, shuffle=True)
-        self.val_loader   = make_loader(val_dataset,   bs, shuffle=False)
-        self.test_loader  = make_loader(test_dataset,  bs, shuffle=False)
+        bs = int(self.config.batch_size)
+        self.train_loader = make_loader(train_ds, bs, shuffle=True)
+        self.val_loader = make_loader(val_ds, bs, shuffle=False)
+        self.test_loader = make_loader(test_ds, bs, shuffle=False)
+        self.n_samples = len(train_ds)
 
-        self.n_samples = len(train_dataset)
-
-        n_channels = X_train.shape[1] if len(X_train) > 0 else 0
-        n_timepoints = X_train.shape[2] if len(X_train) > 0 else 0
-        all_labels = np.concatenate([y_train, y_val, y_test]) if len(y_train) > 0 else y_train
-
+        all_labels = (np.concatenate([y_train, y_val, y_test])
+                      if len(y_train) else np.asarray(y_train))
         self.info = {
-            'n_channels': n_channels,
-            'n_timepoints': n_timepoints,
-            'n_classes': len(np.unique(all_labels)) if len(all_labels) > 0 else 0,
-            'classes': sorted(int(c) for c in np.unique(all_labels)) if len(all_labels) > 0 else [],
-            'n_train': len(train_dataset),
-            'n_val': len(val_dataset),
-            'n_test': len(test_dataset),
-            'sampling_rate': native_sfreq
+            'n_channels': X_train.shape[1] if len(X_train) else 0,
+            'n_timepoints': X_train.shape[2] if len(X_train) else 0,
+            'n_classes': len(np.unique(all_labels)) if len(all_labels) else 0,
+            'classes': sorted(int(c) for c in np.unique(all_labels)) if len(all_labels) else [],
+            'n_train': len(train_ds),
+            'n_val': len(val_ds),
+            'n_test': len(test_ds),
+            'sampling_rate': sfreq,
         }
-
         if verbose:
-            print(f"[Client {self.client_id}] Ready: train={self.info['n_train']}, "
-                  f"val={self.info['n_val']}, test={self.info['n_test']}")
-
+            print(f"[Client {self.client_id}] train={self.info['n_train']} "
+                  f"val={self.info['n_val']} test={self.info['n_test']}")
         return self.info
 
+    # ------------------------------------------------------------------ #
+    #  Model
+    # ------------------------------------------------------------------ #
     def set_model(self, model: nn.Module):
-        """Set the local model and detect BN / FC parameter sets.
+        """Take a private copy of the global model and cache the local key sets."""
+        from federated.param_groups import (
+            identify_bn_buffer_names, identify_bn_param_names,
+            identify_classifier_param_names,
+        )
 
-        - BN detection: when use_fedbn=True, identifies BN parameters
-          (weight/bias) and buffers (running_mean, running_var,
-          num_batches_tracked) using type-safe module inspection from dp.py.
-          Both sets are cached for use in receive_global_model and
-          evaluate_global_model so the server's stale 0/1/0 BN values never
-          overwrite the client's locally-adapted running stats.
-
-        - FC detection: when use_local_fc=True, identifies classifier head
-          parameters ({classifier.weight, classifier.bias}) using
-          identify_classifier_param_names() from dp.py, which is
-          architecture-agnostic (works for both EEGNet and SPDNet).
-        """
-        self.local_model = copy.deepcopy(model)
-        self.local_model.to(self.device)
+        self.local_model = copy.deepcopy(model).to(self.device)
 
         if self.use_fedbn:
-            from federated.param_groups import identify_bn_param_names, identify_bn_buffer_names
-            self._bn_param_names  = identify_bn_param_names(self.local_model)
+            self._bn_param_names = identify_bn_param_names(self.local_model)
             self._bn_buffer_names = identify_bn_buffer_names(self.local_model)
         else:
-            self._bn_param_names  = set()
+            self._bn_param_names = set()
             self._bn_buffer_names = set()
 
         if self.use_local_fc:
-            from federated.param_groups import identify_classifier_param_names
             self._local_fc_param_names = identify_classifier_param_names(self.local_model)
             if self._local_fc_param_names:
-                n_fc = sum(p.numel() for n, p in self.local_model.named_parameters()
-                           if n in self._local_fc_param_names)
+                n = sum(p.numel() for k, p in self.local_model.named_parameters()
+                        if k in self._local_fc_param_names)
                 print(f"  [Client {self.client_id}] local-FC: "
-                      f"{len(self._local_fc_param_names)} classifier tensors "
-                      f"({n_fc} scalars) kept strictly local "
-                      f"({sorted(self._local_fc_param_names)})")
+                      f"{sorted(self._local_fc_param_names)} ({n} scalars) kept local")
         else:
             self._local_fc_param_names = set()
 
-    def _build_skip_set(self) -> Set[str]:
-        """Return the set of state-dict keys that must never be overwritten
-        from the server's global state dict.
+    def _skip_keys(self) -> Set[str]:
+        """State-dict keys the server must never overwrite.
 
-        Covers:
-          - Local-FC params (classifier.weight / classifier.bias) when
-            use_local_fc=True.  The server's global state dict contains the
-            random-init FC from round 0 (never updated because clients strip
-            these keys before upload); loading it would destroy locally-trained
-            personalised heads.
-          - BN params (γ/β) when use_fedbn=True: kept local per FedBN policy.
-          - BN buffers (running_mean/var/num_batches_tracked) when
-            use_fedbn=True: the server's buffers are permanently stale (0/1/0)
-            because fedavg_aggregate with bn_mode='skip' never touches them.
-            Without this exclusion every eval-mode inference is corrupted.
+        BN parameters and buffers (FedBN), plus the classifier head in local-FC mode.
+        Without the BN buffers in this set, every eval-mode inference would run against
+        the server's stale statistics -- the aggregated dict omits BN keys entirely, so
+        the server's own buffers are frozen at initialisation and are never valid.
         """
-        skip: Set[str] = set()
-        skip |= self._local_fc_param_names
-        skip |= self._bn_param_names
-        skip |= self._bn_buffer_names
-        return skip
+        return self._local_fc_param_names | self._bn_param_names | self._bn_buffer_names
 
-    def _selective_load(self, global_state_dict: Dict[str, torch.Tensor],
-                        skip: Set[str]):
-        """Load global_state_dict into local_model, preserving keys in skip."""
+    def _selective_load(self, global_state_dict: Dict[str, torch.Tensor]):
+        """Load the global state, preserving the local keys."""
+        skip = self._skip_keys()
         if not skip:
-            # Fast path: nothing to preserve, strict load.
-            self.local_model.load_state_dict(
-                copy.deepcopy(global_state_dict), strict=True
-            )
+            self.local_model.load_state_dict(copy.deepcopy(global_state_dict), strict=True)
             return
 
-        local_state = self.local_model.state_dict()
+        state = self.local_model.state_dict()
         for key, val in global_state_dict.items():
             if key not in skip:
-                local_state[key] = copy.deepcopy(val)
-        # strict=False: global_state_dict may not contain all keys (e.g. FC
-        # keys are absent when clients stripped them before upload in
-        # a local-FC run — the server's aggregated dict never has them).
-        self.local_model.load_state_dict(local_state, strict=False)
+                state[key] = copy.deepcopy(val)
+        # strict=False: in local-FC mode the aggregated dict has no classifier keys at
+        # all (the clients strip them before upload).
+        self.local_model.load_state_dict(state, strict=False)
 
-    def receive_global_model(
-        self,
-        global_state_dict: Dict[str, torch.Tensor],
-        preserve_bn: Optional[bool] = None
-    ):
-        """
-        Receive global model weights from server.
+    def receive_global_model(self, global_state_dict: Dict[str, torch.Tensor]):
+        """Adopt the global weights, keeping the local BN (and local head) intact."""
+        if self.local_model is None:
+            raise RuntimeError("Local model not set. Call set_model() first.")
+        self._selective_load(global_state_dict)
 
-        Loads all shared parameters while preserving:
-          - Classifier head (use_local_fc=True): never overwritten by the
-            server's stale random-init FC.
-          - BN params/buffers (use_fedbn=True): kept local per FedBN policy.
+    # ------------------------------------------------------------------ #
+    #  Local training (non-private path)
+    # ------------------------------------------------------------------ #
+    def train_local(self, n_epochs: int, criterion: nn.Module, learning_rate: float,
+                    is_spdnet: bool = False, apply_constraints: bool = True,
+                    verbose: bool = False) -> Tuple[Dict[str, torch.Tensor], Dict[str, float]]:
+        """Train locally for `n_epochs` and return (state_dict, metrics).
 
-        Args:
-            global_state_dict: State dictionary from global model
-            preserve_bn: Override for BN handling.  If None, uses self.use_fedbn.
-                         Kept for backward compatibility; prefer the constructor
-                         flag use_fedbn instead.
+        Adam is rebuilt on every call, so the round-wise learning-rate schedule is
+        exact -- no stale moment estimates carry the previous step size forward.
+
+        After each optimiser step:
+          * apply_constraints() -- EEGNet's Keras max-norm on the depthwise conv and
+            the classifier.  SPDNet does not define it and is unaffected.
+          * project_stiefel() -- SPDNet re-projects the (unparametrized) BiMap weight
+            onto the Stiefel manifold with the polar factor.  EEGNet does not define it.
+
+        In local-FC mode the classifier parameters are stripped from the returned state
+        dict, so the server never accumulates a head.
         """
         if self.local_model is None:
-            raise RuntimeError("Local model not set. Call set_model first.")
-
-        # Honour explicit override (backward compat) but default to constructor flag.
-        if preserve_bn is not None and preserve_bn != self.use_fedbn:
-            # Caller is explicitly overriding — rebuild skip set accordingly.
-            if preserve_bn:
-                from federated.param_groups import identify_bn_param_names, identify_bn_buffer_names
-                bn_params  = identify_bn_param_names(self.local_model)
-                bn_buffers = identify_bn_buffer_names(self.local_model)
-            else:
-                bn_params  = set()
-                bn_buffers = set()
-            skip = self._local_fc_param_names | bn_params | bn_buffers
-        else:
-            skip = self._build_skip_set()
-
-        self._selective_load(global_state_dict, skip)
-
-    def train_local(
-        self,
-        n_epochs: int,
-        criterion: nn.Module,
-        learning_rate: float,
-        is_spdnet: bool = False,
-        apply_constraints: bool = True,
-        verbose: bool = False
-    ) -> Tuple[Dict[str, torch.Tensor], Dict[str, float]]:
-        """
-        Perform local training.
-
-        When use_local_fc=True, the classifier head parameters are stripped
-        from the returned state_dict before it is handed back to the server.
-        This mirrors the behaviour in DPFLClient.train_local (non-DP path)
-        and ensures that the server's global model never accumulates FC weights
-        from any client — the server-side FC stays at random initialisation and
-        is never broadcast back to clients (who also skip it on receive).
-
-        Returns:
-            Tuple of (updated_state_dict, metrics_dict).
-            state_dict does NOT contain classifier.* if use_local_fc=True.
-        """
-        if self.local_model is None:
-            raise RuntimeError("Local model not set. Call set_model first.")
+            raise RuntimeError("Local model not set. Call set_model() first.")
         if self.train_loader is None:
-            raise RuntimeError("Data not prepared. Call prepare_data first.")
+            raise RuntimeError("Data not prepared. Call prepare_data_from_splits() first.")
 
-        # Training mode: BN uses batch statistics, updates running stats
-        self.local_model.train()
+        model = self.local_model
+        model.train()                    # BN: batch statistics, running stats updated
 
         optimizer = torch.optim.Adam(
-            self.local_model.parameters(),
-            lr=learning_rate,
-            weight_decay=getattr(self.config, 'weight_decay', 0.0)
-        )
+            model.parameters(), lr=learning_rate,
+            weight_decay=float(getattr(self.config, 'weight_decay', 0.0)))
 
         total_loss = 0.0
         total_correct = 0
         total_samples = 0
 
         for epoch in range(n_epochs):
-            epoch_loss = 0.0
-            epoch_correct = 0
-            epoch_samples = 0
-
-            iterator = self.train_loader
+            batches = self.train_loader
             if verbose:
-                iterator = tqdm(iterator,
-                                desc=f"Client {self.client_id} Epoch {epoch+1}/{n_epochs}",
-                                leave=False)
+                batches = tqdm(batches, leave=False,
+                               desc=f"Client {self.client_id} epoch {epoch + 1}/{n_epochs}")
 
-            for inputs, labels in iterator:
+            for inputs, labels in batches:
                 inputs = inputs.to(self.device, non_blocking=True)
                 labels = labels.to(self.device, non_blocking=True)
 
-                optimizer.zero_grad()
-                outputs = self.local_model(inputs)
+                optimizer.zero_grad(set_to_none=True)
+                outputs = model(inputs)
                 loss = criterion(outputs, labels)
                 loss.backward()
                 optimizer.step()
 
-                if apply_constraints and hasattr(self.local_model, 'apply_constraints'):
-                    self.local_model.apply_constraints()
-                # SPDNet (Option B): re-project BiMap weights onto Stiefel via uf.
-                if hasattr(self.local_model, 'project_stiefel'):
-                    self.local_model.project_stiefel()
+                if apply_constraints and hasattr(model, 'apply_constraints'):
+                    model.apply_constraints()
+                if hasattr(model, 'project_stiefel'):
+                    model.project_stiefel()
 
-                _, predicted = outputs.max(1)
-                batch_size = labels.size(0)
-                epoch_correct += predicted.eq(labels).sum().item()
-                epoch_samples += batch_size
-                epoch_loss += loss.item() * batch_size
-
-            total_loss += epoch_loss
-            total_correct += epoch_correct
-            total_samples += epoch_samples
-
-        avg_loss = total_loss / total_samples if total_samples > 0 else 0
-        avg_acc  = total_correct / total_samples if total_samples > 0 else 0
+                bs = labels.size(0)
+                total_correct += int(outputs.argmax(1).eq(labels).sum())
+                total_samples += bs
+                total_loss += float(loss.detach()) * bs
 
         metrics = {
-            'train_loss': avg_loss,
-            'train_acc':  avg_acc,
-            'n_samples':  self.n_samples
+            'train_loss': total_loss / total_samples if total_samples else 0.0,
+            'train_acc': total_correct / total_samples if total_samples else 0.0,
+            'n_samples': self.n_samples,
         }
 
-        state_dict = copy.deepcopy(self.local_model.state_dict())
-
-        # Local-FC: strip classifier params before returning to the server.
-        # The server never receives classifier.* keys, so update_global_model
-        # leaves the server-side FC at its random initialisation.  Clients
-        # protect their local FC via _local_fc_param_names in
-        # receive_global_model and evaluate_global_model.
+        state_dict = copy.deepcopy(model.state_dict())
         if self.use_local_fc and self._local_fc_param_names:
-            state_dict = {
-                k: v for k, v in state_dict.items()
-                if k not in self._local_fc_param_names
-            }
-
+            state_dict = {k: v for k, v in state_dict.items()
+                          if k not in self._local_fc_param_names}
         return state_dict, metrics
 
-    def validate_local(
-        self,
-        criterion: nn.Module,
-        verbose: bool = False
-    ) -> Dict[str, float]:
-        """
-        Validate on client's validation set using local running stats.
-        """
-        if self.local_model is None or self.val_loader is None:
-            raise RuntimeError("Model or data not prepared")
+    # ------------------------------------------------------------------ #
+    #  Evaluation of the aggregated model
+    # ------------------------------------------------------------------ #
+    def evaluate_global_model(self, global_state_dict: Dict[str, torch.Tensor],
+                              criterion: nn.Module,
+                              splits: Sequence[str] = ("val", "test"),
+                              ) -> Dict[str, Dict[str, Any]]:
+        """Evaluate the aggregated global model on this client's splits.
 
+        The state dict is loaded ONCE, selectively: the global shared weights replace
+        the client's, while the local BatchNorm (and, in local-FC mode, the local head)
+        are preserved.  What is measured is therefore exactly the model the protocol
+        delivers to this client, and the same loaded model serves every requested split.
+
+        Returns {split: {loss, acc, f1_macro, n_samples, predictions, labels}}, with
+        `loss` the MEAN loss over the split -- the server pools them by n_samples.
+        """
+        if self.local_model is None:
+            raise RuntimeError("Local model not set. Call set_model() first.")
+
+        self._selective_load(global_state_dict)
         self.local_model.eval()
 
-        total_loss = 0.0
-        correct = 0
-        total = 0
+        loaders = {'train': self.train_loader, 'val': self.val_loader,
+                   'test': self.test_loader}
+        out: Dict[str, Dict[str, Any]] = {}
 
-        all_preds, all_labels = [], []
-        with torch.no_grad():
-            for inputs, labels in self.val_loader:
-                inputs = inputs.to(self.device, non_blocking=True)
-                labels = labels.to(self.device, non_blocking=True)
+        for split in splits:
+            loader = loaders.get(split)
+            if loader is None:
+                raise ValueError(f"Unknown split {split!r} (expected train/val/test)")
 
-                outputs = self.local_model(inputs)
-                loss = criterion(outputs, labels)
+            total_loss = 0.0
+            correct = 0
+            total = 0
+            preds: List[int] = []
+            labels_all: List[int] = []
 
-                _, predicted = outputs.max(1)
-                batch_size = labels.size(0)
-                correct += predicted.eq(labels).sum().item()
-                total += batch_size
-                total_loss += loss.item() * batch_size
-                all_preds.extend(predicted.cpu().numpy())
-                all_labels.extend(labels.cpu().numpy())
+            with torch.no_grad():
+                for inputs, labels in loader:
+                    inputs = inputs.to(self.device, non_blocking=True)
+                    labels = labels.to(self.device, non_blocking=True)
 
-        from sklearn.metrics import f1_score
-        val_f1 = f1_score(all_labels, all_preds, average='macro', zero_division=0) if total else 0.0
-        return {
-            'val_loss': total_loss / total if total > 0 else 0,
-            'val_acc':  correct / total if total > 0 else 0,
-            'val_f1_macro': val_f1,
-        }
+                    outputs = self.local_model(inputs)
+                    loss = criterion(outputs, labels)
+                    predicted = outputs.argmax(1)
 
-    def evaluate_global_model(
-        self,
-        global_state_dict: Dict[str, torch.Tensor],
-        criterion: nn.Module,
-        use_global_bn: Optional[bool] = None
-    ) -> Dict[str, Any]:
-        """
-        Evaluate global model on client's test set.
+                    bs = labels.size(0)
+                    correct += int(predicted.eq(labels).sum())
+                    total += bs
+                    total_loss += float(loss.detach()) * bs
+                    preds.extend(predicted.cpu().numpy().tolist())
+                    labels_all.extend(labels.cpu().numpy().tolist())
 
-        Performs a selective state-dict load that preserves any parameters
-        that must remain local:
-
-          - Local-FC (use_local_fc=True): classifier head kept intact so that
-            the server's randomly-initialised FC never overwrites the client's
-            locally-trained personalised head.
-
-          - FedBN (use_fedbn=True): BN running statistics kept intact so the
-            client's locally-adapted normalisation is not replaced by the
-            server's stale 0/1/0 values.
-
-        The `use_global_bn` argument from the server is respected as a
-        secondary gate: if False it adds all BN keys to the skip set even when
-        _bn_param_names is empty (fallback for fl_bn_mode='skip' without
-        use_fedbn flag set on the client).
-
-        Args:
-            global_state_dict: State dictionary of global model
-            criterion: Loss function
-            use_global_bn: Server-side signal.  If None, defaults to
-                           not self.use_fedbn.
-        """
-        if self.local_model is None or self.test_loader is None:
-            raise RuntimeError("Model or data not prepared")
-
-        use_global_bn = use_global_bn if use_global_bn is not None else (not self.use_fedbn)
-
-        # Build skip set from cached sets (primary, type-safe).
-        skip = self._build_skip_set()
-
-        # Fallback: server signalled FedBN (bn_mode='skip') but
-        # _bn_param_names is empty because use_fedbn was not set on this
-        # client.  Protect BN-related keys by name-matching.
-        if not use_global_bn and not self._bn_param_names:
-            bn_suffixes = ('running_mean', 'running_var', 'num_batches_tracked',
-                           '.weight', '.bias')
-            skip |= {
-                k for k in global_state_dict
-                if any(k.endswith(s) and 'batchnorm' in k.lower()
-                       for s in bn_suffixes)
+            out[split] = {
+                'loss': total_loss / total if total else 0.0,
+                'acc': correct / total if total else 0.0,
+                'f1_macro': float(f1_score(labels_all, preds, average='macro',
+                                           zero_division=0)) if total else 0.0,
+                'n_samples': total,
+                'predictions': preds,
+                'labels': labels_all,
             }
-
-        self._selective_load(global_state_dict, skip)
-        self.local_model.eval()
-
-        total_loss = 0.0
-        correct = 0
-        total = 0
-        all_preds = []
-        all_labels = []
-
-        with torch.no_grad():
-            for inputs, labels in self.test_loader:
-                inputs = inputs.to(self.device, non_blocking=True)
-                labels = labels.to(self.device, non_blocking=True)
-
-                outputs = self.local_model(inputs)
-                loss = criterion(outputs, labels)
-
-                _, predicted = outputs.max(1)
-                batch_size = labels.size(0)
-                correct += predicted.eq(labels).sum().item()
-                total += batch_size
-                total_loss += loss.item() * batch_size
-
-                all_preds.extend(predicted.cpu().numpy())
-                all_labels.extend(labels.cpu().numpy())
-
-        from sklearn.metrics import f1_score
-        client_f1 = f1_score(all_labels, all_preds, average='macro', zero_division=0)
-
-        return {
-            'test_loss':       total_loss / total if total > 0 else 0,
-            'test_acc':        correct / total if total > 0 else 0,
-            'test_f1_macro':   client_f1,
-            'n_test_samples':  total,
-            'predictions':     all_preds,
-            'labels':          all_labels
-        }
-
-    def validate_global_model(
-        self,
-        global_state_dict: Dict[str, torch.Tensor],
-        criterion: nn.Module,
-        use_global_bn: Optional[bool] = None
-    ) -> Dict[str, float]:
-        """
-        Validate the AGGREGATED global model on this client's validation set.
-
-        Identical selective-load semantics to evaluate_global_model (local BN and
-        local-FC are preserved), but run on the val set. The server uses this for
-        round selection so that the model being SELECTED (global shared weights +
-        local BN) is the same model whose TEST metrics are reported — unlike
-        validate_local, which measures the pre-aggregation locally-trained model.
-        """
-        if self.local_model is None or self.val_loader is None:
-            raise RuntimeError("Model or data not prepared")
-
-        use_global_bn = use_global_bn if use_global_bn is not None else (not self.use_fedbn)
-
-        skip = self._build_skip_set()
-        if not use_global_bn and not self._bn_param_names:
-            bn_suffixes = ('running_mean', 'running_var', 'num_batches_tracked',
-                           '.weight', '.bias')
-            skip |= {
-                k for k in global_state_dict
-                if any(k.endswith(s) and 'batchnorm' in k.lower()
-                       for s in bn_suffixes)
-            }
-
-        self._selective_load(global_state_dict, skip)
-        self.local_model.eval()
-
-        total_loss = 0.0
-        correct = 0
-        total = 0
-        all_preds, all_labels = [], []
-
-        with torch.no_grad():
-            for inputs, labels in self.val_loader:
-                inputs = inputs.to(self.device, non_blocking=True)
-                labels = labels.to(self.device, non_blocking=True)
-                outputs = self.local_model(inputs)
-                loss = criterion(outputs, labels)
-                _, predicted = outputs.max(1)
-                batch_size = labels.size(0)
-                correct += predicted.eq(labels).sum().item()
-                total += batch_size
-                total_loss += loss.item() * batch_size
-                all_preds.extend(predicted.cpu().numpy())
-                all_labels.extend(labels.cpu().numpy())
-
-        from sklearn.metrics import f1_score
-        val_f1 = f1_score(all_labels, all_preds, average='macro', zero_division=0) if total else 0.0
-        return {
-            'val_loss': total_loss / total if total > 0 else 0,
-            'val_acc':  correct / total if total > 0 else 0,
-            'val_f1_macro': val_f1,
-        }
+        return out

@@ -1,263 +1,148 @@
 # file: utils/config.py
 """
-Configuration management for EEG motor imagery experiments.
-Defines ExperimentConfig dataclass for storing all experiment parameters.
+Base experiment configuration, shared by the centralized and federated pipelines.
+
+federated/fl_config.py extends this with the FL and DP knobs.  Everything here is
+common to both, so the two pipelines see the same data, the same splits and the same
+model hyperparameters -- which is what makes the centralized-vs-federated comparison
+a comparison of the protocol rather than of the setup.
 """
 
-import os
-import json
+from __future__ import annotations
+
 import hashlib
+import json
+import os
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
-from dataclasses import dataclass, asdict, field
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 
 @dataclass
 class ExperimentConfig:
-    """
-    Configuration class for experiments.
-    
-    Stores all hyperparameters and settings for an experiment.
-    Provides methods for saving/loading configurations and generating unique hashes.
-    
+    """Hyperparameters and settings for one experiment.
+
     Example:
         >>> config = ExperimentConfig(
-        ...     experiment_name='motor_imagery_comparison',
-        ...     seed=42,
+        ...     experiment_name='motor_imagery',
         ...     dataset='BNCI2014_001',
-        ...     model_type='EEGNet',
+        ...     model_type='eegnet',
         ...     learning_rate=1e-3,
-        ...     use_augmentation=True
         ... )
         >>> config.save()
-        >>> config.print_summary()
     """
-    
-    # ==================== Experiment Identification ====================
+
+    # ==================== Identification ====================
     experiment_name: str = 'default_experiment'
     run_name: str = field(default_factory=lambda: datetime.now().strftime("%Y%m%d_%H%M%S"))
     description: str = ''
-    
+
     # ==================== Reproducibility ====================
-    seed: int = 42  # Controls model initialization and training randomness
-    data_split_seed: int = 42  # Controls data split (train/val/test)
+    seed: int = 42                      # model init + training randomness
+    data_split_seed: int = 42           # train/val/test split
     deterministic: bool = True
-    
-    # ==================== Dataset Settings ====================
+
+    # ==================== Dataset ====================
     dataset: str = 'BNCI2014_001'
     subjects: List[int] = field(default_factory=lambda: [1, 2, 3])
-    split_type: str = 'random'  # 'session', 'subject', 'cross-subject', 'random', 'auto'
-    data_type: str = 'raw'  # 'raw' (EEGNet) | 'covariance' (SPDNet from EEG) | 'spd' (SPDNet precomputed)
-    task: str = 'all_classes'  # 'binary' (left vs right) or 'all_classes' (all classes)
-    
+    split_type: str = 'random'          # 'session' | 'subject' | 'random' | 'auto'
+    data_type: str = 'raw'              # 'raw' (EEGNet) | 'covariance' (SPDNet) | 'spd'
+    task: str = 'all_classes'           # 'binary' | 'all_classes' | 'no_rest'
+
     # Preprocessing
-    resample: Optional[float] = 128.0  # Resampling frequency (Hz); <=0 or None = native rate
-    fmin: float = 8.0  # High-pass filter cutoff (Hz)
-    fmax: float = 32.0  # Low-pass filter cutoff (Hz)
-    
-    # ==================== Data Normalization ====================
-    normalization_type: str = 'per_trial'  # 'per_trial' or 'global'
-    
-    
-    # Covariance settings (only for SPDNet)
-    cov_estimator: str = 'scm'  # 'scm' (sample covariance) or 'lwf' (Ledoit-Wolf)
-    cov_shrinkage: float = 0.1  # Shrinkage parameter for Ledoit-Wolf
-    cov_regularization: float = 0.0  # Regularization for numerical stability
-    
-    # ==================== Data Loading ====================
+    resample: Optional[float] = 128.0   # target rate (Hz); <= 0 or None keeps native
+    fmin: float = 8.0                   # band-pass low cutoff (Hz)
+    fmax: float = 32.0                  # band-pass high cutoff (Hz)
+
+    # Normalization of the raw trials (EEGNet).
+    #   'per_trial'  each trial and channel standardised independently -- a per-RECORD
+    #                map, so it composes with record-level DP for free.
+    #   'global'     statistics pooled ACROSS trials of the split.  Under DP this is a
+    #                data-dependent preprocessing of the private training records: every
+    #                per-sample gradient would then depend on every record of the split,
+    #                which breaks the 2C/B sensitivity.  FLConfig rejects it when DP is
+    #                enabled.
+    normalization_type: str = 'per_trial'
+
+    # Covariance estimation (SPDNet, from raw EEG). Per-trial, hence DP-safe.
+    cov_estimator: str = 'scm'          # 'scm' | 'lwf' (Ledoit-Wolf)
+    cov_shrinkage: float = 0.1          # shrinkage intensity for 'lwf'
+    cov_regularization: float = 0.0     # diagonal floor for strict positive definiteness
+
+    # ==================== Data loading ====================
     batch_size: int = 64
     num_workers: int = 0
     val_size: float = 0.1
     test_size: float = 0.15
-    
-    # ==================== Model Settings ====================
-    model_type: str = 'EEGNet'  # 'EEGNet' or 'SPDNet'
-    
-    # EEGNet parameters
-    eegnet_F1: int = 8  # Number of temporal filters, typically 4-16 (paper uses 8)
-    eegnet_D: int = 2  # Depth multiplier, typically 1-4 (paper uses 2)
-    eegnet_F2: Optional[int] = None  # Number of pointwise filters (default: F1*D)
-    eegnet_kern_length: Optional[int] = None  # Temporal kernel length (auto if None)
-    eegnet_dropout: float = 0.5  # Paper uses 0.5, range 0.25-0.75
-    eegnet_dropout_type: str = 'Dropout'  # 'Dropout' or 'SpatialDropout2d'
-    
-    # SPDNet parameters
-    # Single-layer SPDNet: one BiMap(d -> hidden_dim) block. hidden_dim <= n_channels;
-    # None lets create_spdnet default to n_channels // 2.
+
+    # ==================== Model ====================
+    model_type: str = 'eegnet'          # 'eegnet' | 'spdnet'
+
+    # EEGNet.  Dropout and the max-norm constraints are part of the published
+    # architecture and are active in every arm, including DP.
+    eegnet_F1: int = 8                  # temporal filters (paper: 8)
+    eegnet_D: int = 2                   # depth multiplier (paper: 2)
+    eegnet_F2: Optional[int] = None     # pointwise filters (default F1 * D)
+    eegnet_kern_length: Optional[int] = None   # auto from the sampling rate if None
+    eegnet_dropout: float = 0.5         # paper: 0.5
+    eegnet_dropout_type: str = 'Dropout'       # 'Dropout' | 'SpatialDropout2D'
+
+    # SPDNet: one BiMap(d -> hidden_dim) block.  hidden_dim <= n_channels; None lets
+    # create_spdnet default to n_channels // 2.  The model has NO dropout and no
+    # head constraint -- see models/spdnet.py.
     spdnet_hidden_dim: Optional[int] = None
-    spdnet_use_batch_norm: bool = False
-    spdnet_epsilon: float = 1e-4
-    spdnet_dropout: float = 0.0
-    spdnet_seed: Optional[int] = None  # Seed for BiMap initialization (uses main seed if None)
+    spdnet_use_batch_norm: bool = False        # rejected under DP (unfreezable running mean)
+    spdnet_epsilon: float = 1e-4               # ReEig threshold
     spdnet_trace_normalize: bool = True
-    # ==================== Training Settings ====================
-    epochs: int = 300
-    learning_rate: float = 1e-3  # Typical range: 1e-4 to 1e-2
-    weight_decay: float = 0  # L2 regularization, range: 0 to 1e-3
-    early_stopping_patience: int = 75
-    
-    # ==================== Loss Function ====================
-    loss_type: str = 'cross_entropy'  # 'cross_entropy' or 'focal'
-    label_smoothing: float = 0.0  # For cross_entropy
-    focal_gamma: float = 2.0  # For focal loss
+
+    # ==================== Training ====================
+    epochs: int = 300                   # centralized only; the FL runs use fl_rounds
+    learning_rate: float = 1e-3
+    weight_decay: float = 0.0
+    early_stopping_patience: int = 75   # centralized only
+
+    # ==================== Loss ====================
+    loss_type: str = 'cross_entropy'    # 'cross_entropy' | 'focal'
+    label_smoothing: float = 0.0
+    focal_gamma: float = 2.0
     use_class_weights: bool = False
-    
-    # ==================== Device ====================
-    device: str = 'cuda'  # 'cuda' or 'cpu'
-    
-    # ==================== Paths ====================
+
+    # ==================== Device / paths ====================
+    device: str = 'cuda'
     data_root: str = './data'
     save_root: str = './experiments'
-    
+
+    # ==================== Lifecycle ====================
     def __post_init__(self):
-        """Set up experiment directory and hash after initialization."""
-        self.experiment_dir = os.path.join(
-            self.save_root,
-            self.experiment_name,
-            self.run_name
-        )
+        self.experiment_dir = os.path.join(self.save_root, self.experiment_name,
+                                           self.run_name)
         self.config_hash = self.get_hash()
         self._validate()
 
     def _validate(self):
-        """Validate configuration"""
         if self.batch_size < 1:
             raise ValueError("batch_size must be positive")
         if self.learning_rate <= 0:
             raise ValueError("learning_rate must be positive")
         if self.epochs < 1:
             raise ValueError("epochs must be positive")
-        if self.model_type.lower() not in ['eegnet', 'spdnet']:
-            raise ValueError(f"Unknown model_type: {self.model_type}. Must be 'eegnet' or 'spdnet' (case-insensitive)")
-    
-    def get_hash(self) -> str:
-        """
-        Generate a unique hash for this configuration.
-        
-        Useful for:
-        - Detecting duplicate experiments
-        - Creating unique identifiers
-        - Verifying configuration integrity
-        
-        Returns:
-            8-character hash string
-        """
-        # Create a copy without computed/runtime fields
-        config_dict = self.to_dict()
-        config_dict.pop('experiment_dir', None)
-        config_dict.pop('run_name', None)
-        config_dict.pop('config_hash', None)
-        
-        # Generate MD5 hash
-        config_str = json.dumps(config_dict, sort_keys=True)
-        return hashlib.md5(config_str.encode()).hexdigest()[:8]
-    
-    def to_dict(self) -> Dict[str, Any]:
-        """
-        Convert configuration to dictionary.
-        
-        Returns:
-            Dictionary of all configuration parameters
-        """
-        return asdict(self)
-    
-    def get(self, key: str, default: Any = None) -> Any:
-        """
-        Get attribute value (dict-like interface for compatibility).
-        
-        Args:
-            key: Attribute name
-            default: Default value if attribute doesn't exist
-        
-        Returns:
-            Attribute value or default
-        """
-        return getattr(self, key, default)
-    
-    def save(self, directory: Optional[str] = None) -> str:
-        """
-        Save configuration to JSON file.
-        
-        Args:
-            directory: Directory to save config (default: self.experiment_dir)
-        
-        Returns:
-            Path to saved configuration file
-        """
-        if directory is None:
-            directory = self.experiment_dir
-        
-        os.makedirs(directory, exist_ok=True)
-        
-        config_path = os.path.join(directory, 'config.json')
-        with open(config_path, 'w') as f:
-            json.dump(self.to_dict(), f, indent=2)
-        
-        print(f"Configuration saved to: {config_path}")
-        print(f"Config hash: {self.config_hash}")
-        
-        return config_path
-    
-    @classmethod
-    def load(cls, directory: str) -> 'ExperimentConfig':
-        """
-        Load configuration from JSON file.
-        
-        Args:
-            directory: Directory containing config.json
-        
-        Returns:
-            ExperimentConfig instance
-        """
-        config_path = os.path.join(directory, 'config.json')
-        
-        if not os.path.exists(config_path):
-            raise FileNotFoundError(f"Config file not found: {config_path}")
-        
-        with open(config_path, 'r') as f:
-            config_dict = json.load(f)
-        
-        # Remove computed fields that will be regenerated
-        config_dict.pop('experiment_dir', None)
-        config_dict.pop('config_hash', None)
+        if self.model_type.lower() not in ('eegnet', 'spdnet'):
+            raise ValueError(f"Unknown model_type: {self.model_type!r} "
+                             "(must be 'eegnet' or 'spdnet')")
+        if self.normalization_type not in ('per_trial', 'global'):
+            raise ValueError(f"Unknown normalization_type: {self.normalization_type!r}")
+        if not 0.0 < self.val_size < 1.0 or not 0.0 < self.test_size < 1.0:
+            raise ValueError("val_size and test_size must be in (0, 1)")
+        if self.val_size + self.test_size >= 1.0:
+            raise ValueError("val_size + test_size must leave a non-empty training split")
 
-        # Drop keys no longer defined on the dataclass (e.g. removed
-        # spdnet_n_blocks / spdnet_hidden_dims / fl_bn_mode) so that configs
-        # saved by older code still load.
-        import dataclasses
-        known = {f.name for f in dataclasses.fields(cls)}
-        config_dict = {k: v for k, v in config_dict.items() if k in known}
-
-        return cls(**config_dict)
-    
-    def update(self, **kwargs):
-        """
-        Update configuration parameters.
-        
-        Args:
-            **kwargs: Parameters to update
-        """
-        for key, value in kwargs.items():
-            if hasattr(self, key):
-                setattr(self, key, value)
-            else:
-                import warnings
-                warnings.warn(f"Unknown parameter: {key}")
-        
-        # Recompute hash and experiment_dir after update
-        self.experiment_dir = os.path.join(
-            self.save_root,
-            self.experiment_name,
-            self.run_name
-        )
-        self.config_hash = self.get_hash()
-    
+    # ==================== Model parameters ====================
     def get_model_params(self) -> Dict[str, Any]:
-        """
-        Extract model-specific parameters, excluding None values.
-        
-        Returns:
-            Dictionary of parameters for model creation
+        """Keyword arguments for the model factory, with None values dropped.
+
+        The keys must match create_eegnet / create_spdnet exactly.  Note what is NOT
+        here: `seed` (the runner passes config.seed explicitly), `n_classes`,
+        `n_channels`, `n_timepoints` and `sampling_rate` (all read off the data).
         """
         if self.model_type.lower() == 'eegnet':
             params = {
@@ -268,74 +153,119 @@ class ExperimentConfig:
                 'dropout_rate': self.eegnet_dropout,
                 'dropout_type': self.eegnet_dropout_type,
             }
-            # Remove None values to allow factory function defaults
-            return {k: v for k, v in params.items() if v is not None}
-        
         elif self.model_type.lower() == 'spdnet':
             params = {
                 'hidden_dim': self.spdnet_hidden_dim,
                 'use_batch_norm': self.spdnet_use_batch_norm,
                 'epsilon': self.spdnet_epsilon,
-                'dropout': self.spdnet_dropout,
-                'trace_normalize': self.spdnet_trace_normalize
+                'trace_normalize': self.spdnet_trace_normalize,
             }
-            # Remove None values (so hidden_dim=None falls back to create_spdnet default)
-            return {k: v for k, v in params.items() if v is not None}
-        
         else:
-            raise ValueError(f"Unknown model_type: {self.model_type}")
-    
+            raise ValueError(f"Unknown model_type: {self.model_type!r}")
+
+        # Drop None so the factory defaults apply (e.g. hidden_dim -> n_channels // 2,
+        # kern_length -> ~500 ms at the sampling rate).
+        return {k: v for k, v in params.items() if v is not None}
+
+    # ==================== Serialization ====================
+    def get_hash(self) -> str:
+        """8-character hash of the configuration, excluding computed/runtime fields."""
+        config_dict = self.to_dict()
+        for key in ('experiment_dir', 'run_name', 'config_hash'):
+            config_dict.pop(key, None)
+        return hashlib.md5(
+            json.dumps(config_dict, sort_keys=True).encode()).hexdigest()[:8]
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        """Dict-like access, for callers that treat the config as a mapping."""
+        return getattr(self, key, default)
+
+    def save(self, directory: Optional[str] = None) -> str:
+        directory = directory or self.experiment_dir
+        os.makedirs(directory, exist_ok=True)
+        path = os.path.join(directory, 'config.json')
+        with open(path, 'w') as f:
+            json.dump(self.to_dict(), f, indent=2)
+        print(f"Configuration saved to: {path}  (hash {self.config_hash})")
+        return path
+
+    @classmethod
+    def load(cls, directory: str) -> 'ExperimentConfig':
+        """Load a config, dropping fields this version no longer defines.
+
+        Older runs were saved with knobs that have since been removed (spdnet_dropout,
+        spdnet_classifier_max_norm, dp_per_block_clip, ...).  Silently discarding unknown
+        keys means those runs' configs still load for analysis; it does NOT mean they can
+        be re-run identically, since the mechanism itself changed.
+        """
+        import dataclasses
+
+        path = os.path.join(directory, 'config.json')
+        if not os.path.exists(path):
+            raise FileNotFoundError(f"Config file not found: {path}")
+        with open(path) as f:
+            config_dict = json.load(f)
+
+        for key in ('experiment_dir', 'config_hash'):
+            config_dict.pop(key, None)
+        known = {f.name for f in dataclasses.fields(cls)}
+        return cls(**{k: v for k, v in config_dict.items() if k in known})
+
+    def update(self, **kwargs):
+        import warnings
+        for key, value in kwargs.items():
+            if hasattr(self, key):
+                setattr(self, key, value)
+            else:
+                warnings.warn(f"Unknown configuration parameter: {key}")
+        self.experiment_dir = os.path.join(self.save_root, self.experiment_name,
+                                           self.run_name)
+        self.config_hash = self.get_hash()
+
+    # ==================== Reporting ====================
     def print_summary(self):
-        """Print a formatted summary of the configuration."""
-        print("\n" + "="*70)
-        print(f"Experiment Configuration: {self.experiment_name}")
-        print("="*70)
-        print(f"Run: {self.run_name}")
+        print("\n" + "=" * 70)
+        print(f"Experiment: {self.experiment_name}  (run {self.run_name})")
         print(f"Config hash: {self.config_hash}")
         if self.description:
             print(f"Description: {self.description}")
-        
-        print("\n" + "-"*70)
-        print("Dataset:")
-        print(f"  Name: {self.dataset}")
-        print(f"  Subjects: {self.subjects}")
-        print(f"  Task: {self.task}") 
-        print(f"  Split type: {self.split_type}")
-        print(f"  Data type: {self.data_type}")
-        print(f"  Normalization: {self.normalization_type}")
-        print(f"  Filters: {self.fmin}-{self.fmax} Hz")
-        if self.resample:
-            print(f"  Resampling: {self.resample} Hz")
-        
-        print("\n" + "-"*70)
-        print("Model:")
-        print(f"  Type: {self.model_type}")
+
+        print("\n" + "-" * 70)
+        print("Data:")
+        print(f"  Dataset:        {self.dataset}  subjects={self.subjects}")
+        print(f"  Task:           {self.task}   type={self.data_type}")
+        print(f"  Band-pass:      {self.fmin}-{self.fmax} Hz"
+              + (f"   resampled to {self.resample} Hz" if self.resample else "   native rate"))
+        print(f"  Normalization:  {self.normalization_type}")
+        if self.model_type.lower() == 'spdnet':
+            print(f"  Covariance:     {self.cov_estimator} "
+                  f"(shrinkage={self.cov_shrinkage}, reg={self.cov_regularization})")
+        print(f"  Split:          {1 - self.val_size - self.test_size:.2f}/"
+              f"{self.val_size}/{self.test_size}  (seed {self.data_split_seed})")
+
+        print("\n" + "-" * 70)
+        print(f"Model: {self.model_type}")
         if self.model_type.lower() == 'eegnet':
-            print(f"  F1: {self.eegnet_F1}, D: {self.eegnet_D}, F2: {self.eegnet_F2}")
+            print(f"  F1={self.eegnet_F1}  D={self.eegnet_D}  F2={self.eegnet_F2}")
             print(f"  Dropout: {self.eegnet_dropout} ({self.eegnet_dropout_type})")
-        elif self.model_type.lower() == 'spdnet':
-            print(f"  Hidden dim: {self.spdnet_hidden_dim if self.spdnet_hidden_dim is not None else 'auto (n_channels//2)'}")
-            print(f"  Batch norm: {self.spdnet_use_batch_norm}")
-            print(f"  Dropout: {self.spdnet_dropout}")
-            print(f"  Seed: {self.spdnet_seed if self.spdnet_seed is not None else self.seed}") 
-        
-        print("\n" + "-"*70)
+        else:
+            print(f"  hidden_dim: "
+                  f"{self.spdnet_hidden_dim if self.spdnet_hidden_dim is not None else 'auto (n_channels // 2)'}")
+            print(f"  SPD batch norm: {self.spdnet_use_batch_norm}   "
+                  f"trace-normalize: {self.spdnet_trace_normalize}")
+            print(f"  No dropout, no head constraint")
+
+        print("\n" + "-" * 70)
         print("Training:")
-        print(f"  Epochs: {self.epochs}")
-        print(f"  Learning rate: {self.learning_rate}")
-        print(f"  Weight decay: {self.weight_decay}")
-        print(f"  Batch size: {self.batch_size}")
-        print(f"  Early stopping patience: {self.early_stopping_patience}")
-        print(f"  Loss: {self.loss_type}")
-        if self.loss_type == 'cross_entropy' and self.label_smoothing > 0:
-            print(f"  Label smoothing: {self.label_smoothing}")
-        if self.loss_type == 'focal':
-            print(f"  Focal gamma: {self.focal_gamma}")
-        
-        print("\n" + "-"*70)
-        print("Reproducibility:")
-        print(f"  Seed: {self.seed}")
-        print(f"  Deterministic: {self.deterministic}")
-        print(f"  Device: {self.device}")
-        
-        print("="*70 + "\n")
+        print(f"  lr={self.learning_rate}  weight_decay={self.weight_decay}  "
+              f"batch_size={self.batch_size}")
+        print(f"  Loss: {self.loss_type}"
+              + (f"  (label smoothing {self.label_smoothing})"
+                 if self.loss_type == 'cross_entropy' and self.label_smoothing > 0 else "")
+              + (f"  (gamma {self.focal_gamma})" if self.loss_type == 'focal' else ""))
+        print(f"  Seed: {self.seed}   deterministic: {self.deterministic}   "
+              f"device: {self.device}")
+        print("=" * 70 + "\n")

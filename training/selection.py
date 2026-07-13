@@ -7,10 +7,14 @@ epoch by val_loss, centralized-synthetic by val_acc, and the federated runner
 reported the best round by *test* accuracy (selection on the test set, which
 biases the headline numbers upward).
 
-This module defines one policy — best = argmax of a validation metric — used by
-both the centralized loop and the federated server.  Default metric is
-validation accuracy.  (Macro-F1 is still computed and reported as a test metric,
-but it never drives model selection.)
+This module defines one policy -- best = argmax of a validation metric -- used by
+both the centralized loop and the federated server.  Default metric is validation
+accuracy.  Macro-F1 is computed and reported, but never drives selection.
+
+NOTE for the federated path: the FL runs REPORT the final round, not the selected
+one.  The server still records the selected round (on 'global_val_acc', the pooled
+validation accuracy -- the same estimator family as the reported 'global_test_acc')
+so a selected-round table can be produced later without re-running anything.
 
 `SELECTION_METRIC` is the validation key; `select_best` works on either:
   * an epoch history dict of lists (centralized), or
@@ -28,7 +32,8 @@ __all__ = [
     "select_best",
 ]
 
-# Centralized loops log 'val_acc'; the FL server logs 'avg_val_acc'.
+# Centralized loops log 'val_acc'; the FL server logs 'global_val_acc' (pooled) and
+# passes it explicitly, so this default only governs the centralized path.
 SELECTION_METRIC = "val_acc"
 
 

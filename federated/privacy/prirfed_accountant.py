@@ -1,9 +1,9 @@
 # file: federated/privacy/prirfed_accountant.py
 """
 PriRFed-native privacy accounting (Huang et al. 2026, Theorem 7) as a COMPARISON
-baseline for DP-FedRie, at full client participation (rho = s/N = 1).
+baseline for DP-RFedProj, at full client participation (rho = s/N = 1).
 
-This module is additive: it never touches the DP-FedRie accountant
+This module is additive: it never touches the DP-RFedProj accountant
 (`accountant.py`).  It reuses that accountant's exact per-step / per-round
 primitives where -- and only where -- the units genuinely match, and adds the one
 piece that is structurally PriRFed's: the Theorem-7 outer wrapper over rounds.
@@ -13,7 +13,7 @@ WHAT IS BEING COMPARED (and what is held identical)
 The two frameworks black-box DIFFERENT objects that, under a matched mechanism,
 carry the SAME trade-off function:
 
-  * DP-FedRie  releases the gradient stream and composes ALL T*tau local steps as
+  * DP-RFedProj  releases the gradient stream and composes ALL T*tau local steps as
     one exact tensor power   C_q(G_mu0)^{otimes (T*tau)} ,  converted to (eps,delta)
     ONCE at the very end.
 
@@ -53,7 +53,7 @@ admissible epsilon.
 CO-INCIDENCE CHECK (built-in correctness test)
 ----------------------------------------------
 At T = 1 there is no outer composition, so the basic branch with dhat -> 0 gives
-eps' = epsilon(target_delta, tau), which is EXACTLY DP-FedRie's budget at
+eps' = epsilon(target_delta, tau), which is EXACTLY DP-RFedProj's budget at
 n_steps = tau.  Hence sigma_A == sigma_B at T = 1, and sigma_A >= sigma_B grows
 monotonically with T.  (`test_prirfed_accountant.py` pins this down.)
 
@@ -113,7 +113,7 @@ def prirfed_theorem7_epsilon(
     """PriRFed Theorem-7 epsilon for a given mechanism, at client sampling rate rho.
 
     The per-round per-client inner budget is the EXACT C_q(G_mu0)^{otimes tau} read
-    off `acc` (the same accountant DP-FedRie uses, with n_steps = tau), giving a
+    off `acc` (the same accountant DP-RFedProj uses, with n_steps = tau), giving a
     per-round (eps_r, delta_r).  Theorem 7 then:
       1. amplifies by client subsampling:  eps_tilde = log(1 + rho(e^{eps_r}-1)),
          delta_tilde = rho*delta_r ;
@@ -210,13 +210,13 @@ def calibrate_sigma_prirfed(
 ) -> Tuple[float, float, Dict[str, float]]:
     """Smallest sigma meeting (target_eps, target_delta) under PriRFed Theorem 7.
 
-    Same monotonicity as DP-FedRie's calibrate_sigma: larger sigma -> smaller mu0
+    Same monotonicity as DP-RFedProj's calibrate_sigma: larger sigma -> smaller mu0
     -> smaller per-round eps_r -> smaller eps'.  Returns (sigma, realized_eps,
-    info).  The mechanism (mu0, q) is the SAME as DP-FedRie's; only the outer
-    accounting differs, so any sigma gap vs DP-FedRie is purely the accounting tax.
+    info).  The mechanism (mu0, q) is the SAME as DP-RFedProj's; only the outer
+    accounting differs, so any sigma gap vs DP-RFedProj is purely the accounting tax.
 
     Note: at large T the Theorem-7 round-composition is very loose, so the noise
-    needed can be orders of magnitude above DP-FedRie's.  `sigma_hi` is therefore
+    needed can be orders of magnitude above DP-RFedProj's.  `sigma_hi` is therefore
     raised ADAPTIVELY (x4 until feasible, capped at `sigma_hi_cap`) rather than
     failing -- the tax is the quantity of interest precisely when it is large.
     """
@@ -248,7 +248,7 @@ def calibrate_sigma_prirfed(
     sigma = float(brentq(lambda s: eps_at(s) - target_eps,
                          sigma_lo, sigma_hi, xtol=tol))
     # round sigma UP until the target is honoured exactly (same guard as the
-    # DP-FedRie calibrator, so the reported budget is never optimistic).
+    # DP-RFedProj calibrator, so the reported budget is never optimistic).
     realized = eps_at(sigma)
     guard = 0
     while realized > target_eps and guard < 64:
@@ -262,7 +262,7 @@ def calibrate_sigma_prirfed(
 
 
 # --------------------------------------------------------------------------- #
-#  Side-by-side: DP-FedRie (shared) vs PriRFed-native, same target
+#  Side-by-side: DP-RFedProj (shared) vs PriRFed-native, same target
 # --------------------------------------------------------------------------- #
 @dataclass(frozen=True)
 class PriRFedBudget:
@@ -277,7 +277,7 @@ class PriRFedBudget:
     q: float
     target_eps: float
     target_delta: float
-    # DP-FedRie (Option B, the shared accountant): one exact T*tau tensor
+    # DP-RFedProj (Option B, the shared accountant): one exact T*tau tensor
     sigma_ours: float       # == sigma_B
     mu0_ours: float
     realized_eps_ours: float
@@ -308,17 +308,21 @@ def compare_accountants(
     T: int, local_epochs: int,
     target_eps: float, target_delta: float,
     n_clients: int = 1, client_fraction: float = 1.0,
-    bound: str = "upper", h: float = 0.01, n_dhat: int = 96,
+    h: float = 0.01, n_dhat: int = 96,
 ) -> PriRFedBudget:
     """Calibrate sigma under BOTH accountants at the SAME target, full participation.
 
-    DP-FedRie side reuses the exact calibrator (`calibrate_sigma`) with the full
+    DP-RFedProj side reuses the exact calibrator (`calibrate_sigma`) with the full
     n_steps = T*tau tensor (Option B / shared accountant -> sigma_B).  PriRFed side
     uses `calibrate_sigma_prirfed` (Thm 7 over T rounds -> sigma_A).  The mechanism
     (C, B, q, tau) is held identical; only the outer accounting differs.
 
-    tau = local_epochs * ceil(m_max/B) and q = B/m_star, matching the DP-FedRie
+    tau = local_epochs * ceil(m_max/B) and q = B/m_star, matching the DP-RFedProj
     convention exactly (largest client for composition, smallest for subsampling).
+
+    C enters BOTH calibrators only through mu0 = 2C/(B*sigma), so sigma_A and sigma_B
+    are both LINEAR in C and the reported tax sigma_A/sigma_B is C-invariant.  The
+    comparison therefore isolates the ACCOUNTING and says nothing about the clip.
     """
     from federated.privacy.accountant import (
         calibrate_sigma, n_steps_conservative,
@@ -328,17 +332,17 @@ def compare_accountants(
     n_steps = n_steps_conservative(T, local_epochs, m_max, B)   # == T * tau
     q = subsampling_rate(B, m_star)
 
-    # --- DP-FedRie (shared accountant, sigma_B) ---
+    # --- DP-RFedProj (shared accountant, sigma_B) ---
     sigma_b, eps_b = calibrate_sigma(
         C=C, B=B, m_star=m_star, n_steps=n_steps,
-        target_eps=target_eps, target_delta=target_delta, h=h, bound=bound)
+        target_eps=target_eps, target_delta=target_delta, h=h)
     mu0_b = mu0_from_clip(C, B, sigma_b)
 
     # --- PriRFed-native, rho = 1 (HEADLINE, sound under observable participation) ---
     sigma_a, eps_a, info = calibrate_sigma_prirfed(
         C=C, B=B, m_star=m_star, tau=tau, T=T,
         target_eps=target_eps, target_delta=target_delta,
-        rho=1.0, h=h, bound=bound, n_dhat=n_dhat)
+        rho=1.0, h=h, n_dhat=n_dhat)
     mu0_a = mu0_from_clip(C, B, sigma_a)
 
     # --- client participation rho = s/N (ceil to match the server's selection) ---
@@ -354,7 +358,7 @@ def compare_accountants(
             sigma_a_rho, eps_a_rho, info_rho = calibrate_sigma_prirfed(
                 C=C, B=B, m_star=m_star, tau=tau, T=T,
                 target_eps=target_eps, target_delta=target_delta,
-                rho=rho, h=h, bound=bound, n_dhat=n_dhat)
+                rho=rho, h=h, n_dhat=n_dhat)
             branch_rho = info_rho["branch"]
             ratio_rho = (sigma_a_rho / sigma_b) if sigma_b > 0 else float("inf")
         except ValueError:

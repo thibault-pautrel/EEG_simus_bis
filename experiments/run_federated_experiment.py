@@ -1,38 +1,106 @@
 # file: experiments/run_federated_experiment.py
 """
-Run federated learning experiment for EEG motor imagery classification.
+Entry point for federated SPDNet / EEGNet experiments, with or without
+record-level differential privacy (DP-RFedProj).
 
-This trains a global model using federated learning across multiple clients,
-where each client holds the data of a group of subjects (subject-based non-IID
-partitioning).
+Data source is exactly one of:
+  --dataset            a MOABB motor-imagery dataset; clients = groups of subjects
+                       (subject-based, non-IID partitioning).
+  --synthetic-clients  a pre-generated synthetic SPD .npz; each stored client
+                       becomes an FL client.
 
-Key features:
-- Supports both EEGNet (Euclidean) and SPDNet (Riemannian) models
-- Aggregation strategies: fedavg, projavg, rlavg, retavg
-- Per-round evaluation on each client's test set
-- Tracks metrics across communication rounds
+Models
+  spdnet   single BiMap(d -> hidden_dim) block on SPD covariances; the BiMap weight
+           is an unparametrized Stiefel point, re-projected by the polar factor after
+           every optimiser step.  No dropout, no head max-norm.
+  eegnet   the Lawhern et al. (2018) CNN on raw trials; dropout and the Keras
+           max-norm constraints are part of the architecture and apply in every arm.
+
+Aggregation (federated/aggregation.py): fedavg | projavg | rlavg | retavg.
+BatchNorm is never aggregated -- it stays local to each client (FedBN).
+
+Differential privacy (--dp-enabled).  Record-level, substitution adjacency, over
+the FEDERATED parameters only.  Each local step draws an independent size-B
+minibatch without replacement, projects the per-sample gradients onto the tangent
+space at the current iterate, clips the joint norm to C, averages, and adds ambient
+Gaussian noise projected back onto the tangent space:
+
+    g~ = (1/B) sum_l clip_C( P_x grad f(x; z_l) ) + P_x xi,   xi ~ N(0, sigma^2 I).
+
+sigma is calibrated once, before training, so that the composition of the
+T * local_epochs * ceil(m_max/B) subsampled-Gaussian steps meets (target_eps,
+target_delta) -- see federated/privacy/orchestration.py.  C is a FIXED
+hyperparameter: the median of the per-sample gradient norms measured once, on the
+held-out (public) split of the initial global model.  It is never recalibrated.
 """
 
+from __future__ import annotations
+
+import json
 import os
 import sys
 from pathlib import Path
+from typing import Any, Dict, List
+
+import numpy as np
 import torch
 import torch.nn as nn
-import numpy as np
-from typing import Dict, List, Any, Optional
-import json
-from datetime import datetime
 
-# Add parent to path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
-from models.eegnet import create_eegnet
-from models.spdnet import create_spdnet, fix_batch_norm_dtype, SPDNET_AVAILABLE
+from data.registry import DATASET_CONFIGS
 from federated.fl_config import FLConfig
-from federated.client import FLClient, DATASET_SAMPLING_RATES
 from federated.server import FLServer, create_fl_clients
-from utils.reproducibility import set_seed, log_environment
-from data.data_utils import DATASET_CONFIGS
+from models.eegnet import create_eegnet
+from models.spdnet import create_spdnet, fix_batch_norm_dtype
+from utils.reproducibility import log_environment, set_seed
+
+
+def _global_n_classes(clients: List[Any], verbose: bool = True) -> int:
+    """Size of the GLOBAL label space, as the union over clients.
+
+    Under subject-based label skew a single client can be missing a class, so
+    deriving the head width from one client would build too small a classifier and
+    crash training.  Labels are contiguous 0..K-1 by construction (filter_binary_task
+    remaps them), so max + 1 is the head width; a gap would only over-allocate.
+    """
+    seen = set()
+    for c in clients:
+        seen.update(c.info.get("classes") or range(c.info["n_classes"]))
+    if not seen:
+        raise ValueError("No labels found on any client.")
+    n_classes = max(seen) + 1
+    if verbose and n_classes != clients[0].info["n_classes"]:
+        print(f"[info] global n_classes={n_classes} (client 0 saw "
+              f"{clients[0].info['n_classes']}); using the union across clients.")
+    return int(n_classes)
+
+
+def _build_global_model(config: FLConfig, data_info: Dict[str, Any],
+                        n_classes: int, device: torch.device,
+                        verbose: bool = True) -> nn.Module:
+    if config.model_type.lower() == "spdnet":
+        model = create_spdnet(
+            n_classes=n_classes,
+            n_channels=data_info["n_channels"],
+            seed=config.seed,
+            **config.get_model_params(),
+        )
+        model.to(device)
+        fix_batch_norm_dtype(model, device)          # SPD batch-norm dtype, if enabled
+        if verbose:
+            print(f"[SPDNet] single BiMap block: {data_info['n_channels']} -> "
+                  f"{model.hidden_dim}")
+    else:
+        model = create_eegnet(
+            n_classes=n_classes,
+            n_channels=data_info["n_channels"],
+            n_timepoints=data_info["n_timepoints"],
+            sampling_rate=data_info["sampling_rate"],
+            **config.get_model_params(),
+        )
+        model.to(device)
+    return model
 
 
 def run_federated_experiment(
@@ -41,52 +109,40 @@ def run_federated_experiment(
     subjects: List[int],
     save_dir: str,
     verbose: bool = True,
-    synthetic_clients=None,
+    synthetic_clients: str | None = None,
 ) -> Dict[str, Any]:
+    """Run one federated experiment end to end and write its artefacts to `save_dir`.
+
+    Returns the results dict (also saved as fl_results.json).
     """
-    Run a federated learning experiment.
-    
-    Args:
-        config: FLConfig with experiment parameters
-        dataset_name: MOABB dataset name
-        subjects: List of all subject IDs
-        save_dir: Directory to save results
-        verbose: Whether to print progress
-        
-    Returns:
-        Dictionary containing experiment results
-    """
-    # Setup
     os.makedirs(save_dir, exist_ok=True)
     set_seed(config.seed, deterministic=config.deterministic)
-    
-    device = torch.device(config.device if torch.cuda.is_available() else 'cpu')
-    is_spdnet = config.model_type.lower() == 'spdnet'
+
+    device = torch.device(config.device if torch.cuda.is_available() else "cpu")
 
     if verbose:
-        print(f"\n{'='*70}")
+        print(f"\n{'=' * 70}")
         print("FEDERATED LEARNING EXPERIMENT")
-        print(f"{'='*70}")
-        print(f"Dataset: {dataset_name}")
-        print(f"Subjects: {subjects}")
-        print(f"Model: {config.model_type}")
+        print(f"{'=' * 70}")
+        print(f"Dataset:             {dataset_name}")
+        print(f"Model:               {config.model_type}")
+        print(f"Aggregation:         {config.fl_aggregation}")
+        print(f"Rounds:              {config.fl_rounds}")
+        print(f"Local epochs:        {config.fl_local_epochs}")
         print(f"Subjects per client: {config.fl_subjects_per_client}")
-        print(f"Aggregation: {config.fl_aggregation}")
-        print(f"Rounds: {config.fl_rounds}")
-        print(f"Local epochs: {config.fl_local_epochs}")
-        print(f"Device: {device}")
-        print(f"{'='*70}\n")
-    
-    # Save configuration
+        print(f"DP:                  {'on' if config.dp_enabled else 'off'}")
+        print(f"Device:              {device}")
+        print(f"{'=' * 70}\n")
+
     config.save(save_dir)
     log_environment(save_dir)
-    
-    # Create clients: synthetic SPD splits, or real EEG via MOABB.
+
+    # ---- clients: synthetic SPD splits, or real EEG via MOABB ----------------
     if synthetic_clients is not None:
-        from federated.server import create_fl_clients_synthetic
         from data.synthetic import load_clients
-        splits = load_clients(synthetic_clients)
-        clients = create_fl_clients_synthetic(splits, config, device, verbose=verbose)
+        from federated.server import create_fl_clients_synthetic
+        clients = create_fl_clients_synthetic(
+            load_clients(synthetic_clients), config, device, verbose=verbose)
     else:
         clients = create_fl_clients(
             dataset_name=dataset_name,
@@ -94,332 +150,225 @@ def run_federated_experiment(
             subjects_per_client=config.fl_subjects_per_client,
             config=config,
             device=device,
-            verbose=verbose
+            verbose=verbose,
         )
-    
-    if len(clients) == 0:
-        raise ValueError("No clients created. Check subject list.")
-    
-    # Get data info from first client (n_channels/n_timepoints/sampling_rate are
-    # shared across clients). n_classes, however, must be the GLOBAL label-space
-    # size: under label skew a single client may be missing a class, so deriving
-    # it from one client would build too small a head and crash training. Take
-    # the union of classes seen across all clients.
-    data_info = clients[0].info
-    _seen = set()
-    for c in clients:
-        _seen.update(c.info.get('classes') or range(c.info['n_classes']))
-    n_classes = (max(_seen) + 1) if _seen else data_info['n_classes']
-    if n_classes != data_info['n_classes'] and verbose:
-        print(f"[info] global n_classes={n_classes} (client 0 saw "
-              f"{data_info['n_classes']}); using the union across clients.")
-    
-    # Create global model
-    if is_spdnet:
-        spdnet_params = config.get_model_params()   # may contain hidden_dim (else create_spdnet defaults)
-        global_model = create_spdnet(
-            n_classes=n_classes,
-            n_channels=data_info['n_channels'],
-            seed=config.seed,
-            **spdnet_params
-        )
-        # Head max-norm. Set EXPLICITLY rather than relying on get_model_params()'s
-        # field->kwarg mapping, so the knob works regardless of how that method
-        # selects fields. None (the default) leaves apply_constraints() a NO-OP, so
-        # every pre-existing SPDNet run -- centralized, FL non-DP, FL DP -- is
-        # reproduced bit-for-bit: the attribute is a plain float, not a Parameter or
-        # Buffer, so state_dict() is unchanged and old checkpoints still load.
-        global_model.classifier_max_norm = getattr(
-            config, "spdnet_classifier_max_norm", None)
-        print(f"[SPDNet] single layer: {data_info['n_channels']} -> {global_model.hidden_dim}")
-        if global_model.classifier_max_norm is not None:
-            # FAIL FAST. Both training paths invoke the constraint through
-            #     if hasattr(model, "apply_constraints"): model.apply_constraints()
-            # (client.py:341 for non-DP, dp_grad.dp_local_step for DP). On a spdnet.py
-            # that predates apply_constraints(), that hasattr is False -- so the line
-            # above sets a plain attribute NOTHING EVER READS, the run completes, the
-            # flag is faithfully recorded in fl_results.json's config, and the output is
-            # BIT-IDENTICAL to the max-norm-off run. A silent no-op that looks like a
-            # negative result is the worst possible failure mode, so refuse to start.
-            if not hasattr(global_model, "apply_constraints"):
-                raise RuntimeError(
-                    "--spdnet-classifier-max-norm was given "
-                    f"(={global_model.classifier_max_norm}), but this SPDNet has no "
-                    "apply_constraints() method, so the constraint would be SILENTLY "
-                    "IGNORED and the run would be bit-identical to max-norm-off. "
-                    "Deploy the spdnet.py that defines apply_constraints()."
-                )
-            _rows = global_model.classifier.weight.shape[0]
-            print(f"[SPDNet] classifier max-norm: {global_model.classifier_max_norm} "
-                  f"(row-wise, applied after every optimiser step; free in the DP "
-                  f"budget -- post-processing of an already-private iterate)")
-            print(f"[SPDNet]   -> this bounds ||W_cls||_F by "
-                  f"sqrt({_rows}) * {global_model.classifier_max_norm} = "
-                  f"{_rows ** 0.5 * float(global_model.classifier_max_norm):.4f}; "
-                  f"if head_norm in round_history ever EXCEEDS that, the constraint "
-                  f"is not being applied.")
+    if not clients:
+        raise ValueError("No clients created. Check the subject list.")
 
-        # Fix BatchNorm dtype if needed
-        global_model.to(device)
-        fix_batch_norm_dtype(global_model, device)
-    else:
-        global_model = create_eegnet(
-            n_classes=n_classes,
-            n_channels=data_info['n_channels'],
-            n_timepoints=data_info['n_timepoints'],
-            sampling_rate=data_info['sampling_rate'],
-            **config.get_model_params()
-        )
-    
-    global_model.to(device)
-    
+    # n_channels / n_timepoints / sampling_rate are shared across clients; the label
+    # space is not (see _global_n_classes).
+    data_info = clients[0].info
+    n_classes = _global_n_classes(clients, verbose=verbose)
+
+    # ---- global model --------------------------------------------------------
+    global_model = _build_global_model(config, data_info, n_classes, device, verbose)
     n_params = sum(p.numel() for p in global_model.parameters())
     if verbose:
-        print(f"\nGlobal Model: {global_model.__class__.__name__}")
-        print(f"Parameters: {n_params:,}")
-    
-    # Set model for all clients
+        print(f"\nGlobal model: {global_model.__class__.__name__} "
+              f"({n_params:,} parameters)\n")
+
     for client in clients:
         client.set_model(global_model)
 
-    # ---- DP setup (DP-FedRie): derive m_star/m_max, median-C, calibrate sigma ----
+    # ---- DP setup: fixed clip C, calibrated sigma, realized (eps, delta) ------
+    # Runs BEFORE any training: C is the median per-sample gradient norm on the
+    # held-out split of the INITIAL global model, and is held fixed thereafter (the
+    # convergence theorem treats it as a hyperparameter).  setup_dp writes the clip
+    # and the noise std onto the config; DPFLClient reads them each round.
     dp_budget = None
-    if getattr(config, "dp_enabled", False):
+    if config.dp_enabled:
         from federated.privacy.orchestration import setup_dp
         dp_budget = setup_dp(config, clients, global_model,
                              nn.CrossEntropyLoss(), device, verbose=verbose)
-    
-    # Create server
-    server = FLServer(
-        global_model=global_model,
-        config=config,
-        device=device
-    )
-    
-    # Loss function
+
+    # ---- federated training --------------------------------------------------
+    server = FLServer(global_model=global_model, config=config, device=device)
     criterion = nn.CrossEntropyLoss()
-    
-    # Run federated training
+
     if verbose:
-        print(f"\n{'='*70}")
-        print("Starting Federated Training")
-        print(f"{'='*70}")
-    
+        print(f"\n{'=' * 70}")
+        print("Starting federated training")
+        print(f"{'=' * 70}")
+
     for round_num in range(1, config.fl_rounds + 1):
-        round_metrics = server.run_round(
-            round_num=round_num,
-            clients=clients,
-            criterion=criterion,
-            verbose=verbose
-        )
-    
-    # Get final results
+        server.run_round(round_num=round_num, clients=clients,
+                         criterion=criterion, verbose=verbose)
+
+    # ---- results -------------------------------------------------------------
+    # HEADLINE = the FINAL round.  The validation-selected round is recorded too, so
+    # a selected-round table can be produced later without re-running, but it is not
+    # the reported number.
     final_metrics = server.get_final_metrics()
-    best_round, _sel = server.get_selected_round(
-        select_metric='avg_val_acc', report_metrics=('global_test_acc', 'avg_test_f1')
+    sel_round, sel_metrics = server.get_selected_round(
+        select_metric="global_val_acc",
+        report_metrics=("global_test_acc", "global_test_f1"),
     )
-    best_acc, best_f1 = _sel['global_test_acc'], _sel['avg_test_f1']
-    
-    # Save global model
-    model_path = os.path.join(save_dir, 'global_model_final.pt')
-    server.save_global_model(model_path)
-    
-    # Save training history
-    history_path = os.path.join(save_dir, 'fl_history.json')
-    with open(history_path, 'w') as f:
+
+    server.save_global_model(os.path.join(save_dir, "global_model_final.pt"))
+    with open(os.path.join(save_dir, "fl_history.json"), "w") as f:
         json.dump(server.round_history, f, indent=2)
-    
-    # Compile FL info
-    fl_info = {
-        'n_clients': len(clients),
-        'subjects_per_client': config.fl_subjects_per_client,
-        'total_rounds': config.fl_rounds,
-        'local_epochs': config.fl_local_epochs,
-        'aggregation': config.fl_aggregation,
-        'client_subjects': [c.subjects for c in clients],
-        'client_train_samples': [c.n_samples for c in clients]
+
+    results = {
+        "config": config.to_dict(),
+        "model": {
+            "type": config.model_type,
+            "n_classes": n_classes,
+            "n_parameters": n_params,
+        },
+        "fl_info": {
+            "n_clients": len(clients),
+            "subjects_per_client": config.fl_subjects_per_client,
+            "rounds": config.fl_rounds,
+            "local_epochs": config.fl_local_epochs,
+            "aggregation": config.fl_aggregation,
+            "client_subjects": [c.subjects for c in clients],
+            "client_train_samples": [c.n_samples for c in clients],
+        },
+        "dp_budget": dp_budget,
+        "final_metrics": final_metrics,                    # <- reported
+        "selected_round": {"round": sel_round, **sel_metrics},   # <- reference only
+        "round_history": server.round_history,
     }
 
-    # Compile results
-    results = {
-        'config': config.to_dict(),
-        'model': {
-            'type': config.model_type,
-            'n_parameters': n_params,
-            'architecture': str(global_model)[:200] + '...' if len(str(global_model)) > 200 else str(global_model)
-        },
-        'fl_info': fl_info,
-        'dp_budget': dp_budget,
-        'training': {
-            'best_round': best_round,
-            'best_test_acc': best_acc,
-            'best_test_f1': best_f1,
-        },
-        'final_metrics': final_metrics,
-        'round_history': server.round_history
-    }
-    
-    # Save final results
-    results_path = os.path.join(save_dir, 'fl_results.json')
-    with open(results_path, 'w') as f:
-        json.dump(results, f, indent=2, default=lambda x: float(x) if isinstance(x, np.floating) else x)
-    
-    # Print summary
+    with open(os.path.join(save_dir, "fl_results.json"), "w") as f:
+        json.dump(results, f, indent=2,
+                  default=lambda x: float(x) if isinstance(x, np.floating) else x)
+
     if verbose:
-        print(f"\n{'='*70}")
-        print("Federated Learning Experiment Complete!")
-        print(f"{'='*70}")
-        print(f"Best Round: {best_round}")
-        print(f"Best Test Accuracy: {best_acc:.4f}")
-        print(f"Best Test F1 (macro): {best_f1:.4f}")
-        print(f"Final Test Accuracy: {final_metrics.get('global_test_acc', 0):.4f}")
-        print(f"Final Test F1: {final_metrics.get('avg_test_f1', 0):.4f}")
-        print(f"Results saved to: {save_dir}")
-        print(f"{'='*70}\n")
-    
+        print(f"\n{'=' * 70}")
+        print("Experiment complete")
+        print(f"{'=' * 70}")
+        print(f"Final test acc (pooled): {final_metrics.get('global_test_acc', float('nan')):.4f}")
+        print(f"Final test F1 (macro):   {final_metrics.get('global_test_f1', float('nan')):.4f}")
+        print(f"[ref] val-selected round {sel_round}: "
+              f"acc={sel_metrics['global_test_acc']:.4f}, "
+              f"F1={sel_metrics['global_test_f1']:.4f}")
+        if dp_budget is not None:
+            print(f"DP: C={dp_budget['C']:.4g}  sigma={dp_budget['sigma']:.4g}  "
+                  f"mu0={dp_budget['mu0']:.4g}  "
+                  f"(eps={dp_budget['realized_eps']:.4g}, "
+                  f"delta={dp_budget['delta']:.0e})")
+        print(f"Results: {save_dir}")
+        print(f"{'=' * 70}\n")
+
     return results
 
+
+# --------------------------------------------------------------------------- #
+#  CLI
+# --------------------------------------------------------------------------- #
 def _build_arg_parser():
     import argparse
-    from data.registry import DATASET_CONFIGS
+
     p = argparse.ArgumentParser(
-        description="Run a federated SPDNet/EEGNet experiment (real EEG or synthetic SPD clients).",
+        description="Federated SPDNet/EEGNet experiment (real EEG or synthetic SPD "
+                    "clients), with optional record-level DP.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
 
-    # Data source: exactly one of --dataset / --synthetic-clients
+    # -- data source: exactly one of --dataset / --synthetic-clients -----------
     p.add_argument("--dataset", type=str, default=None, choices=sorted(DATASET_CONFIGS),
                    help="MOABB dataset (real EEG); clients = groups of subjects.")
     p.add_argument("--synthetic-clients", type=str, default=None,
-                   help="Path to a synthetic SPD .npz; each stored client becomes an FL client. "
-                        "Mutually exclusive with --dataset.")
+                   help="Path to a synthetic SPD .npz; each stored client becomes an "
+                        "FL client. Mutually exclusive with --dataset.")
     p.add_argument("--subjects", type=int, nargs="+", default=None,
                    help="Subject IDs (real EEG). Default: all subjects of the dataset.")
     p.add_argument("--task", type=str, default="all_classes",
                    choices=["binary", "all_classes", "no_rest"])
 
-    # Federated
+    # -- federated -------------------------------------------------------------
     p.add_argument("--aggregation", type=str, default="fedavg",
                    choices=["fedavg", "projavg", "rlavg", "retavg"])
     p.add_argument("--subjects-per-client", type=int, default=5,
                    help="Real EEG only; subjects grouped per client.")
     p.add_argument("--rounds", type=int, default=50)
     p.add_argument("--local-epochs", type=int, default=6)
-    p.add_argument("--client-fraction", type=float, default=1.0)
+    p.add_argument("--client-fraction", type=float, default=1.0,
+                   help="Fraction of clients sampled per round. Participation is "
+                        "observable to the server (HBC), so it brings NO privacy "
+                        "amplification; it is a utility/systems knob only.")
     p.add_argument("--local-fc", dest="local_fc", action="store_true",
                    help="Keep the classifier head strictly local (personalized pFL); "
-                        "only BiMap/conv weights are aggregated. Default: aggregate the head.")
+                        "only BiMap/conv weights are aggregated. Default: full-FC "
+                        "(the head is aggregated and inside the DP scope).")
     p.add_argument("--weight-by-samples", action="store_true",
                    help="Weight aggregation by client sample count (default: uniform).")
     p.add_argument("--local-val-size", type=float, default=0.10,
-                   help="Validation fraction of the global split (shared with centralized "
-                        "val_size; keep equal across runs for a fair comparison).")
+                   help="Validation fraction of the GLOBAL split, shared with the "
+                        "centralized runs. Also the public split used for the DP clip "
+                        "constant and the BatchNorm freeze.")
     p.add_argument("--local-test-size", type=float, default=0.15,
-                   help="Test fraction of the global split (shared with centralized test_size).")
+                   help="Test fraction of the global split (shared with centralized).")
 
-    # Model
+    # -- model -----------------------------------------------------------------
     p.add_argument("--model", type=str, default="spdnet", choices=["spdnet", "eegnet"])
     p.add_argument("--hidden-dim", type=int, default=None,
                    help="SPDNet BiMap output dim (<= n_channels). Default: n_channels//2.")
-    p.add_argument("--epsilon", type=float, default=1e-4)
-    p.add_argument("--use-batch-norm", action="store_true")
-    p.add_argument("--spdnet-classifier-max-norm", type=float, default=None,
-                   help="Row-wise max-norm on the SPDNet classifier, applied after "
-                        "every optimiser step (EEGNet has always had one at 0.25; "
-                        "SPDNet had none). Default None = NO-OP, so existing results "
-                        "are reproduced exactly. Under DP the head's gradient is "
-                        "noise-dominated and Adam is scale-free, so an unconstrained "
-                        "head random-walks and the logits decay to noise late in "
-                        "training. Free in the budget (post-processing). Try 1.0.")
-    p.add_argument("--dropout", type=float, default=0.0)
+    p.add_argument("--epsilon", type=float, default=1e-4,
+                   help="SPDNet ReEig eigenvalue threshold.")
+    p.add_argument("--use-batch-norm", action="store_true",
+                   help="SPD batch norm. INCOMPATIBLE with --dp-enabled: its running "
+                        "Frechet mean would be updated on the private batch, breaking "
+                        "the 2C/B per-sample sensitivity.")
     tn = p.add_mutually_exclusive_group()
     tn.add_argument("--trace-normalize", dest="trace_normalize", action="store_true")
     tn.add_argument("--no-trace-normalize", dest="trace_normalize", action="store_false")
     p.set_defaults(trace_normalize=True)
 
-    # Covariance (real EEG, SPDNet)
+    # -- covariance (real EEG, SPDNet) ----------------------------------------
     p.add_argument("--cov-estimator", type=str, default="scm", choices=["scm", "lwf"])
     p.add_argument("--cov-shrinkage", type=float, default=0.0)
     p.add_argument("--cov-regularization", type=float, default=0.0)
 
-    # Training
-    p.add_argument("--batch-size", type=int, default=64)
+    # -- training --------------------------------------------------------------
+    p.add_argument("--batch-size", type=int, default=64,
+                   help="Local batch size B. Under DP this is the SENSITIVITY batch "
+                        "size (Delta = 2C/B) and the per-step subsampling size; it "
+                        "must satisfy B <= min_i m_i.")
     p.add_argument("--learning-rate", type=float, default=1e-3)
     p.add_argument("--weight-decay", type=float, default=0.0)
-    p.add_argument("--lr-schedule", type=str, default="none")
+    p.add_argument("--lr-schedule", type=str, default="none",
+                   choices=["none", "cosine", "step"])
     p.add_argument("--lr-min", type=float, default=1e-4)
     p.add_argument("--resample", type=float, default=128.0,
                    help="Target sampling rate (Hz); 0 keeps native. Never upsamples.")
 
-    # Differential privacy (DP-FedRie)
+    # -- differential privacy --------------------------------------------------
     p.add_argument("--dp-enabled", action="store_true",
-                   help="Enable record-level DP (per-sample clip + tangent noise).")
+                   help="Record-level DP on the federated parameters: per-sample "
+                        "tangent clip + averaged tangent Gaussian noise, per-step "
+                        "without-replacement subsampling.")
     p.add_argument("--dp-target-eps", type=float, default=3.0)
     p.add_argument("--dp-target-delta", type=float, default=1e-5)
     p.add_argument("--dp-clip-C", type=float, default=None,
-                   help="Fixed clip C; default None -> global median heuristic at warmup.")
+                   help="Pin the clip constant C. Default (None): C = median of the "
+                        "per-sample federated gradient norms, pooled across clients, "
+                        "measured ONCE on the public split of the initial global model "
+                        "and held fixed. inf disables clipping.")
     p.add_argument("--dp-sigma-override", type=float, default=None,
-                   help="Train at this EXACT noise sigma instead of calibrating to "
-                        "(eps,delta). Use to run the PriRFed-native budget: pass the "
-                        "Theorem-7 sigma_A from clip_report. setup_dp then skips "
-                        "calibration and reports the DP-FedRie realized eps at this sigma.")
+                   help="Train at this EXACT noise std sigma instead of calibrating to "
+                        "(eps, delta) -- e.g. PriRFed's Theorem-7 sigma_A. This is a "
+                        "REAL sigma (the std added to the averaged clipped gradient), "
+                        "on the same scale as C; regenerate clip_report before using "
+                        "it. setup_dp then skips calibration and reports the realized "
+                        "eps at this sigma.")
     p.add_argument("--dp-warmup-source", type=str, default="val",
-                   choices=["train", "val", "test"])
-    p.add_argument("--spdnet-federation-mode", type=str, default="full",
-                   choices=["full", "bimap_only"])
-    p.add_argument("--dp-per-block-clip", action="store_true",
-                   help="Clip trunk and head SEPARATELY (C_trunk, C_head) and add "
-                        "anisotropic noise sigma_g = C_g * s / sqrt(w_g). Same "
-                        "(eps,delta) for EVERY allocation w: the accountant is called "
-                        "at C_eff = 1, since mu0 = (2/B) sqrt(sum_g (C_g/sigma_g)^2) "
-                        "= 2/(B s) whenever sum_g w_g = 1. Removes the trunk's "
-                        "dependence on the head's gradient scale. See "
-                        "--dp-block-alloc, which chooses w.")
-    p.add_argument("--dp-block-alloc", type=str, default="equal_sensitivity",
-                   choices=["equal_sensitivity", "equal_snr", "manual"],
-                   help="NOISE ALLOCATION across blocks, at FIXED (eps,delta). The "
-                        "budget constrains only sum_g r_g^2 (r_g = C_g/sigma_g), so "
-                        "any w on the simplex is admissible: sigma_g = C_g*s/sqrt(w_g) "
-                        "gives mu0 = 2/(B*s) for every w. It is a FREE design "
-                        "parameter and it sets each block's per-coordinate SNR, "
-                        "sqrt(w_g/d_g)/s.  'equal_sensitivity' = w_g = 1/G, the legacy "
-                        "sigma_g = C_g*s rule (reproduced bit-for-bit); it starves "
-                        "whichever block carries the signal when the clips are very "
-                        "unequal.  'equal_snr' = w_g proportional to the block's "
-                        "EFFECTIVE (tangent, for Stiefel) dimension -> equal "
-                        "per-coordinate SNR; recommended.  'manual' = set "
-                        "--dp-block-w-head.  Requires --dp-per-block-clip (with a "
-                        "joint clip G=1 and the allocation is inert).")
-    p.add_argument("--dp-block-w-head", type=float, default=None,
-                   help="Weight w_head on the classifier block when "
-                        "--dp-block-alloc=manual. w_head -> 1 recovers the joint "
-                        "clip's noise shape; w_head = 0.5 is the legacy rule. The "
-                        "remainder (1 - w_head) is split over the other blocks in "
-                        "proportion to their dimension.")
+                   choices=["train", "val", "test"],
+                   help="Split used as PUBLIC calibration data: the clip constant C "
+                        "and the frozen BatchNorm statistics are measured on it. "
+                        "'val' keeps both off the private training records; 'train' "
+                        "voids that part of the guarantee.")
     p.add_argument("--dp-accountant-h", type=float, default=0.01,
                    help="Privacy-loss lattice spacing. Refined internally to "
                         "min(h, mu0/40): the discretisation slack is O(h) PER STEP and "
-                        "accumulates over the composition, so it must scale with mu0. "
-                        "Leave at 0.01.")
-    p.add_argument("--dp-accountant-bound", type=str, default="upper",
-                   choices=["upper", "exact"],
-                   help="DEPRECATED -- accepted and IGNORED. The per-step f-DP profile "
-                        "is now closed form and the composed PLD provably dominates it "
-                        "(certify().min_gap >= 0), so the reported eps is ALWAYS a "
-                        "certified upper bound. There is no longer an 'exact' mode.")
-    p.add_argument("--dp-no-dropout", dest="dp_dropout_active", action="store_false",
-                   help="Run the per-sample DP pass with dropout DISABLED. This is the "
-                        "PRE-FIX behaviour: privatized_fed_grads ran under model.eval(), "
-                        "which turns nn.Dropout into the identity, so DP-EEGNet trained at "
-                        "effective dropout=0 while its non-DP baseline trained at 0.5 -- "
-                        "part of the reported DP gap was a REGULARISATION gap, not a "
-                        "privacy gap. Keep this OFF for real runs; use it only for the "
-                        "ablation that isolates the two. No-op for SPDNet "
-                        "(spdnet_dropout=0.0). Dropout masks are data-independent "
-                        "randomness, so conditioning on them leaves the 2C/B sensitivity "
-                        "-- and the whole privacy analysis -- untouched.")
-    p.set_defaults(dp_dropout_active=True)
+                        "accumulates over the composition. Leave at 0.01.")
+    p.add_argument("--spdnet-federation-mode", type=str, default="full",
+                   choices=["full", "bimap_only"],
+                   help="'full': BiMap + classifier are federated and both are inside "
+                        "the DP scope. 'bimap_only': the head is local (implies "
+                        "--local-fc) and is excluded from DP.")
 
-    # Misc / output
+    # -- misc / output ---------------------------------------------------------
     p.add_argument("--seed", type=int, default=42)
     p.add_argument("--device", type=str, default="cuda")
     p.add_argument("--experiment-name", type=str, default="federated")
@@ -446,7 +395,8 @@ def main():
     src = "synthetic" if is_syn else args.dataset
     if args.run_name is None:
         args.run_name = f"{args.model}_{args.aggregation}_{src}_seed{args.seed}"
-    save_dir = args.save_dir or os.path.join(args.save_root, args.experiment_name, args.run_name)
+    save_dir = args.save_dir or os.path.join(
+        args.save_root, args.experiment_name, args.run_name)
 
     data_type = "raw" if args.model == "eegnet" else ("spd" if is_syn else "covariance")
 
@@ -455,34 +405,34 @@ def main():
         dataset=src, subjects=subjects, data_type=data_type, task=args.task,
         cov_estimator=args.cov_estimator, cov_shrinkage=args.cov_shrinkage,
         cov_regularization=args.cov_regularization,
-        model_type=args.model, spdnet_hidden_dim=args.hidden_dim,
-        spdnet_use_batch_norm=args.use_batch_norm, spdnet_epsilon=args.epsilon,
-        spdnet_dropout=args.dropout, spdnet_trace_normalize=args.trace_normalize,
+        model_type=args.model,
+        spdnet_hidden_dim=args.hidden_dim,
+        spdnet_use_batch_norm=args.use_batch_norm,
+        spdnet_epsilon=args.epsilon,
+        spdnet_trace_normalize=args.trace_normalize,
         batch_size=args.batch_size, learning_rate=args.learning_rate,
-        weight_decay=args.weight_decay, seed=args.seed, data_split_seed=args.seed,
+        weight_decay=args.weight_decay,
+        lr_schedule=args.lr_schedule, lr_min=args.lr_min,
+        resample=args.resample,
+        seed=args.seed, data_split_seed=args.seed,
         device=args.device, save_root=args.save_root,
-        fl_aggregation=args.aggregation, fl_subjects_per_client=args.subjects_per_client,
-        fl_rounds=args.rounds, fl_local_epochs=args.local_epochs,
-        fl_client_fraction=args.client_fraction, fl_weight_by_samples=args.weight_by_samples,
-        fl_local_fc=args.local_fc,
         val_size=args.local_val_size, test_size=args.local_test_size,
-        lr_schedule=args.lr_schedule, lr_min=args.lr_min, resample=args.resample,
-        dp_enabled=args.dp_enabled, dp_target_eps=args.dp_target_eps,
+        fl_aggregation=args.aggregation,
+        fl_subjects_per_client=args.subjects_per_client,
+        fl_rounds=args.rounds, fl_local_epochs=args.local_epochs,
+        fl_client_fraction=args.client_fraction,
+        fl_weight_by_samples=args.weight_by_samples,
+        fl_local_fc=args.local_fc,
+        dp_enabled=args.dp_enabled,
+        dp_target_eps=args.dp_target_eps,
         dp_target_delta=args.dp_target_delta,
-        dp_clip_C=(float("nan") if args.dp_clip_C is None else args.dp_clip_C),
+        dp_clip_C=args.dp_clip_C,
+        dp_sigma_override=args.dp_sigma_override,
         dp_warmup_source=args.dp_warmup_source,
-        spdnet_federation_mode=args.spdnet_federation_mode,
         dp_accountant_h=args.dp_accountant_h,
-        dp_accountant_bound=args.dp_accountant_bound,
-        dp_per_block_clip=args.dp_per_block_clip,
-        dp_block_alloc=args.dp_block_alloc,
-        dp_block_w_head=args.dp_block_w_head,
-        dp_dropout_active=args.dp_dropout_active,
-        spdnet_classifier_max_norm=args.spdnet_classifier_max_norm,
+        spdnet_federation_mode=args.spdnet_federation_mode,
     )
-    # PriRFed-native (b): train at an externally supplied sigma (e.g. Thm-7 sigma_A).
-    config.dp_sigma_override = (None if args.dp_sigma_override is None
-                                else float(args.dp_sigma_override))
+
     run_federated_experiment(config, src, subjects, save_dir,
                              synthetic_clients=args.synthetic_clients)
 
