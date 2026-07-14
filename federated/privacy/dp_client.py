@@ -217,6 +217,20 @@ class DPFLClient(FLClient):
         # accountant charges, so the reported (eps, delta) stays a valid upper bound.
         n_planned = n_epochs * (m_i // B)
 
+        # A client with m_i < B gets floor(m_i / B) = 0 steps: it would train on NOTHING,
+        # return the model it was handed, and still be averaged into the global update --
+        # silently dragging the aggregate toward the previous round.  At B = 192 that is
+        # a live risk for the smaller federations (a client holding a few hundred trials),
+        # so refuse rather than produce a meaningless run.  Raising here also protects the
+        # accounting story: tau is charged as ceil(m_max / B) for EVERY client, so a
+        # client taking zero steps is paying a privacy cost it never spends.
+        if n_planned == 0:
+            raise ValueError(
+                f"[DP][client {self.client_id}] batch_size={B} exceeds this client's "
+                f"training set (m_i={m_i}), so floor(m_i/B)=0 and it would take ZERO "
+                f"optimiser steps while still being aggregated. Lower --batch-size below "
+                f"{m_i}, raise --local-epochs, or use fewer subjects per client.")
+
         total_loss = 0.0
         total_correct = 0
         total_samples = 0
