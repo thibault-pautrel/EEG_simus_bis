@@ -8,22 +8,22 @@ are all inherited unchanged.
 
 WHAT ONE ROUND DOES
 -------------------
-1. Freeze the local state on PUBLIC data (config.dp_warmup_source, default 'val').
-   * BatchNorm: running statistics are recomputed on the public split and frozen
-     (eval, momentum 0), and the affine parameters are frozen for the private phase.
-     Both matter.  Running statistics updated on the private batch would make every
-     per-sample gradient in that batch depend on every record of it, destroying the
-     one-summand decomposition behind Delta = 2C/B.  The affine parameters are local
-     (never released), but they shape the RELEASED gradients through the shared
-     forward, so training them on private data would carry private information into
-     g~ along a path the accounting does not model.  A no-op for SPDNet, which runs
-     without standard BatchNorm (SPD batch norm is rejected outright: see
-     assert_dp_safe_norm_layers).
-   * Local head (local-FC / 'bimap_only' only): personalised on the public split and
-     frozen, for the same reason -- the head sits above the federated trunk, so
-     d loss / d(federated params) backpropagates through it.
-   Both are recomputed each round on the current (public) global weights, so they
-   track the weight drift while staying independent of the private batches.
+1. Freeze the local state so the private phase is data-independent.
+   * BatchNorm: reset to initialisation and frozen -- running statistics (0, 1), affine
+     (1, 0), eval, momentum 0 (freeze_bn_at_init).  No data of any kind is touched, so no
+     split is treated as public.  Running statistics updated on the private batch would
+     make every per-sample gradient in that batch depend on every record of it, destroying
+     the one-summand decomposition behind Delta = 2C/B; and the affine, though local
+     (never released), shapes the RELEASED gradients through the shared forward, so a
+     trainable local affine updated on private data would carry private information into
+     g~ along a path the accounting does not model -- hence it is frozen, not trained.
+     Consequence: BN reduces to ~identity, so the network runs effectively unnormalised.
+     A no-op for SPDNet, which runs without standard BatchNorm (SPD batch norm is rejected
+     outright: see assert_dp_safe_norm_layers).
+   * Local head (local-FC / 'bimap_only' only): personalised on the client's PUBLIC split
+     and frozen, for the same reason -- the head sits above the federated trunk, so
+     d loss / d(federated params) backpropagates through it.  This is the only remaining
+     use of the public split, and only in local-FC mode; full-FC touches no held-out data.
 
 2. Run  local_epochs * floor(m_i / B)  local steps.  Each step draws its OWN size-B
    minibatch uniformly WITHOUT replacement from the client's training set

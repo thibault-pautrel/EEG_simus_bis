@@ -26,10 +26,12 @@ THREE POINTS THAT ARE EASY TO GET WRONG
    If a train-mode forward updated them on the private batch, substituting one record
    would perturb the running mean/var and hence EVERY per-sample gradient in the batch,
    and the one-summand decomposition behind || avg clip(D) - avg clip(D') || <= 2C/B
-   would collapse.  calibrate_and_freeze_bn() populates the statistics from public data
-   and freezes them (momentum 0), and freezes the affine parameters too -- those are
-   local (never released) but they shape the released gradients through the shared
-   forward.
+   would collapse.  DPFLClient calls freeze_bn_at_init(): running statistics are reset to
+   (0, 1), affine is reset to (1, 0) and frozen (requires_grad=False), momentum 0 -- a
+   fully data-independent transform, so no split is treated as public.  (The alternative
+   calibrate_and_freeze_bn() populates the statistics from a public split instead; both
+   make the affine non-trainable, since it is local but shapes the released gradients
+   through the shared forward.)
 
 3. Dropout stays ON despite eval().  eval() would silently turn nn.Dropout into the
    identity, so a DP EEGNet run at dropout_rate=0.5 would train at 0 while its
@@ -71,6 +73,7 @@ __all__ = [
     "privatized_fed_grads",
     "dp_local_step",
     "calibrate_and_freeze_bn",
+    "freeze_bn_at_init",
     "calibrate_and_freeze_local_fc",
     "assert_dp_safe_norm_layers",
 ]
@@ -156,7 +159,7 @@ def federated_param_groups(model: nn.Module,
 def assert_dp_safe_norm_layers(model: nn.Module) -> None:
     """Refuse to run DP with a normalisation layer we cannot freeze.
 
-    calibrate_and_freeze_bn only knows about the standard torch BatchNorm types.  Any
+    freeze_bn_at_init only knows about the standard torch BatchNorm types.  Any
     OTHER module carrying running buffers -- notably SPDNet's BatchNormSPDMean, whose
     running Frechet mean is a plain nn.Module attribute invisible to isinstance() --
     would keep updating those buffers on private data.  A one-record substitution would
@@ -179,7 +182,7 @@ def assert_dp_safe_norm_layers(model: nn.Module) -> None:
     if bad:
         raise ValueError(
             "DP is enabled but the model carries normalisation state that "
-            "calibrate_and_freeze_bn cannot freeze: " + ", ".join(sorted(set(bad)))
+            "freeze_bn_at_init cannot freeze: " + ", ".join(sorted(set(bad)))
             + ". Its running statistics would be updated on the PRIVATE batch, which "
             "breaks the Delta = 2C/B per-sample sensitivity and invalidates the "
             "accounted (eps, delta). Disable it (e.g. --use-batch-norm off for SPDNet).")
@@ -293,6 +296,37 @@ def calibrate_and_freeze_local_fc(model: nn.Module, fc_param_names: Sequence[str
         p.requires_grad_(False)     # the private phase cannot move it
     model.train(was_training)
     return len(head)
+
+
+@torch.no_grad()
+def freeze_bn_at_init(model: nn.Module) -> int:
+    """Freeze every BatchNorm as a DATA-INDEPENDENT transform: running stats at init
+    (mean 0, var 1), affine at init (weight 1, bias 0), eval() with momentum 0, affine
+    requires_grad=False.
+
+    No forward pass, no data of any kind: this is the 'no public split' BN mode. Because
+    the transform depends on no records, the per-sample gradients decouple and Delta=2C/B
+    holds without treating any split as public. It also makes affine NON-trainable on
+    purpose -- a trainable LOCAL affine would be updated on the raw private batch, escape
+    the released-output conditioning of adaptive composition, and break the sensitivity
+    bound. Frozen is the only sound 'local' choice.
+
+    Consequence: with stats (0,1) and affine (1,0), BN reduces to x / sqrt(1+eps) ~ x, so
+    the network runs effectively unnormalised. Returns the number of BN layers frozen;
+    0 (a no-op) for models without standard BN, e.g. SPDNet.
+    """
+    bns = [m for m in model.modules() if isinstance(m, _BN_TYPES)]
+    for bn in bns:
+        bn.reset_running_stats()          # running_mean <- 0, running_var <- 1
+        bn.eval()
+        bn.momentum = 0.0                 # a stray train-mode forward cannot move them
+        if bn.weight is not None:
+            bn.weight.fill_(1.0)
+            bn.weight.requires_grad_(False)
+        if bn.bias is not None:
+            bn.bias.zero_()
+            bn.bias.requires_grad_(False)
+    return len(bns)
 
 
 # --------------------------------------------------------------------------- #

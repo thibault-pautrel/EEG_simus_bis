@@ -151,14 +151,23 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
         "realized_eps": realized_eps,
         "sigma_source": sigma_source,
         "federate_classifier": federate_classifier,
-        "clip_source": str(getattr(config, "dp_warmup_source", "val")),
+        # How the clip constant was obtained: "fixed" when --dp-clip-C pins it (no data
+        # touched), else the held-out split the median was measured on (public data).
+        "clip_source": ("fixed" if getattr(config, "dp_clip_C", None) is not None
+                        else str(getattr(config, "dp_warmup_source", "val"))),
+        # BatchNorm handling in the private phase (see dp_grad.freeze_bn_at_init /
+        # calibrate_and_freeze_bn): "frozen_init" touches no data; "public" calibrates on
+        # the held-out split. DPFLClient uses freeze_bn_at_init, so this is frozen_init.
+        "bn_source": "frozen_init",
         "accounting": (
             "record-level f-DP, substitution adjacency; per-step subsampled Gaussian "
             "C_q(G_mu0) with q = B/m_star and mu0 = 2C/(B*sigma), composed over "
             "n_steps = T * local_epochs * ceil(m_max/B) by a dominating PLD (FFT); "
-            "certified upper bound. Clip constant and frozen BatchNorm statistics are "
-            "measured on the held-out split, treated as public. Client participation is "
-            "observable, so no client-subsampling amplification is claimed."),
+            "certified upper bound. BatchNorm is frozen at initialisation (data-"
+            "independent), and the clip constant is either fixed a priori or measured on "
+            "a held-out split treated as public (see clip_source); the private phase "
+            "otherwise touches only training records. Client participation is observable, "
+            "so no client-subsampling amplification is claimed."),
     }
 
     if math.isfinite(mu0) and mu0 > 0:
