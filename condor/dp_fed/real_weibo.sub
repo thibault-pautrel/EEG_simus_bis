@@ -1,0 +1,43 @@
+# file: condor/dp_fed/real_weibo.sub
+#
+# REAL RUNS for weibo -- ONE condor job PER experiment (160 jobs), NOT one job for the
+# whole script. This is the fix for the wall-clock evictions: each run gets its own wall,
+# so a slow EEGNet run can never starve the others, and a preemption costs one run.
+#
+# TWO-STEP SUBMIT (the combo list must exist before condor reads it):
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed
+#     bash real_weibo.sh --list > combos_weibo.txt      # 160 lines "MODEL AGG EPS SEED"
+#     condor_submit real_weibo.sub
+#
+# real_weibo.sh in single-run mode (4 args) runs exactly one experiment and skips it if
+# its fl_results.json already exists, so re-submitting after a partial run only fills gaps.
+# Set FORCE=1 below to overwrite existing results.
+
+universe              = vanilla
+executable            = /bin/bash
+# $(M) $(A) $(E) $(S) are bound per-job from combos_weibo.txt by the queue statement.
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/real_weibo.sh $(M) $(A) $(E) $(S)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+
+# EEGNet runs are the slow ones (~2h); give every job generous head-room so none is
+# evicted mid-run. Adjust the knob name to your pool if +MaxRuntime is not honoured.
++MaxRuntime           = 43200
+
+# GPU not needed: one DP local step is ~25 ms on 4 CPU threads.
+#request_gpus          = 1
+
+# Uncomment to overwrite existing fl_results.json instead of skipping.
+#environment = "FORCE=1"
+
+# Per-job logs, keyed by process so the 160 don't overwrite each other.
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/real_weibo_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/real_weibo_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/real_weibo_$(Cluster).log
+
+# One job per line of the combo file; whitespace splits into M A E S.
+queue M, A, E, S from combos_weibo.txt
