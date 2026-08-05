@@ -1,0 +1,15 @@
+# file: condor/dp_fed/probe_domain.sub
+# One diagnostic job. Submit, wait ~1 min, then: cat probe_domain.out.txt
+universe              = vanilla
+executable            = /bin/bash
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/probe_domain.sh"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 1
+request_memory        = 4000
+request_disk          = 1000000
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/probe_domain.out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/probe_domain.err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/probe_domain.log
+queue

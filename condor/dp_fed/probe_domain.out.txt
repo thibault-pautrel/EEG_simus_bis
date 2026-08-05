@@ -1,0 +1,23 @@
+Same Frobenius displacement, two DIRECTIONS. If the coherent rotation goes
+OUT while equal-magnitude isotropic noise stays IN, the domain is orientation-
+governed -> structured (non-DP) updates crash, isotropic DP noise does not.
+
+-- displacement magnitude ~ 0.6 ------------------------------
+coherent rotation        ||Y-W||= 0.598  min eig sym(WtY)=+0.898  ||skew||/||sym||=0.12  IN-DOMAIN
+isotropic (DP-like)      ||Y-W||= 0.436  min eig sym(WtY)=+0.982  ||skew||/||sym||=0.09  IN-DOMAIN
+
+-- displacement magnitude ~ 1.0 ------------------------------
+coherent rotation        ||Y-W||= 0.989  min eig sym(WtY)=+0.721  ||skew||/||sym||=0.19  IN-DOMAIN
+isotropic (DP-like)      ||Y-W||= 0.706  min eig sym(WtY)=+0.962  ||skew||/||sym||=0.14  IN-DOMAIN
+
+-- displacement magnitude ~ 1.6 ------------------------------
+coherent rotation        ||Y-W||= 1.542  min eig sym(WtY)=+0.326  ||skew||/||sym||=0.27  IN-DOMAIN
+isotropic (DP-like)      ||Y-W||= 1.155  min eig sym(WtY)=+0.855  ||skew||/||sym||=0.23  IN-DOMAIN
+
+-- displacement magnitude ~ 2.4 ------------------------------
+coherent rotation        ||Y-W||= 2.146  min eig sym(WtY)=-0.288  ||skew||/||sym||=0.28  OUT (retavg crashes)
+isotropic (DP-like)      ||Y-W||= 1.684  min eig sym(WtY)=+0.748  ||skew||/||sym||=0.35  IN-DOMAIN
+
+isotropic @mag 1.6: 0% of 200 random draws land OUT of domain (mean min-eig +0.877)
+=> if this fraction is small, isotropic moves usually stay in-domain, unlike the
+   coherent rotation which is deterministic-out -- confirming orientation, not size.
