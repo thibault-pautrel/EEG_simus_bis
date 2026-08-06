@@ -212,8 +212,8 @@ class FLConfig(ExperimentConfig):
         if self.dp_clip_C is not None and float(self.dp_clip_C) <= 0:
             raise ValueError("dp_clip_C must be positive (or None for the median "
                              "heuristic, or inf to disable clipping)")
-        if self.dp_sigma_override is not None and float(self.dp_sigma_override) <= 0:
-            raise ValueError("dp_sigma_override must be positive")
+        if self.dp_sigma_override is not None and float(self.dp_sigma_override) < 0:
+            raise ValueError("dp_sigma_override must be positive or zero")
         if self.dp_accountant_h <= 0:
             raise ValueError("dp_accountant_h must be positive")
 
