@@ -26,12 +26,14 @@ THREE POINTS THAT ARE EASY TO GET WRONG
    If a train-mode forward updated them on the private batch, substituting one record
    would perturb the running mean/var and hence EVERY per-sample gradient in the batch,
    and the one-summand decomposition behind || avg clip(D) - avg clip(D') || <= 2C/B
-   would collapse.  DPFLClient calls freeze_bn_at_init(): running statistics are reset to
-   (0, 1), affine is reset to (1, 0) and frozen (requires_grad=False), momentum 0 -- a
-   fully data-independent transform, so no split is treated as public.  (The alternative
-   calibrate_and_freeze_bn() populates the statistics from a public split instead; both
-   make the affine non-trainable, since it is local but shapes the released gradients
-   through the shared forward.)
+   would collapse.  DPFLClient calls calibrate_and_freeze_bn(): the running statistics
+   are reset and recomputed on a PUBLIC held-out split, then frozen at momentum 0, and the
+   affine is frozen at its initial (1, 0) via requires_grad=False.  So the transform is
+   data-independent GIVEN that split, which is what the (eps, delta) claim assumes.
+   (freeze_bn_at_init() is the no-public-data alternative -- statistics at (0, 1), hence
+   ~the identity.  It is defined but NOT used by any code path; wire it to a flag before
+   citing it.  Both make the affine non-trainable, since it is local but shapes the
+   released gradients through the shared forward.)
 
 3. Dropout stays ON despite eval().  eval() would silently turn nn.Dropout into the
    identity, so a DP EEGNet run at dropout_rate=0.5 would train at 0 while its
@@ -76,6 +78,8 @@ __all__ = [
     "freeze_bn_at_init",
     "calibrate_and_freeze_local_fc",
     "assert_dp_safe_norm_layers",
+    "assert_bn_frozen",
+    "bn_buffer_fingerprint",
 ]
 
 # (state-dict name, parameter tensor, is_stiefel) for one federated parameter.
@@ -126,13 +130,21 @@ class _forward_mode:
 #  Scope
 # --------------------------------------------------------------------------- #
 def federated_param_groups(model: nn.Module,
-                           federate_classifier: bool = True) -> List[FedParam]:
+                           federate_classifier: bool = True,
+                           bn_affine_local: bool = True) -> List[FedParam]:
     """Parameters inside the DP scope.
 
-    Everything except BatchNorm (always local, FedBN) and -- when
+    Everything except BatchNorm (local by default, FedBN) and -- when
     federate_classifier=False ('bimap_only') -- the classifier head.  Parameters with
     requires_grad=False are excluded, which is how the frozen BN affine and the frozen
     local head drop out of the scope automatically.
+
+    bn_affine_local=False puts the BN AFFINE (gamma, beta) into the scope, so it is
+    clipped and noised like any other federated parameter and therefore trains under DP.
+    The BN BUFFERS are unaffected -- they are not parameters, they stay frozen on the
+    public split, and param_groups/aggregation/client still treat them as local, so FedBN
+    is preserved.  This is the dp_bn_mode='public_trainable' arm: exactly ONE variable
+    away from the default, namely whether the affine may learn.
 
     `is_stiefel` is True for BiMap weights (the tangent projection applies) and False
     for Euclidean parameters (P_x is the identity).
@@ -141,7 +153,7 @@ def federated_param_groups(model: nn.Module,
         identify_bn_param_names, identify_classifier_param_names,
     )
 
-    local = set(identify_bn_param_names(model))
+    local = set(identify_bn_param_names(model)) if bn_affine_local else set()
     if not federate_classifier:
         local |= set(identify_classifier_param_names(model))
 
@@ -159,7 +171,7 @@ def federated_param_groups(model: nn.Module,
 def assert_dp_safe_norm_layers(model: nn.Module) -> None:
     """Refuse to run DP with a normalisation layer we cannot freeze.
 
-    freeze_bn_at_init only knows about the standard torch BatchNorm types.  Any
+    calibrate_and_freeze_bn only knows about the standard torch BatchNorm types.  Any
     OTHER module carrying running buffers -- notably SPDNet's BatchNormSPDMean, whose
     running Frechet mean is a plain nn.Module attribute invisible to isinstance() --
     would keep updating those buffers on private data.  A one-record substitution would
@@ -182,7 +194,7 @@ def assert_dp_safe_norm_layers(model: nn.Module) -> None:
     if bad:
         raise ValueError(
             "DP is enabled but the model carries normalisation state that "
-            "freeze_bn_at_init cannot freeze: " + ", ".join(sorted(set(bad)))
+            "calibrate_and_freeze_bn cannot freeze: " + ", ".join(sorted(set(bad)))
             + ". Its running statistics would be updated on the PRIVATE batch, which "
             "breaks the Delta = 2C/B per-sample sensitivity and invalidates the "
             "accounted (eps, delta). Disable it (e.g. --use-batch-norm off for SPDNet).")
@@ -193,8 +205,23 @@ def assert_dp_safe_norm_layers(model: nn.Module) -> None:
 # --------------------------------------------------------------------------- #
 @torch.no_grad()
 def calibrate_and_freeze_bn(model: nn.Module, loader, device: torch.device,
-                            *, max_batches: Optional[int] = None) -> int:
-    """Recompute the BatchNorm running statistics on `loader`, then FREEZE everything.
+                            *, max_batches: Optional[int] = None,
+                            freeze_affine: bool = True) -> int:
+    """Recompute the BatchNorm running statistics on `loader`, then FREEZE them.
+
+    freeze_affine=True (DEFAULT) additionally pins gamma, beta at their current values --
+    which, since nothing ever trains them under DP, means their INITIAL (1, 0) for the
+    whole run.  That is the published-EEGNet arm.
+
+    freeze_affine=False leaves the affine trainable.  It is then picked up by
+    federated_param_groups(bn_affine_local=False) and lands INSIDE the DP scope, so its
+    updates come from clipped-and-noised per-sample gradients like any other federated
+    parameter -- fully accounted, no extra public data, and no train-mode forward on the
+    private batch (nothing local requires grad).  The STATISTICS stay frozen either way,
+    which is what the 2C/B sensitivity actually needs: they are the only part of the BN
+    state that would otherwise depend on the private batch.  Freezing the affine as well
+    is a design choice, not a DP requirement, and dp_bn_mode='public_trainable' exists to
+    measure what that choice costs.
 
     The pass runs the whole model in eval() with only the BN layers in train mode, at
     momentum=None (cumulative average), so the statistics are the exact mean/variance
@@ -221,7 +248,16 @@ def calibrate_and_freeze_bn(model: nn.Module, loader, device: torch.device,
     try:
         batch = next(it)
     except StopIteration:
-        return 0
+        # FAIL CLOSED. Returning 0 here would leave the affine trainable at default
+        # momentum; has_local_grads then becomes True, dp_local_step takes its
+        # train-mode branch on the PRIVATE batch, and the running statistics move --
+        # breaking Delta = 2C/B silently, with a valid-looking (eps, delta) still
+        # reported.
+        raise RuntimeError(
+            f"public split is empty but the model carries {len(bns)} BatchNorm "
+            "layer(s). They would stay trainable with live running statistics and the "
+            "private batch would update them, voiding the per-sample sensitivity. "
+            "Raise --local-val-size or use a model without BatchNorm.")
 
     was_training = model.training
     model.eval()
@@ -241,14 +277,21 @@ def calibrate_and_freeze_bn(model: nn.Module, loader, device: torch.device,
         except StopIteration:
             break
 
+    # Restore the MODEL flag first, then freeze the BN layers: model.train(True) is
+    # recursive and would otherwise put the BN modules it just finished freezing straight
+    # back into train mode. Momentum 0 means the statistics could not move either way,
+    # but a train-mode BN normalises with BATCH statistics, which would make every
+    # per-sample gradient depend on the whole batch. Nothing downstream should have to
+    # remember to call model.eval() for this function's postcondition to hold.
+    model.train(was_training)
     for bn in bns:
         bn.eval()
         bn.momentum = 0.0           # frozen: a train-mode forward cannot move the stats
-        if bn.weight is not None:
-            bn.weight.requires_grad_(False)
-        if bn.bias is not None:
-            bn.bias.requires_grad_(False)
-    model.train(was_training)
+        if freeze_affine:
+            if bn.weight is not None:
+                bn.weight.requires_grad_(False)
+            if bn.bias is not None:
+                bn.bias.requires_grad_(False)
     return len(bns)
 
 
@@ -327,6 +370,57 @@ def freeze_bn_at_init(model: nn.Module) -> int:
             bn.bias.zero_()
             bn.bias.requires_grad_(False)
     return len(bns)
+
+
+def assert_bn_frozen(model: nn.Module, *, where: str = "",
+                     check_affine: bool = True) -> int:
+    """Verify that every BatchNorm really is frozen.  Returns the layer count.
+
+    The Delta = 2C/B argument needs the per-sample forward to be deterministic in the
+    private data, which needs BN in eval() with momentum 0 and a non-trainable affine.
+    That is a PRECONDITION, and nothing used to check it -- a refactor that reordered the
+    freeze, or a public loader that silently yielded nothing, would produce a run that
+    looks fine and reports a budget it does not satisfy.  Checking costs microseconds.
+    """
+    bad: List[str] = []
+    n = 0
+    for name, m in model.named_modules():
+        if not isinstance(m, _BN_TYPES):
+            continue
+        n += 1
+        if m.training:
+            bad.append(f"{name}: training=True")
+        if m.momentum not in (0.0, 0):
+            bad.append(f"{name}: momentum={m.momentum}")
+        if not check_affine:
+            continue            # dp_bn_mode='public_trainable': the affine is federated
+        for attr in ("weight", "bias"):
+            p = getattr(m, attr, None)
+            if p is not None and p.requires_grad:
+                bad.append(f"{name}.{attr}: requires_grad=True")
+    if bad:
+        raise RuntimeError(
+            f"BatchNorm is not frozen{' at ' + where if where else ''}: "
+            + "; ".join(bad)
+            + ". The per-sample forward is not deterministic in the data and the "
+              "reported (eps, delta) does not hold.")
+    return n
+
+
+def bn_buffer_fingerprint(model: nn.Module) -> Dict[str, torch.Tensor]:
+    """Snapshot of the BatchNorm running statistics, for a before/after comparison.
+
+    running_mean and running_var ONLY.  num_batches_tracked is deliberately excluded:
+    it is incremented by any train-mode forward even at momentum 0, so in local-FC mode
+    -- where dp_local_step does take its train-mode branch -- including it would raise a
+    false alarm about a counter that carries no data.  The statistics are what the
+    sensitivity argument depends on, and they are what this checks.
+
+    Cheap (two small tensors per BN layer) and taken once per round, so it costs nothing
+    measurable against a full local epoch.
+    """
+    return {k: v.detach().clone() for k, v in model.state_dict().items()
+            if "running_" in k}
 
 
 # --------------------------------------------------------------------------- #

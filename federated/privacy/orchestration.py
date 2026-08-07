@@ -86,10 +86,14 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
     target_eps = float(config.dp_target_eps)
     target_delta = float(config.dp_target_delta)
     h = float(getattr(config, "dp_accountant_h", 0.01))
+    warmup_source = str(getattr(config, "dp_warmup_source", "val"))
     federate_classifier = not bool(getattr(config, "fl_local_fc", False))
 
     # ---- 1. the clip constant ------------------------------------------------
+    # Capture the pin flag NOW: config.dp_clip_C is overwritten below, after which
+    # "was it pinned?" is unanswerable and clip_source would always read "fixed".
     C = getattr(config, "dp_clip_C", None)
+    C_pinned = C is not None
     if C is None:
         C = estimate_global_clip_median(
             clients, model, criterion, device,
@@ -142,6 +146,28 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
 
     mu0 = mu0_from_clip(C, B, sigma)
 
+    # BatchNorm handling in the private phase, read off the model rather than assumed.
+    # DPFLClient calls calibrate_and_freeze_bn(): the running statistics are RESET and
+    # recomputed EVERY round on the client's held-out split (treated as public), then
+    # frozen at momentum 0; the affine is frozen at its initial (1, 0) via
+    # requires_grad=False and is therefore never trained under DP.  freeze_bn_at_init()
+    # exists but is NOT called by any code path.  Models carrying no torch BatchNorm --
+    # SPDNet -- have nothing to freeze and touch no public data for normalisation.
+    _BN_TYPES = (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d, nn.SyncBatchNorm)
+    n_bn_layers = sum(1 for m in model.modules() if isinstance(m, _BN_TYPES))
+    bn_mode = str(getattr(config, "dp_bn_mode", "public_frozen"))
+    if n_bn_layers == 0:
+        bn_source, bn_affine_trained = "none", False
+    elif bn_mode == "init_frozen":
+        # No public data at all: statistics at (0, 1), affine at (1, 0).
+        bn_source, bn_affine_trained = "frozen_init", False
+    elif bn_mode == "public_trainable":
+        # Statistics public+frozen; affine inside the DP scope, so it trains from
+        # clipped-and-noised gradients (post-processing of private quantities).
+        bn_source, bn_affine_trained = f"public:{warmup_source}", True
+    else:
+        bn_source, bn_affine_trained = f"public:{warmup_source}", False
+
     budget: Dict[str, Any] = {
         "dp_enabled": True,
         "C": C, "sigma": sigma, "mu0": mu0,
@@ -153,19 +179,29 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
         "federate_classifier": federate_classifier,
         # How the clip constant was obtained: "fixed" when --dp-clip-C pins it (no data
         # touched), else the held-out split the median was measured on (public data).
-        "clip_source": ("fixed" if getattr(config, "dp_clip_C", None) is not None
-                        else str(getattr(config, "dp_warmup_source", "val"))),
-        # BatchNorm handling in the private phase (see dp_grad.freeze_bn_at_init /
-        # calibrate_and_freeze_bn): "frozen_init" touches no data; "public" calibrates on
-        # the held-out split. DPFLClient uses freeze_bn_at_init, so this is frozen_init.
-        "bn_source": "frozen_init",
+        "clip_source": "fixed" if C_pinned else warmup_source,
+        # BatchNorm handling (see dp_grad.calibrate_and_freeze_bn):
+        #   "none"        the model has no torch BatchNorm (SPDNet) -- nothing frozen,
+        #                 and no public data used for normalisation at all.
+        #   "public:<s>"  statistics recomputed each round on split <s>, treated as
+        #                 public, then frozen; affine frozen at its initial (1, 0).
+        "bn_source": bn_source,
+        "n_bn_layers": n_bn_layers,
+        # The affine is NEVER trained under DP in either case: calibrate_and_freeze_bn
+        # sets requires_grad=False on round 1 and nothing restores it, so gamma=1,
+        # beta=0 for the whole run. Recorded explicitly because it is a real utility
+        # cost that the (eps, delta) alone does not convey.
+        "bn_affine_trained": bn_affine_trained,
+        "bn_mode": bn_mode,
         "accounting": (
             "record-level f-DP, substitution adjacency; per-step subsampled Gaussian "
             "C_q(G_mu0) with q = B/m_star and mu0 = 2C/(B*sigma), composed over "
             "n_steps = T * local_epochs * ceil(m_max/B) by a dominating PLD (FFT); "
-            "certified upper bound. BatchNorm is frozen at initialisation (data-"
-            "independent), and the clip constant is either fixed a priori or measured on "
-            "a held-out split treated as public (see clip_source); the private phase "
+            "certified upper bound. Where the model has BatchNorm, its running "
+            "statistics are recomputed each round on a held-out split treated as PUBLIC "
+            "and then frozen, and its affine is frozen at initialisation and never "
+            "trained (see bn_source); the clip constant is either fixed a priori or "
+            "measured on the same public split (see clip_source); the private phase "
             "otherwise touches only training records. Client participation is observable, "
             "so no client-subsampling amplification is claimed."),
     }

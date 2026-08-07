@@ -1,0 +1,58 @@
+# file: condor/dp_fed/real_eegnet_bn_arms.sub
+#
+# EEGNet BATCHNORM DIAGNOSTIC ARMS -- ONE condor job PER experiment (150 jobs by
+# default), NOT one job for the whole script. Same reasoning as real_cho.sub: each run
+# gets its own wall, so a preemption costs one run instead of the batch.
+#
+# WHAT THESE RUNS ARE. Two arms, both EEGNet/fedavg, differing from the existing eegnet/
+# runs in ONE knob each:
+#   bnaffine  --dp-bn-mode public_trainable : statistics still public+frozen, affine
+#             TRAINABLE inside the DP scope. Measures what pinning the affine costs.
+#   bninit    --dp-bn-mode init_frozen      : no public data at all, BN ~ identity.
+#             Measures what the public-split assumption buys.
+# Output goes to fl_final/<dataset>/eegnet_{bnaffine,bninit}/<tag>/fedavg/seed<S>/,
+# beside the existing eegnet/ tree. Nothing already computed is touched.
+#
+# TWO-STEP SUBMIT (the combo list must exist before condor reads it):
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed
+#     bash real_eegnet_bn_arms.sh --list > combos_bn_arms.txt   # 150 lines
+#     condor_submit real_eegnet_bn_arms.sub
+#
+# For a 90-job first pass that already answers both questions at eps=20:
+#     BNAFFINE_MODES="dp0 20.0" bash real_eegnet_bn_arms.sh --list > combos_bn_arms.txt
+#
+# real_eegnet_bn_arms.sh in single-run mode (4 args) runs exactly one experiment and
+# skips it if its fl_results.json already exists, so re-submitting after a partial run
+# only fills gaps. Set FORCE=1 below to overwrite existing results.
+#
+# CHECK ONE RUN OF EACH ARM BEFORE QUEUEING 150. In its fl_results.json:
+#     bnaffine : dp_budget.bn_mode=="public_trainable", bn_affine_trained==true,
+#                bn_source=="public:val"
+#     bninit   : dp_budget.bn_mode=="init_frozen",      bn_affine_trained==false,
+#                bn_source=="frozen_init"
+#     both     : sigma/mu0/n_steps IDENTICAL to the matching eegnet/ run at the same
+#                (dataset, eps) -- the mechanism does not change, only the BN handling.
+# For the dp0 combos, 'certify' and 'prirfed' are legitimately ABSENT (mu0 = inf).
+universe              = vanilla
+executable            = /bin/bash
+# $(D) $(R) $(M) $(S) are bound per-job from combos_bn_arms.txt by the queue statement.
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/real_eegnet_bn_arms.sh $(D) $(R) $(M) $(S)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+# EEGNet runs are the slow ones (~2h at T=202-236); give every job generous head-room so
+# none is evicted mid-run. Adjust the knob name to your pool if +MaxRuntime is not honoured.
+#+MaxRuntime           = 43200
+# GPU not needed: one DP local step is ~25 ms on 4 CPU threads.
+#request_gpus          = 1
+# Uncomment to overwrite existing fl_results.json instead of skipping.
+#environment = "FORCE=1"
+# Per-job logs, keyed by process so the 150 don't overwrite each other.
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/bn_arms_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/bn_arms_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/bn_arms_$(Cluster).log
+# One job per line of the combo file; whitespace splits into D R M S.
+queue D, R, M, S from combos_bn_arms.txt

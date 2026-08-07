@@ -352,6 +352,17 @@ def _build_arg_parser():
                         "on the same scale as C; regenerate clip_report before using "
                         "it. setup_dp then skips calibration and reports the realized "
                         "eps at this sigma.")
+    p.add_argument("--dp-bn-mode", type=str, default="public_frozen",
+                   choices=["public_frozen", "public_trainable", "init_frozen"],
+                   help="How BatchNorm is handled under DP. The running statistics are "
+                        "frozen in every mode. 'public_frozen' (default, the published "
+                        "EEGNet arm): statistics from the public split, affine pinned at "
+                        "its initial (1,0) and never trained. 'public_trainable': same "
+                        "statistics, but the affine is TRAINABLE and inside the DP scope, "
+                        "so it learns from clipped-and-noised gradients -- measures what "
+                        "pinning the affine costs. 'init_frozen': no public data at all, "
+                        "statistics at (0,1) and affine at (1,0), so BN is ~the identity "
+                        "-- measures what the public split buys. No-op for SPDNet.")
     p.add_argument("--dp-warmup-source", type=str, default="val",
                    choices=["train", "val", "test"],
                    help="Split used as PUBLIC calibration data: the clip constant C "
@@ -429,6 +440,7 @@ def main():
         dp_clip_C=args.dp_clip_C,
         dp_sigma_override=args.dp_sigma_override,
         dp_warmup_source=args.dp_warmup_source,
+        dp_bn_mode=args.dp_bn_mode,
         dp_accountant_h=args.dp_accountant_h,
         spdnet_federation_mode=args.spdnet_federation_mode,
     )

@@ -29,10 +29,15 @@
 # NOTES
 #  * epsilon=inf is TRUE non-DP (plain FL, no clip, no noise) at the SAME config, so the
 #    curve's top anchor is a real ceiling. For SPDNet this is confound-free (no BatchNorm).
-#    For EEGNet the inf point uses NORMAL BatchNorm while the finite-eps points use the
-#    frozen-init BN of the DP mechanism -- so the EEGNet inf->20 drop includes a BN change,
-#    not just noise. State this; it is a real cost of enabling DP for EEGNet, and it is
-#    exactly the asymmetry that favours SPDNet.
+#    For EEGNet the inf point uses NORMAL BatchNorm (statistics from its own training
+#    batches, affine trained) while the finite-eps points use the DP mechanism's
+#    PUBLIC-CALIBRATED, FROZEN BN (statistics recomputed each round on the val split,
+#    affine pinned at its init (1,0) and never trained). So the EEGNet inf->20 drop
+#    includes TWO changes besides noise -- the statistics source and the dead affine --
+#    and the epsinf_frozenbn anchor (real_eegnet_ceiling.sh) is what separates them.
+#    Freezing the affine is a design choice, not a DP requirement: it could instead be
+#    federated and trained from privatised gradients. Do not report the resulting gap as
+#    if all of it were the price of privacy.
 #  * The config was tuned at eps=20. At eps=10/5 (more noise) the lr optimum may shift
 #    slightly; the fixed-config curve is the standard first cut. Re-tune per-eps only if a
 #    reviewer asks.

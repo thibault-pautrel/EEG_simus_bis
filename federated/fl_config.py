@@ -132,6 +132,26 @@ class FLConfig(ExperimentConfig):
     dp_warmup_source: str = "val"                    # 'train' | 'val' | 'test'
     dp_warmup_max_per_client: int = 512              # cap on norms collected per client
 
+    # How BatchNorm is handled in the private phase.  The running STATISTICS are frozen
+    # in every mode -- they are the part that would otherwise make each per-sample
+    # gradient depend on the whole batch.  The modes differ in where those statistics
+    # come from and whether the affine (gamma, beta) may learn:
+    #
+    #   'public_frozen'     DEFAULT and the published-EEGNet arm.  Statistics recomputed
+    #                       each round on dp_warmup_source and frozen; affine pinned at
+    #                       its initial (1, 0) and never trained.
+    #   'public_trainable'  Statistics as above; affine TRAINABLE and inside the DP scope,
+    #                       so it is clipped and noised like any other federated parameter.
+    #                       Sound -- only the statistics need to be data-independent -- and
+    #                       it measures what pinning the affine costs.  FedBN is preserved:
+    #                       the buffers stay local and the affine is still not aggregated.
+    #   'init_frozen'       Statistics at (0, 1), affine at (1, 0): NO public data touched.
+    #                       BN then acts as ~the identity, so this measures what the public
+    #                       split buys.  Uses dp_grad.freeze_bn_at_init.
+    #
+    # A no-op for models without torch BatchNorm (SPDNet), whatever the setting.
+    dp_bn_mode: str = "public_frozen"
+
     # Privacy-loss lattice spacing for the FFT composition.  The accountant refines it
     # internally to min(h, mu0/40): the discretisation slack is O(h) PER STEP and
     # accumulates over the composition, so it must scale with mu0.  Leave at 0.01.
@@ -201,6 +221,10 @@ class FLConfig(ExperimentConfig):
         # -- differential privacy ------------------------------------------------
         if self.dp_warmup_source not in ('train', 'val', 'test'):
             raise ValueError("dp_warmup_source must be 'train', 'val' or 'test'")
+
+        if self.dp_bn_mode not in ('public_frozen', 'public_trainable', 'init_frozen'):
+            raise ValueError(
+                "dp_bn_mode must be 'public_frozen', 'public_trainable' or 'init_frozen'")
 
         if not self.dp_enabled:
             return
@@ -291,6 +315,10 @@ class FLConfig(ExperimentConfig):
                   f"{'median heuristic' if self.dp_clip_C is None else self.dp_clip_C}")
             print(f"  Public split:         {self.dp_warmup_source} "
                   f"(clip constant + frozen BatchNorm)")
+            print(f"  BatchNorm mode:       {self.dp_bn_mode}"
+                  + {"public_frozen": "  (stats public, affine pinned at init)",
+                     "public_trainable": "  (stats public, affine trains INSIDE the DP scope)",
+                     "init_frozen": "  (no public data; BN ~ identity)"}[self.dp_bn_mode])
             print(f"  Scope:                "
                   f"{'BiMap only' if self.fl_local_fc else 'all federated params'}")
         print("-" * 70)

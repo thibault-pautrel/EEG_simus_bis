@@ -9,15 +9,19 @@ are all inherited unchanged.
 WHAT ONE ROUND DOES
 -------------------
 1. Freeze the local state so the private phase is data-independent.
-   * BatchNorm: reset to initialisation and frozen -- running statistics (0, 1), affine
-     (1, 0), eval, momentum 0 (freeze_bn_at_init).  No data of any kind is touched, so no
-     split is treated as public.  Running statistics updated on the private batch would
+   * BatchNorm: statistics RECOMPUTED on the client's public split and frozen, affine
+     frozen at its initial (1, 0), eval, momentum 0 (calibrate_and_freeze_bn).  The
+     held-out split is therefore treated as PUBLIC -- that is the one assumption the
+     BatchNorm arm needs and the SPDNet arm does not.  Statistics updated on the private
+     batch would
      make every per-sample gradient in that batch depend on every record of it, destroying
      the one-summand decomposition behind Delta = 2C/B; and the affine, though local
      (never released), shapes the RELEASED gradients through the shared forward, so a
      trainable local affine updated on private data would carry private information into
      g~ along a path the accounting does not model -- hence it is frozen, not trained.
-     Consequence: BN reduces to ~identity, so the network runs effectively unnormalised.
+     Consequence: BN still standardises -- with public statistics, and with a dead
+     affine that never learns for the whole run.  (Only freeze_bn_at_init, which is
+     defined but never called, would degenerate to ~the identity.)
      A no-op for SPDNet, which runs without standard BatchNorm (SPD batch norm is rejected
      outright: see assert_dp_safe_norm_layers).
    * Local head (local-FC / 'bimap_only' only): personalised on the client's PUBLIC split
@@ -75,11 +79,14 @@ import torch.nn as nn
 
 from federated.client import FLClient
 from federated.privacy.dp_grad import (
+    assert_bn_frozen,
     assert_dp_safe_norm_layers,
+    bn_buffer_fingerprint,
     calibrate_and_freeze_bn,
     calibrate_and_freeze_local_fc,
     dp_local_step,
     federated_param_groups,
+    freeze_bn_at_init,
 )
 
 __all__ = ["DPFLClient"]
@@ -181,8 +188,25 @@ class DPFLClient(FLClient):
         # private batch and break the per-sample sensitivity).
         assert_dp_safe_norm_layers(model)
 
-        # -- freeze the local state on public data ------------------------------
-        n_bn = calibrate_and_freeze_bn(model, self._public_loader(), self.device)
+        # -- freeze the local state --------------------------------------------
+        # dp_bn_mode selects HOW BatchNorm is handled. The running statistics are frozen
+        # in every mode -- that is the part the 2C/B sensitivity requires. The modes
+        # differ in where those statistics come from and whether the affine may learn:
+        #
+        #   public_frozen     stats from the public split, affine pinned at init.
+        #                     The published-EEGNet arm and the default.
+        #   public_trainable  stats from the public split, affine TRAINABLE and inside
+        #                     the DP scope (clipped + noised). Measures what pinning the
+        #                     affine costs -- one variable away from the default.
+        #   init_frozen       stats at (0, 1) and affine at (1, 0): NO public data is
+        #                     touched at all. Measures what the public split buys.
+        bn_mode = str(getattr(self.config, "dp_bn_mode", "public_frozen"))
+        bn_affine_local = bn_mode != "public_trainable"
+        if bn_mode == "init_frozen":
+            n_bn = freeze_bn_at_init(model)
+        else:
+            n_bn = calibrate_and_freeze_bn(model, self._public_loader(), self.device,
+                                           freeze_affine=bn_affine_local)
         n_fc = 0
         if self.use_local_fc and self._local_fc_param_names \
                 and bool(getattr(self.config, "dp_public_local_fc", True)):
@@ -207,7 +231,8 @@ class DPFLClient(FLClient):
 
         # In local-FC ('bimap_only') the head is out of the DP scope; in full-FC it is in.
         federate_classifier = not bool(self.use_local_fc)
-        groups = federated_param_groups(model, federate_classifier=federate_classifier)
+        groups = federated_param_groups(model, federate_classifier=federate_classifier,
+                                        bn_affine_local=bn_affine_local)
         vectorized = bool(getattr(self.config, "dp_vectorized_grads", True))
 
         # Step budget: local_epochs * floor(m_i / B) independent WOR draws.  Same
@@ -231,6 +256,13 @@ class DPFLClient(FLClient):
                 f"optimiser steps while still being aggregated. Lower --batch-size below "
                 f"{m_i}, raise --local-epochs, or use fewer subjects per client.")
 
+        # The mechanism's precondition, checked rather than assumed: BN frozen before
+        # the first private gradient is taken, and provably unmoved after the last one.
+        assert_bn_frozen(model,
+                         where=f"client {self.client_id}, before the private phase",
+                         check_affine=bn_affine_local)
+        bn_before = bn_buffer_fingerprint(model)
+
         total_loss = 0.0
         total_correct = 0
         total_samples = 0
@@ -253,12 +285,30 @@ class DPFLClient(FLClient):
             total_samples += B
             total_loss += loss * B
 
+        # If any running buffer moved, a forward somewhere updated it on private data.
+        assert_bn_frozen(model,
+                         where=f"client {self.client_id}, after the private phase",
+                         check_affine=bn_affine_local)
+        for _k, _v in bn_before.items():
+            if not torch.equal(_v, model.state_dict()[_k]):
+                raise RuntimeError(
+                    f"[DP][client {self.client_id}] BatchNorm buffer {_k!r} moved "
+                    "during the private phase: a forward updated it on private "
+                    "records, so Delta = 2C/B does not hold and the reported budget "
+                    "is invalid.")
+
         metrics = {
             "train_loss": total_loss / total_samples if total_samples else 0.0,
             "train_acc": total_correct / total_samples if total_samples else 0.0,
             "n_samples": self.n_samples,
             "dp_local_steps": n_planned,
             "dp_bn_frozen": n_bn,
+            "dp_bn_mode": bn_mode,
+            # BN layers whose buffers were fingerprinted and verified unmoved.
+            # Counted by distinct module prefix rather than by dividing the buffer
+            # count: the fingerprint deliberately holds only running_mean/running_var
+            # (see bn_buffer_fingerprint), so any fixed divisor would drift.
+            "dp_bn_verified": len({_k.rsplit(".", 1)[0] for _k in bn_before}),
             "dp_local_fc_frozen": n_fc,
         }
 

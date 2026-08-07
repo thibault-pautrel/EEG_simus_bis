@@ -1,0 +1,56 @@
+# file: condor/dp_fed/real_spdnet_dp0.sub
+#
+# SPDNet sigma=0 ANCHOR -- ONE condor job PER experiment (90 jobs), NOT one job for the
+# whole script. Same reasoning as real_cho.sub: each run gets its own wall, so a
+# preemption costs one run instead of the batch.
+#
+# WHAT THESE RUNS ARE. The DP mechanism at C=1 with ZERO noise: the WOR sampler,
+# floor(m_i/B) steps and clipping, but sigma=0, so realized eps = inf. They split the
+# SPDNet epsinf -> eps20 drop into two separately reportable halves:
+#     epsinf     -> epsinf_dp0   cost of the DP MECHANISM (sampler + steps + clip)
+#     epsinf_dp0 -> eps20/10/5   cost of the NOISE alone
+# Output goes to fl_final/<dataset>/spdnet/epsinf_dp0/<agg>/seed<S>/, beside the
+# existing epsinf/ and eps*/ trees. Nothing already computed is touched.
+#
+# TWO-STEP SUBMIT (the combo list must exist before condor reads it):
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed
+#     bash real_spdnet_dp0.sh --list > combos_spd_dp0.txt   # 90 lines "DATASET AGG SEED"
+#     condor_submit real_spdnet_dp0.sub
+#
+# For a 30-job first pass on projavg only (then re-list and resubmit for the rest):
+#     AGGS="projavg" bash real_spdnet_dp0.sh --list > combos_spd_dp0.txt
+#
+# real_spdnet_dp0.sh in single-run mode (3 args) runs exactly one experiment and skips it
+# if its fl_results.json already exists, so re-submitting after a partial run only fills
+# gaps. Set FORCE=1 below to overwrite existing results.
+#
+# CHECK ONE RUN BEFORE QUEUEING 90. In its fl_results.json:
+#     dp_budget.sigma == 0.0 ; dp_budget.realized_eps == Infinity
+#     dp_budget.bn_source == "none" ; dp_budget.n_bn_layers == 0   (patched orchestration)
+#     'certify' and 'prirfed' ABSENT -- expected at mu0 = inf, not a failure.
+# A finite realized_eps means --dp-sigma-override did not take effect.
+universe              = vanilla
+executable            = /bin/bash
+# $(D) $(A) $(S) are bound per-job from combos_spd_dp0.txt by the queue statement.
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/real_spdnet_dp0.sh $(D) $(A) $(S)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+# SPDNet dp0 costs about what an eps20 SPDNet run costs at the same T (the DP path is
+# microbatched either way; only the noise draw is skipped) -- NOT what an epsinf run
+# costs. T = 106-172 depending on dataset. Adjust the knob name to your pool if
+# +MaxRuntime is not honoured.
+#+MaxRuntime           = 43200
+# GPU not needed: one DP local step is ~25 ms on 4 CPU threads.
+#request_gpus          = 1
+# Uncomment to overwrite existing fl_results.json instead of skipping.
+#environment = "FORCE=1"
+# Per-job logs, keyed by process so the 90 don't overwrite each other.
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/real_spdnet_dp0_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/real_spdnet_dp0_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/real_spdnet_dp0_$(Cluster).log
+# One job per line of the combo file; whitespace splits into D A S.
+queue D, A, S from combos_spd_dp0.txt
