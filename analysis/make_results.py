@@ -64,6 +64,18 @@ ARMS: List[Tuple[str, str, str, str]] = [
 CEILING_OF = {"eegnet_bnaffine": "eegnet", "eegnet_bninit": "eegnet"}
 
 AGG_RULES = ["projavg", "rlavg", "retavg"]
+
+# Which centralized run is the non-federated upper bound for each federated arm.
+# The three BatchNorm variants share one centralized run: dp_bn_mode is only read when
+# DP is enabled, so centrally they are the same network. GroupNorm is a different
+# architecture and has its own.
+CENTRAL_OF = {
+    "spdnet": "spdnet",
+    "eegnet": "eegnet", "eegnet_bnaffine": "eegnet", "eegnet_bninit": "eegnet",
+    "eegnet_gn_local": "eegnet_gn",
+}
+CENTRAL_ARMS = [("SPDNet", "spdnet"), ("EEGNet BatchNorm", "eegnet"),
+                ("EEGNet GroupNorm", "eegnet_gn")]
 CHANCE = {"BNCI2014_001": 25.0, "Cho2017": 50.0, "Weibo2014": 100.0 / 7.0}
 TAG_LABEL = {"epsinf": r"non-private", "epsinf_dp0": r"$\sigma=0$",
              "epsinf_frozenbn": r"$\sigma=0$", "eps20.0": r"$\varepsilon=20$",
@@ -184,12 +196,16 @@ def fig_accuracy(root, ds, tag, stride, show_band) -> Optional[str]:
     for i, (label, arm, agg, d0) in enumerate(ARMS):
         real = d0 if tag == "SIGMA0" else tag
         src = CEILING_OF.get(arm, arm) if real == "epsinf" else arm
-        # At epsinf the BatchNorm variants share one ceiling run (they differ only once
-        # DP is enabled), so plotting each would draw the same curve under three legend
-        # entries. Draw it once, under the arm that owns it.
-        if (src, real, agg) in seen:
+        # CEILING_OF sends the BatchNorm variants back to `eegnet` for their non-private
+        # ceiling, because dp_bn_mode is only read once DP is enabled -- with DP off,
+        # BatchNorm, BN+affine and BN-init ARE the same run. Correct for the tables, but
+        # in a figure it draws one curve three times under three legend entries, so the
+        # plot appears to show seven arms agreeing when it shows five. Draw each source
+        # once, under the first arm that claims it.
+        key = (src, real, agg)
+        if key in seen:
             continue
-        seen.add((src, real, agg))
+        seen.add(key)
         c = mean_curve(seed_files(root, ds, src, real, agg), round_series)
         if not c:
             continue
@@ -279,8 +295,10 @@ def table_final(root, datasets, tags) -> str:
             head = (f"{esc(ds)} (ch.\\ {CHANCE[ds]:.1f}\\%)" if first else "")
             first = False
             out.append(f"{head} & {esc(label)} & " + " & ".join(cells) + r" \\")
-        out.append(r"\midrule")
-    out[-1] = r"\bottomrule"
+        if not first:                     # skip the rule for a dataset with no rows
+            out.append(r"\midrule")
+    if out and out[-1] == r"\midrule":
+        out[-1] = r"\bottomrule"
     out += [r"\end{tabular}",
             r"% * fewer than 10 seeds -- do not quote without checking completeness"]
     return "\n".join(out)
@@ -304,8 +322,10 @@ def table_decomp(root, datasets) -> str:
             first = False
             out.append(f"{head} & {esc(label)} & {i:.1f} & {i-d:.2f} & {d-e:.2f} & "
                        f"{i-e:.2f} " + r"\\")
-        out.append(r"\midrule")
-    out[-1] = r"\bottomrule"
+        if not first:
+            out.append(r"\midrule")
+    if out and out[-1] == r"\midrule":
+        out[-1] = r"\bottomrule"
     out += [r"\end{tabular}",
             r"% Admission = non-private $-$ $\sigma{=}0$; Noise = $\sigma{=}0$ $-$ "
             r"$\varepsilon{=}20$. Points."]
@@ -333,12 +353,113 @@ def table_aggtime(root, datasets, tag) -> str:
             first = False
             out.append(f"{head} & {rule} & {med:.2f} & [{q1:.2f}, {q3:.2f}] & "
                        f"{med/base:.2f} " + r"\\")
-        out.append(r"\midrule")
-    out[-1] = r"\bottomrule"
+        if not first:
+            out.append(r"\midrule")
+    if out and out[-1] == r"\midrule":
+        out[-1] = r"\bottomrule"
     out += [r"\end{tabular}",
             r"% Wall-clock on a heterogeneous cluster: read the RATIO, not the absolute",
             r"% value. Aggregation is a negligible share of round time at these sizes."]
     return "\n".join(out)
+
+
+# --------------------------------------------------------------------------- #
+#  Centralized upper bounds
+# --------------------------------------------------------------------------- #
+def central_accs(croot: str, ds: str, arm: str) -> List[float]:
+    """Test accuracies (percent) over seeds for one centralized arm."""
+    out = []
+    for f in sorted(glob.glob(f"{croot}/{ds}/{arm}/seed*/centralized_results.json")):
+        try:
+            out.append(100.0 * json.load(open(f))["test_metrics"]["accuracy"])
+        except Exception:
+            pass
+    return out
+
+
+def table_centralized(croot: str, datasets: Sequence[str]) -> Optional[str]:
+    """Non-federated, non-private upper bound per architecture.
+
+    This is the ceiling the whole campaign is measured against, and it is also the
+    control that separates "GroupNorm does not help under DP" from "GroupNorm is simply
+    a weaker architecture" -- the centralized GN-vs-BN difference is measured at
+    identical settings and identical per-seed splits, so it is clean in a way the
+    centralized-vs-federated comparison is not.
+    """
+    rows = []
+    for ds in datasets:
+        first = True
+        got = {}
+        for label, arm in CENTRAL_ARMS:
+            v = central_accs(croot, ds, arm)
+            if len(v) < 2:
+                continue
+            got[arm] = v
+            mark = "" if len(v) == 10 else r"\textsuperscript{*}"
+            head = (f"{esc(ds)} (ch.\\ {CHANCE[ds]:.1f}\\%)" if first else "")
+            first = False
+            rows.append(f"{head} & {esc(label)} & ${st.mean(v):.1f} \\pm "
+                        f"{st.stdev(v):.1f}${mark} & {st.mean(v) - CHANCE[ds]:.1f} " + r"\\")
+        if "eegnet" in got and "eegnet_gn" in got and len(got["eegnet"]) == len(got["eegnet_gn"]):
+            d = st.mean([g - b for b, g in zip(got["eegnet"], got["eegnet_gn"])])
+            rows.append(r"\multicolumn{4}{l}{\quad\footnotesize GroupNorm $-$ BatchNorm, "
+                        f"paired over seeds: ${d:+.2f}$ points" + r"} \\")
+        if not first:            # no rule for an empty dataset
+            rows.append(r"\midrule")
+    if not rows:
+        return None
+    if rows and rows[-1] == r"\midrule":
+        rows[-1] = r"\bottomrule"
+    return "\n".join([
+        r"% centralized upper bounds -- generated by analysis/make_results.py",
+        r"\begin{tabular}{llrr}", r"\toprule",
+        r"Dataset & Architecture & Test accuracy & Above chance \\", r"\midrule",
+        *rows, r"\end{tabular}",
+        r"% Non-federated, non-private, 500 epochs. The GroupNorm row uses identical",
+        r"% settings and identical per-seed splits to the BatchNorm row.",
+        r"% * fewer than 10 seeds.",
+    ])
+
+
+def table_federation_gap(root: str, croot: str, datasets: Sequence[str]) -> Optional[str]:
+    """Centralized vs federated non-private, per arm.
+
+    READ WITH CARE. The centralized runs use their own batch sizes and 500 epochs
+    against 154-236 federated rounds, so this gap mixes the protocol with the
+    configuration and is NOT a measured cost of federation. It is a sanity check that
+    the federated pipeline lands in the right neighbourhood.
+    """
+    rows = []
+    for ds in datasets:
+        first = True
+        for label, arm, agg, _d0 in ARMS:
+            carm = CENTRAL_OF.get(arm)
+            if carm is None:
+                continue
+            v = central_accs(croot, ds, carm)
+            f = [x for x in (final_acc(p) for p in seed_files(root, ds, arm, "epsinf", agg))
+                 if x is not None]
+            if len(v) < 2 or len(f) < 2:
+                continue
+            c_, f_ = st.mean(v), st.mean(f)
+            head = esc(ds) if first else ""
+            first = False
+            rows.append(f"{head} & {esc(label)} & {c_:.1f} & {f_:.1f} & {c_ - f_:.2f} "
+                        + r"\\")
+        if not first:            # no rule for an empty dataset
+            rows.append(r"\midrule")
+    if not rows:
+        return None
+    if rows and rows[-1] == r"\midrule":
+        rows[-1] = r"\bottomrule"
+    return "\n".join([
+        r"% centralized vs federated (non-private) -- generated by analysis/make_results.py",
+        r"\begin{tabular}{llrrr}", r"\toprule",
+        r"Dataset & Arm & Centralized & Federated & Gap \\", r"\midrule",
+        *rows, r"\end{tabular}",
+        r"% Batch size and epoch/round budget differ between the two columns, so the gap",
+        r"% mixes protocol with configuration. Sanity check, not a measured quantity.",
+    ])
 
 
 # --------------------------------------------------------------------------- #
@@ -355,6 +476,8 @@ def main() -> int:
     p.add_argument("--curve-tags", nargs="+", default=["eps20.0"],
                    help="Privacy levels to draw accuracy curves for.")
     p.add_argument("--aggtime-tag", default="eps20.0")
+    p.add_argument("--centralized", default="centralized",
+                   help="Root of the centralized runs. Set to '' to skip those tables.")
     p.add_argument("--stride", type=int, default=1,
                    help="Plot every k-th round; raises compile speed on long runs.")
     p.add_argument("--band", action="store_true", help="Shade +/-1 sd around each curve.")
@@ -380,6 +503,12 @@ def main() -> int:
     put("table_final.tex", table_final(a.root, a.datasets, a.tags))
     put("table_decomp.tex", table_decomp(a.root, a.datasets))
     put("table_aggtime.tex", table_aggtime(a.root, a.datasets, a.aggtime_tag))
+    if a.centralized and os.path.isdir(a.centralized):
+        put("table_centralized.tex", table_centralized(a.centralized, a.datasets))
+        put("table_federation_gap.tex",
+            table_federation_gap(a.root, a.centralized, a.datasets))
+    elif a.centralized:
+        print(f"note: --centralized {a.centralized!r} not found; skipping those tables")
 
     for ds in a.datasets:
         for t in a.curve_tags:
