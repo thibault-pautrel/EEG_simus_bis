@@ -34,6 +34,13 @@ arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/federat
 transfer_executable   = false
 should_transfer_files = NO
 getenv                = False
+# CLIENT_FRACTION and RESULTS_SUFFIX are read by run_one INSIDE the job, so they must be
+# set here -- getenv=False means the submitting shell's environment is NOT inherited.
+# Setting them only on the --list call affects the combo file and nothing else, which
+# silently produces a full-participation screen written to the full-participation tree.
+#   f=1.0 screen:  comment this line out (defaults are 1.0 and no suffix)
+#   f=0.5 screen:  leave as is -> writes to fl_sweep_retavg_half/
+environment = "CLIENT_FRACTION=0.5 RESULTS_SUFFIX=_half"
 request_cpus          = 4
 request_memory        = 32000
 request_disk          = 8000000

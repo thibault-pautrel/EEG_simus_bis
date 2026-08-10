@@ -82,6 +82,12 @@ DP_DELTA=1e-5
 DP_WARMUP_SRC=val
 DP_ACCT_H=0.01
 CLIP_C=1.0
+# Client participation. The retraction's domain depends on how far a client drifts from
+# the AGGREGATE, and half participation changes which clients form that aggregate, so a
+# rate validated at f=1.0 is not known to be safe at f=0.5. Screen separately, and keep
+# the results in a separate tree so the two screens cannot be confused.
+CLIENT_FRACTION=${CLIENT_FRACTION:-1.0}
+RESULTS_SUFFIX=${RESULTS_SUFFIX:-}
 
 # per-dataset SPDNet config -- everything EXCEPT lr matches the settled runs.
 #   dataset : spc  B   hidden reeig  T
@@ -118,7 +124,7 @@ export MNE_DATASETS_EEGBCI_PATH=/uds_data/listic/thibaultp/mne_data
 export MNE_DATASETS_PHYSIONET_MI_PATH=/uds_data/listic/thibaultp/mne_data
 export TMPDIR=/uds_data/listic/thibaultp/tmp
 export PYTHONUNBUFFERED=1
-RESULTS_ROOT="$BASE/fl_sweep_retavg"
+RESULTS_ROOT="$BASE/fl_sweep_retavg${RESULTS_SUFFIX}"
 
 # --- report -----------------------------------------------------------------
 if [ "${1:-}" = "--report" ]; then
@@ -203,7 +209,7 @@ run_one() {
   if [ -z "${FORCE:-}" ] && [ -f "$OUT/fl_results.json" ]; then
     echo "SKIP  ${DATASET} retavg ${TAG} lr=${LR} seed=${SEED}"; return 0
   fi
-  echo "RUN   ${DATASET} retavg ${TAG} lr=${LR} seed=${SEED}  $(date -Is)"
+  echo "RUN   ${DATASET} retavg ${TAG} lr=${LR} seed=${SEED} f=${CLIENT_FRACTION}  $(date -Is)"
 
   # NOTE: --retavg-on-domain-error is deliberately NOT passed, so it stays at 'raise'.
   python experiments/run_federated_experiment.py \
@@ -211,7 +217,7 @@ run_one() {
     --model spdnet --aggregation retavg \
     --subjects-per-client "$SPC" \
     --rounds "$T" --local-epochs 1 \
-    --client-fraction 1.0 \
+    --client-fraction "$CLIENT_FRACTION" \
     --resample 128 --seed "$SEED" \
     --batch-size "$B" --learning-rate "$LR" \
     --hidden-dim "$HIDDEN" --epsilon "$REEIG" \

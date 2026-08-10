@@ -1,0 +1,62 @@
+# file: condor/dp_fed/real_half.sub
+#
+# THE FULL CAMPAIGN AT HALF CLIENT PARTICIPATION -- ONE condor job PER experiment
+# (900 jobs). Same reasoning as real_cho.sub: each run gets its own wall.
+#
+# Output -> fl_final_half/, mirroring fl_final/ exactly so every analysis script works
+# unchanged with --root fl_final_half.
+#
+# THE PRIVACY BUDGET IS UNCHANGED BY DESIGN. setup_dp charges
+# n_steps = T * local_epochs * ceil(m_max/B) with no client_fraction term, so sigma, q
+# and mu0 match the full-participation runs exactly. Under half participation each client
+# trains in about T/2 rounds, so its records are composed over about half as many steps
+# and the full charge is a valid UPPER bound -- sound, not tight. A tighter accounting
+# would need a deterministic participation schedule or a concentration argument; that is
+# a paper claim, not a flag. VERIFY rather than assume: sigma/q/n_steps in fl_final_half
+# must equal fl_final at the same (dataset, model, eps).
+#
+# !! SCREEN retavg FIRST. Its inverse polar retraction is only defined while each client
+# stays within 90 degrees of the global point, and half participation changes the
+# aggregate they are measured against. The full-participation rates (3e-2 / 1.5e-2 /
+# 1e-2) are NOT known to be safe. Run the two binding modes at 10 seeds:
+#     cd ../federated
+#     CLIENT_FRACTION=0.5 RESULTS_ROOT_SUFFIX=_half DATASETS="BNCI2014_001 Cho2017 Weibo2014" \
+#       MODES="inf dp0" bash sweep_retavg_lr.sh --list > combos_retlr.txt
+# then override in real_half.sh via HALF_RETAVG_LR_{BNCI,CHO,WEIBO} if a rate moves.
+# Cheap either way: a domain failure dies in round 1.
+#
+# TWO-STEP SUBMIT:
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed
+#     bash real_half.sh --list > combos_half.txt      # 900 lines
+#     condor_submit real_half.sub
+#
+# Subsets, e.g. SPDNet only (450) or one arm (150):
+#     ARMS="spd_projavg spd_rlavg spd_retavg" bash real_half.sh --list > combos_half.txt
+#     ARMS="eeg_gn" bash real_half.sh --list > combos_half.txt
+#
+# real_half.sh in single-run mode (4 args) skips any combo whose fl_results.json exists,
+# so re-submitting after a partial run only fills gaps. FORCE=1 overwrites.
+universe              = vanilla
+executable            = /bin/bash
+# $(D) $(A) $(M) $(S) bound per-job from combos_half.txt by the queue statement.
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/real_half.sh $(D) $(A) $(M) $(S)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+# Mixed SPDNet (T = 106-172) and EEGNet (T = 202-236) runs; EEGNet is the slow one at
+# roughly 2 h. Half participation is if anything cheaper per round. Size from your
+# existing submits.
+#+MaxRuntime           = 43200
+# GPU not needed: one DP local step is ~25 ms on 4 CPU threads.
+#request_gpus          = 1
+# Uncomment to overwrite existing fl_results.json instead of skipping.
+#environment = "FORCE=1"
+# Per-job logs, keyed by process so the 90 don't overwrite each other.
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/real_half_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/real_half_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/real_half_$(Cluster).log
+# One job per line of the combo file; whitespace splits into D A M S.
+queue D, A, M, S from combos_half.txt

@@ -180,10 +180,16 @@ def esc(s: str) -> str:
 #  Figures
 # --------------------------------------------------------------------------- #
 def fig_accuracy(root, ds, tag, stride, show_band) -> Optional[str]:
-    lines, legend = [], []
+    lines, legend, seen = [], [], set()
     for i, (label, arm, agg, d0) in enumerate(ARMS):
         real = d0 if tag == "SIGMA0" else tag
         src = CEILING_OF.get(arm, arm) if real == "epsinf" else arm
+        # At epsinf the BatchNorm variants share one ceiling run (they differ only once
+        # DP is enabled), so plotting each would draw the same curve under three legend
+        # entries. Draw it once, under the arm that owns it.
+        if (src, real, agg) in seen:
+            continue
+        seen.add((src, real, agg))
         c = mean_curve(seed_files(root, ds, src, real, agg), round_series)
         if not c:
             continue
