@@ -1,0 +1,75 @@
+# file: condor/dp_fed/real_eegnet_gn.sub
+#
+# EEGNet GROUPNORM ARM -- ONE condor job PER experiment (240 jobs by
+# default), NOT one job for the whole script. Same reasoning as real_cho.sub: each run
+# gets its own wall, so a preemption costs one run instead of the batch.
+#
+# WHAT THESE RUNS ARE. EEGNet/fedavg with GroupNorm replacing BatchNorm, in two
+# federation scopes for the affine:
+#   The 'inf' mode is TRUE non-DP (no clip, no noise, no freeze) and is what makes this
+#   arm's cost of admission computable: (epsinf - epsinf_dp0), measured from the arm's
+#   OWN ceiling, is the only quantity comparable to the BatchNorm arm's.
+#   local  (PRIMARY)  affine client-local and frozen at init under DP -- exactly the
+#          BatchNorm arm's affine treatment, so eegnet vs eegnet_gn_local differs in ONE
+#          variable: where the normalisation statistics come from. GroupNorm computes
+#          them per sample, so NO public split is needed. This tests whether the ~9-10p
+#          "frozen statistics" term of the cost of admission disappears.
+#   fed    (SECONDARY) affine aggregated and inside the DP scope. The GroupNorm analogue
+#          of bnaffine; expect it weaker, since bnaffine showed a trainable affine is
+#          hurt by noise.
+# Output goes to fl_final/<dataset>/eegnet_gn_{local,fed}/<tag>/fedavg/seed<S>/, beside
+# the existing eegnet/ tree. Nothing already computed is touched.
+# NB GroupNorm EEGNet is NOT the published architecture -- report it as an ablation.
+#
+# TWO-STEP SUBMIT (the combo list must exist before condor reads it):
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed
+#     bash real_eegnet_gn.sh --list > combos_gn.txt   # 300 lines
+#     condor_submit real_eegnet_gn.sub
+#
+# For the 150-job pass that answers the question, do the primary scope first:
+#     SCOPES="local" bash real_eegnet_gn.sh --list > combos_gn.txt
+#
+# TO TOP UP AN ALREADY-RUNNING BATCH with only the non-private ceiling (30 jobs):
+#     SCOPES="local" MODES="inf" bash real_eegnet_gn.sh --list > combos_gn.txt
+# Anything already on disk is skipped (fl_results.json present), so re-listing the FULL
+# local grid and resubmitting is equally safe and also refills any evicted stragglers:
+#     SCOPES="local" bash real_eegnet_gn.sh --list > combos_gn.txt   # 150, ~40 to run
+#
+# real_eegnet_gn.sh in single-run mode (4 args) runs exactly one experiment and
+# skips it if its fl_results.json already exists, so re-submitting after a partial run
+# only fills gaps. Set FORCE=1 below to overwrite existing results.
+#
+# CHECK ONE RUN OF EACH SCOPE BEFORE QUEUEING 240. In its fl_results.json:
+#     both   : dp_budget.bn_source=="per_sample:groupnorm", n_bn_layers==0,
+#              n_groupnorm_layers==3, and n_steps/q/C/tau IDENTICAL to the matching
+#              eegnet/ run at the same (dataset, eps). sigma/mu0 agree to ~1e-6 (the
+#              root-finder is not bit-reproducible; that is expected).
+#     local  : client metric dp_local_norm_frozen == 3. IF IT READS 0 THE AFFINE IS
+#              TRAINING ON PRIVATE DATA UNACCOUNTED -- stop and fix before queueing.
+#     fed    : dp_local_norm_frozen == 0, and the aggregated state dict contains
+#              groupnorm_fed_*.weight / .bias (i.e. they were federated, not dropped).
+# For the dp0 combos, 'certify' and 'prirfed' are legitimately ABSENT (mu0 = inf).
+universe              = vanilla
+executable            = /bin/bash
+# $(D) $(C) $(M) $(S) are bound per-job from combos_gn.txt by the queue statement.
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/real_eegnet_gn.sh $(D) $(C) $(M) $(S)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+# EEGNet runs are the slow ones (~2h at T=202-236); give every job generous head-room so
+# none is evicted mid-run. GroupNorm costs about the same as BatchNorm per step.
+# Adjust the knob name to your pool if +MaxRuntime is not honoured.
+#+MaxRuntime           = 43200
+# GPU not needed: one DP local step is ~25 ms on 4 CPU threads.
+#request_gpus          = 1
+# Uncomment to overwrite existing fl_results.json instead of skipping.
+#environment = "FORCE=1"
+# Per-job logs, keyed by process so the jobs don't overwrite each other.
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/gn_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/gn_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/gn_$(Cluster).log
+# One job per line of the combo file; whitespace splits into D C M S.
+queue D, C, M, S from combos_gn.txt

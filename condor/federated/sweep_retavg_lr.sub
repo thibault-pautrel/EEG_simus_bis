@@ -1,0 +1,52 @@
+# file: condor/federated/sweep_retavg_lr.sub
+#
+# retavg LEARNING-RATE SWEEP -- ONE condor job PER cell (108 jobs). Same reasoning as
+# real_cho.sub: each cell gets its own wall.
+#
+# LIVES IN condor/federated/ because it is a SWEEP. The clean runs it feeds --
+# real_retavg.sh / .sub -- live in condor/dp_fed/ with the rest of the final campaign.
+#
+# WHAT THESE RUNS ARE. retavg at six learning rates, in both the non-private and eps=20
+# regimes, three seeds each. The question is not accuracy but DOMAIN: at which lr does
+# the inverse polar retraction stay well-posed? At the settled values it does not --
+# M + M^T loses positive definiteness in round 1 on BNCI2014_001 (lr=6e-2) and Cho2017
+# (lr=1e-1). Output -> fl_sweep_retavg/, never fl_final.
+#
+# MOST CELLS ARE CHEAP. A domain failure dies in round 1, in seconds; only the well-posed
+# cells cost a full training run. The nominal 108 jobs are far less than 108 runs.
+#
+# A FAILING CELL IS A RESULT, NOT AN ERROR. The wrapper returns 0 on a domain failure so
+# the job does not go on hold; absence of fl_results.json is the measurement.
+#
+# TWO-STEP SUBMIT:
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/federated
+#     bash sweep_retavg_lr.sh --list > combos_retlr.txt      # 108 lines
+#     condor_submit sweep_retavg_lr.sub
+#     # when done:
+#     bash sweep_retavg_lr.sh --report
+#
+# Then copy the chosen learning rates into lr_for() in
+# condor/dp_fed/real_retavg.sh.
+universe              = vanilla
+executable            = /bin/bash
+# Bound per-job from combos_retlr.txt by the queue statement.
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/federated/sweep_retavg_lr.sh $(D) $(M) $(L) $(S)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+# Well-posed cells cost a full SPDNet run (T = 106-172); domain failures die in round 1.
+# Size from your existing SPDNet submits.
+#+MaxRuntime           = 43200
+# GPU not needed: one DP local step is ~25 ms on 4 CPU threads.
+#request_gpus          = 1
+# Uncomment to overwrite existing fl_results.json instead of skipping.
+#environment = "FORCE=1"
+# Per-job logs, keyed by process so the 90 don't overwrite each other.
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/federated/logs/sweep_retavg_lr_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/federated/logs/sweep_retavg_lr_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/federated/logs/sweep_retavg_lr_$(Cluster).log
+# One job per line of the combo file; whitespace splits into D M L S.
+queue D, M, L, S from combos_retlr.txt

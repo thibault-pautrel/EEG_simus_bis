@@ -1,0 +1,407 @@
+#!/usr/bin/env python3
+# file: analysis/make_results.py
+"""
+Results tables and pgfplots figures for the DP federated campaign.
+
+DEPENDENCIES: the Python standard library ONLY -- json, glob, statistics, argparse.
+No torch, no numpy, no scipy, no matplotlib.  Everything it needs is already in the
+fl_results.json files, so it runs on a submit node, a laptop, or inside a condor job
+without the training environment.  That is deliberate: figure regeneration should never
+depend on the venv that produced the runs.
+
+WHAT IT EMITS (into --out, default paper_figs/)
+
+    table_final.tex        final test accuracy, arms x privacy level, mean +/- sd over
+                           seeds, with chance level and the seed count per cell
+    table_decomp.tex       cost of admission / cost of noise / total, per arm
+    table_aggtime.tex      per-round aggregation time: median, IQR, ratio to projavg
+    curve_<ds>_<tag>.tex   test accuracy vs communication round, one line per arm,
+                           mean over seeds with an optional +/-1 sd band
+    aggtime_<ds>.tex       aggregation seconds vs communication round, one line per rule
+    preview.tex            a standalone document that \\input's everything, so the
+                           figures can be compiled and eyeballed before being pasted in
+
+Every figure fragment is a bare `tikzpicture` and is safe to \\input inside a `figure`
+environment.  Coordinates are inlined rather than written to .dat sidecars, so a single
+file is self-contained.
+
+REPORTED METRIC.  Accuracy is `final_metrics.global_test_acc` -- the LAST round, not a
+validation-selected one.  Under DP the BatchNorm statistics are calibrated on the
+validation split, so validation accuracy is optimistically biased in the private arms and
+selecting on it would favour them.  The curves show every round, so the reader can see the
+whole trajectory rather than trusting a single endpoint.
+
+USAGE
+    python3 analysis/make_results.py --inspect          # what keys exist; run this first
+    python3 analysis/make_results.py                    # tables + eps20 curves
+    python3 analysis/make_results.py --tags epsinf eps20.0 eps5.0 --stride 4
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import statistics as st
+from typing import Dict, List, Optional, Sequence, Tuple
+
+# --------------------------------------------------------------------------- #
+#  What to plot.  (label, arm directory, aggregation dir, sigma=0 anchor tag)
+# --------------------------------------------------------------------------- #
+ARMS: List[Tuple[str, str, str, str]] = [
+    ("SPDNet projavg",    "spdnet",          "projavg", "epsinf_dp0"),
+    ("SPDNet rlavg",      "spdnet",          "rlavg",   "epsinf_dp0"),
+    ("SPDNet retavg",     "spdnet",          "retavg",  "epsinf_dp0"),
+    ("EEGNet BatchNorm",  "eegnet",          "fedavg",  "epsinf_frozenbn"),
+    ("EEGNet BN+affine",  "eegnet_bnaffine", "fedavg",  "epsinf_dp0"),
+    ("EEGNet BN-init",    "eegnet_bninit",   "fedavg",  "epsinf_dp0"),
+    ("EEGNet GroupNorm",  "eegnet_gn_local", "fedavg",  "epsinf_dp0"),
+]
+# Arms whose non-private ceiling lives under a DIFFERENT directory: the BatchNorm
+# variants share eegnet/epsinf (they differ only once DP is enabled), while GroupNorm is a
+# different architecture and has its own.
+CEILING_OF = {"eegnet_bnaffine": "eegnet", "eegnet_bninit": "eegnet"}
+
+AGG_RULES = ["projavg", "rlavg", "retavg"]
+CHANCE = {"BNCI2014_001": 25.0, "Cho2017": 50.0, "Weibo2014": 100.0 / 7.0}
+TAG_LABEL = {"epsinf": r"non-private", "epsinf_dp0": r"$\sigma=0$",
+             "epsinf_frozenbn": r"$\sigma=0$", "eps20.0": r"$\varepsilon=20$",
+             "eps10.0": r"$\varepsilon=10$", "eps5.0": r"$\varepsilon=5$"}
+
+# Per-round test accuracy is not stored under a fixed name in every version of the
+# runner; these are tried in order, then a per-client fallback.
+ROUND_ACC_KEYS = ("global_test_acc", "test_acc", "global_test_accuracy", "avg_test_acc")
+
+
+# --------------------------------------------------------------------------- #
+#  Loading
+# --------------------------------------------------------------------------- #
+def seed_files(root: str, ds: str, arm: str, tag: str, agg: str) -> List[str]:
+    return sorted(glob.glob(f"{root}/{ds}/{arm}/{tag}/{agg}/seed*/fl_results.json"))
+
+
+def final_acc(path: str) -> Optional[float]:
+    try:
+        return 100.0 * json.load(open(path))["final_metrics"]["global_test_acc"]
+    except Exception:
+        return None
+
+
+def round_series(path: str, keys: Sequence[str] = ROUND_ACC_KEYS) -> Optional[List[float]]:
+    """Per-round pooled test accuracy, in percent.
+
+    Falls back to averaging `per_client_test_acc` when no pooled key is present.  The
+    fallback is an UNWEIGHTED client mean, which differs slightly from the pooled
+    estimator used for the headline numbers; it is fine for a trajectory but should not
+    be quoted as a final accuracy.
+    """
+    try:
+        rh = json.load(open(path))["round_history"]
+    except Exception:
+        return None
+    for k in keys:
+        v = rh.get(k)
+        if isinstance(v, list) and v and isinstance(v[0], (int, float)):
+            return [100.0 * x for x in v]
+    v = rh.get("per_client_test_acc")
+    if isinstance(v, list) and v and isinstance(v[0], list):
+        return [100.0 * st.mean(r) for r in v if r]
+    return None
+
+
+def agg_series(path: str) -> Optional[List[float]]:
+    try:
+        v = json.load(open(path))["round_history"].get("agg_seconds")
+        return [float(x) for x in v] if isinstance(v, list) and v else None
+    except Exception:
+        return None
+
+
+def mean_curve(paths: Sequence[str], getter) -> Optional[Tuple[List[float], List[float]]]:
+    """Per-round mean and sd across seeds, truncated to the shortest run."""
+    series = [s for s in (getter(p) for p in paths) if s]
+    if len(series) < 2:
+        return None
+    n = min(len(s) for s in series)
+    cols = [[s[i] for s in series] for i in range(n)]
+    return [st.mean(c) for c in cols], [st.stdev(c) for c in cols]
+
+
+# --------------------------------------------------------------------------- #
+#  Inspection
+# --------------------------------------------------------------------------- #
+def inspect(root: str) -> int:
+    hits = sorted(glob.glob(f"{root}/*/*/*/*/seed*/fl_results.json"))
+    if not hits:
+        print(f"No fl_results.json under {root}/")
+        return 1
+    d = json.load(open(hits[0]))
+    print(f"sample: {hits[0]}\n")
+    print("top level:", ", ".join(d))
+    print("\nfinal_metrics:", ", ".join(d.get("final_metrics", {})))
+    rh = d.get("round_history", {})
+    print(f"\nround_history ({len(rh)} keys, "
+          f"{len(rh.get('round', []))} rounds):")
+    for k, v in rh.items():
+        kind = (f"list[{type(v[0]).__name__}]" if isinstance(v, list) and v else "empty")
+        print(f"   {k:26s} {kind}")
+    s = round_series(hits[0])
+    a = agg_series(hits[0])
+    print(f"\nper-round accuracy  -> {'OK, %d rounds' % len(s) if s else 'NOT FOUND'}")
+    print(f"per-round agg_seconds -> {'OK, %d rounds' % len(a) if a else 'NOT FOUND'}")
+    if not s:
+        print("\n   No per-round accuracy key matched. Add the right name to "
+              "ROUND_ACC_KEYS at the top of this script.")
+    print(f"\ntotal runs under {root}: {len(hits)}")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+#  LaTeX helpers
+# --------------------------------------------------------------------------- #
+def coords(xs, ys, stride=1) -> str:
+    return " ".join(f"({x:g},{y:.4f})" for x, y in list(zip(xs, ys))[::stride])
+
+
+def band(xs, mu, sd, stride=1) -> str:
+    """A filled +/-1 sd region as a single closed path (upper then lower reversed)."""
+    pts = list(zip(xs, mu, sd))[::stride]
+    up = " ".join(f"({x:g},{m + s:.4f})" for x, m, s in pts)
+    dn = " ".join(f"({x:g},{m - s:.4f})" for x, m, s in reversed(pts))
+    return up + " " + dn
+
+
+def esc(s: str) -> str:
+    return s.replace("_", r"\_")
+
+
+# --------------------------------------------------------------------------- #
+#  Figures
+# --------------------------------------------------------------------------- #
+def fig_accuracy(root, ds, tag, stride, show_band) -> Optional[str]:
+    lines, legend = [], []
+    for i, (label, arm, agg, d0) in enumerate(ARMS):
+        real = d0 if tag == "SIGMA0" else tag
+        src = CEILING_OF.get(arm, arm) if real == "epsinf" else arm
+        c = mean_curve(seed_files(root, ds, src, real, agg), round_series)
+        if not c:
+            continue
+        mu, sd = c
+        xs = list(range(1, len(mu) + 1))
+        if show_band:
+            lines.append(f"    \\addplot[fill=C{i}, fill opacity=0.12, draw=none, "
+                         f"forget plot] coordinates {{{band(xs, mu, sd, stride)}}} "
+                         f"\\closedcycle;")
+        lines.append(f"    \\addplot[C{i}, thick] coordinates "
+                     f"{{{coords(xs, mu, stride)}}};")
+        legend.append(label)
+    if not lines:
+        return None
+    ch = CHANCE.get(ds)
+    if ch:
+        lines.append(f"    \\addplot[black, dashed, forget plot] coordinates "
+                     f"{{(1,{ch:.2f}) ({len(xs)},{ch:.2f})}};")
+    return "\n".join([
+        r"% test accuracy vs communication round -- generated by analysis/make_results.py",
+        r"\begin{tikzpicture}",
+        r"  \begin{axis}[width=\linewidth, height=0.62\linewidth,",
+        r"    xlabel={Communication round}, ylabel={Test accuracy (\%)},",
+        r"    legend pos=south east, legend cell align=left, legend style={font=\small},",
+        r"    grid=major, grid style={gray!20},",
+        f"    title={{{esc(ds)}, {TAG_LABEL.get(tag, esc(tag))}}}]",
+        *lines,
+        r"    \legend{" + ", ".join(esc(l) for l in legend) + r"}",
+        r"  \end{axis}",
+        r"\end{tikzpicture}",
+    ])
+
+
+def fig_aggtime(root, ds, tag, stride) -> Optional[str]:
+    lines, legend = [], []
+    for i, rule in enumerate(AGG_RULES):
+        c = mean_curve(seed_files(root, ds, "spdnet", tag, rule), agg_series)
+        if not c:
+            continue
+        mu, _ = c
+        xs = list(range(1, len(mu) + 1))
+        lines.append(f"    \\addplot[C{i}, thick] coordinates "
+                     f"{{{coords(xs, [1000 * m for m in mu], stride)}}};")
+        legend.append(rule)
+    if not lines:
+        return None
+    return "\n".join([
+        r"% aggregation time per round -- generated by analysis/make_results.py",
+        r"\begin{tikzpicture}",
+        r"  \begin{axis}[width=\linewidth, height=0.62\linewidth,",
+        r"    xlabel={Communication round}, ylabel={Aggregation time (ms)},",
+        r"    legend pos=north east, legend cell align=left, legend style={font=\small},",
+        r"    grid=major, grid style={gray!20},",
+        f"    title={{{esc(ds)}, {TAG_LABEL.get(tag, esc(tag))}}}]",
+        *lines,
+        r"    \legend{" + ", ".join(legend) + r"}",
+        r"  \end{axis}",
+        r"\end{tikzpicture}",
+    ])
+
+
+# --------------------------------------------------------------------------- #
+#  Tables
+# --------------------------------------------------------------------------- #
+def table_final(root, datasets, tags) -> str:
+    out = [r"% final test accuracy -- generated by analysis/make_results.py",
+           r"\begin{tabular}{ll" + "r" * len(tags) + "}", r"\toprule",
+           "Dataset & Arm & " + " & ".join(TAG_LABEL.get(t, esc(t)) for t in tags)
+           + r" \\", r"\midrule"]
+    for ds in datasets:
+        first = True
+        for label, arm, agg, d0 in ARMS:
+            cells, any_cell = [], False
+            for t in tags:
+                real = d0 if t == "SIGMA0" else t
+                src = CEILING_OF.get(arm, arm) if real == "epsinf" else arm
+                v = [a for a in (final_acc(p) for p in
+                                 seed_files(root, ds, src, real, agg)) if a is not None]
+                if len(v) < 2:
+                    cells.append("--")
+                    continue
+                any_cell = True
+                mark = "" if len(v) == 10 else r"\textsuperscript{*}"
+                cells.append(f"${st.mean(v):.1f} \\pm {st.stdev(v):.1f}${mark}")
+            if not any_cell:
+                continue
+            head = (f"{esc(ds)} (ch.\\ {CHANCE[ds]:.1f}\\%)" if first else "")
+            first = False
+            out.append(f"{head} & {esc(label)} & " + " & ".join(cells) + r" \\")
+        out.append(r"\midrule")
+    out[-1] = r"\bottomrule"
+    out += [r"\end{tabular}",
+            r"% * fewer than 10 seeds -- do not quote without checking completeness"]
+    return "\n".join(out)
+
+
+def table_decomp(root, datasets) -> str:
+    out = [r"% admission / noise decomposition -- generated by analysis/make_results.py",
+           r"\begin{tabular}{llrrrr}", r"\toprule",
+           r"Dataset & Arm & Ceiling & Admission & Noise & Total \\", r"\midrule"]
+    for ds in datasets:
+        first = True
+        for label, arm, agg, d0 in ARMS:
+            base = CEILING_OF.get(arm, arm)
+            g = lambda a, t: (lambda v: st.mean(v) if len(v) > 1 else None)(
+                [x for x in (final_acc(p) for p in seed_files(root, ds, a, t, agg))
+                 if x is not None])
+            i, d, e = g(base, "epsinf"), g(arm, d0), g(arm, "eps20.0")
+            if None in (i, d, e):
+                continue
+            head = esc(ds) if first else ""
+            first = False
+            out.append(f"{head} & {esc(label)} & {i:.1f} & {i-d:.2f} & {d-e:.2f} & "
+                       f"{i-e:.2f} " + r"\\")
+        out.append(r"\midrule")
+    out[-1] = r"\bottomrule"
+    out += [r"\end{tabular}",
+            r"% Admission = non-private $-$ $\sigma{=}0$; Noise = $\sigma{=}0$ $-$ "
+            r"$\varepsilon{=}20$. Points."]
+    return "\n".join(out)
+
+
+def table_aggtime(root, datasets, tag) -> str:
+    out = [r"% per-round aggregation time -- generated by analysis/make_results.py",
+           r"\begin{tabular}{llrrr}", r"\toprule",
+           r"Dataset & Rule & Median (ms) & IQR (ms) & $\times$ projavg \\", r"\midrule"]
+    for ds in datasets:
+        first, base = True, None
+        for rule in AGG_RULES:
+            v = []
+            for p in seed_files(root, ds, "spdnet", tag, rule):
+                s = agg_series(p)
+                if s:
+                    v += [1000 * x for x in s]
+            if len(v) < 4:
+                continue
+            v.sort()
+            med, q1, q3 = st.median(v), v[len(v) // 4], v[3 * len(v) // 4]
+            base = base or med
+            head = esc(ds) if first else ""
+            first = False
+            out.append(f"{head} & {rule} & {med:.2f} & [{q1:.2f}, {q3:.2f}] & "
+                       f"{med/base:.2f} " + r"\\")
+        out.append(r"\midrule")
+    out[-1] = r"\bottomrule"
+    out += [r"\end{tabular}",
+            r"% Wall-clock on a heterogeneous cluster: read the RATIO, not the absolute",
+            r"% value. Aggregation is a negligible share of round time at these sizes."]
+    return "\n".join(out)
+
+
+# --------------------------------------------------------------------------- #
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--root", default="fl_final")
+    p.add_argument("--out", default="paper_figs")
+    p.add_argument("--datasets", nargs="+",
+                   default=["BNCI2014_001", "Cho2017", "Weibo2014"])
+    p.add_argument("--tags", nargs="+",
+                   default=["epsinf", "SIGMA0", "eps20.0", "eps10.0", "eps5.0"],
+                   help="SIGMA0 resolves per arm to its own sigma=0 anchor.")
+    p.add_argument("--curve-tags", nargs="+", default=["eps20.0"],
+                   help="Privacy levels to draw accuracy curves for.")
+    p.add_argument("--aggtime-tag", default="eps20.0")
+    p.add_argument("--stride", type=int, default=1,
+                   help="Plot every k-th round; raises compile speed on long runs.")
+    p.add_argument("--band", action="store_true", help="Shade +/-1 sd around each curve.")
+    p.add_argument("--inspect", action="store_true")
+    a = p.parse_args()
+
+    if a.inspect:
+        return inspect(a.root)
+    if not os.path.isdir(a.root):
+        print(f"--root {a.root} does not exist (run from the campaign root?)")
+        return 1
+    os.makedirs(a.out, exist_ok=True)
+
+    written = []
+
+    def put(name, text):
+        if not text:
+            return
+        with open(os.path.join(a.out, name), "w") as f:
+            f.write(text + "\n")
+        written.append(name)
+
+    put("table_final.tex", table_final(a.root, a.datasets, a.tags))
+    put("table_decomp.tex", table_decomp(a.root, a.datasets))
+    put("table_aggtime.tex", table_aggtime(a.root, a.datasets, a.aggtime_tag))
+
+    for ds in a.datasets:
+        for t in a.curve_tags:
+            put(f"curve_{ds}_{t}.tex", fig_accuracy(a.root, ds, t, a.stride, a.band))
+        put(f"aggtime_{ds}.tex", fig_aggtime(a.root, ds, a.aggtime_tag, a.stride))
+
+    figs = [w for w in written if w.startswith(("curve_", "aggtime_"))]
+    tabs = [w for w in written if w.startswith("table_")]
+    put("preview.tex", "\n".join([
+        r"\documentclass[11pt]{article}",
+        r"\usepackage[margin=2cm]{geometry}\usepackage{booktabs}\usepackage{pgfplots}",
+        r"\pgfplotsset{compat=1.18}",
+        *[f"\\definecolor{{C{i}}}{{HTML}}{{{c}}}" for i, c in enumerate(
+            ["1B6CA8", "E1701A", "2C8B57", "A02C2C", "6A4C93", "8C6D31", "B5379B"])],
+        r"\begin{document}", r"\section*{Generated results}",
+        *sum(([r"\begin{table}[h]\centering\small", f"  \\input{{{t}}}",
+               f"  \\caption{{{esc(t)}}}", r"\end{table}"] for t in tabs), []),
+        *sum(([r"\begin{figure}[h]\centering", f"  \\input{{{f}}}",
+               f"  \\caption{{{esc(f)}}}", r"\end{figure}"] for f in figs), []),
+        r"\end{document}"]))
+
+    print(f"wrote {len(written)} file(s) to {a.out}/")
+    for w in sorted(written):
+        print("   ", w)
+    print(f"\nThe figures need pgfplots and the C0..C6 colours defined in preview.tex.")
+    print(f"Compile a check with:  cd {a.out} && pdflatex preview.tex")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

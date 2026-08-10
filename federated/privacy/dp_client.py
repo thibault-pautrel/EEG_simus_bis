@@ -87,6 +87,7 @@ from federated.privacy.dp_grad import (
     dp_local_step,
     federated_param_groups,
     freeze_bn_at_init,
+    freeze_local_norm_at_init,
 )
 
 __all__ = ["DPFLClient"]
@@ -107,6 +108,7 @@ class DPFLClient(FLClient):
         self._dp_sample_gen.manual_seed(seed * 100_019 + int(self.client_id) + 1)
 
         self._warned_private_warmup = False
+        self._logged_norm_freeze = False
 
     # ------------------------------------------------------------------ #
     #  Helpers
@@ -207,6 +209,25 @@ class DPFLClient(FLClient):
         else:
             n_bn = calibrate_and_freeze_bn(model, self._public_loader(), self.device,
                                            freeze_affine=bn_affine_local)
+
+        # Client-local NON-BatchNorm normalisation (the FedGN arm): frozen at init, no
+        # data of any kind touched.  A no-op for BatchNorm models, for federated-scope
+        # GroupNorm (nothing is local there) and for SPDNet.
+        n_ln = freeze_local_norm_at_init(model)
+
+        # One line per client, once per run.  The freeze counts are the only externally
+        # visible evidence that the normalisation was actually neutralised before the
+        # first private gradient, and they do not reach fl_results.json (client metrics
+        # are not propagated into the round history).  Without this line a run in which
+        # the affine was never frozen -- i.e. trained on the private batch OUTSIDE the
+        # accounting -- completes normally and reports a valid-looking (eps, delta).
+        # Expected: BatchNorm arm bn=3 local_norm=0; GroupNorm local scope bn=0
+        # local_norm=3; GroupNorm federated scope bn=0 local_norm=0 (affine in the DP
+        # scope instead); SPDNet bn=0 local_norm=0 (no normalisation layers at all).
+        if not self._logged_norm_freeze:
+            print(f"[DP][client {self.client_id}] norm freeze: bn_mode={bn_mode} "
+                  f"bn_frozen={n_bn} local_norm_frozen={n_ln}")
+            self._logged_norm_freeze = True
         n_fc = 0
         if self.use_local_fc and self._local_fc_param_names \
                 and bool(getattr(self.config, "dp_public_local_fc", True)):
@@ -304,6 +325,7 @@ class DPFLClient(FLClient):
             "dp_local_steps": n_planned,
             "dp_bn_frozen": n_bn,
             "dp_bn_mode": bn_mode,
+            "dp_local_norm_frozen": n_ln,
             # BN layers whose buffers were fingerprinted and verified unmoved.
             # Counted by distinct module prefix rather than by dividing the buffer
             # count: the fingerprint deliberately holds only running_mean/running_var

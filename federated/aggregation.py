@@ -69,11 +69,17 @@ def identify_stiefel_keys(state_dict: Dict[str, torch.Tensor]) -> set:
 def identify_batchnorm_keys(state_dict: Dict[str, torch.Tensor]) -> set:
     """BatchNorm parameters and buffers, to be EXCLUDED from aggregation (FedBN).
 
-    Two tests, because only the state dict is available here (federated/param_groups.py
-    does the same job by module type, which is what the client uses):
+    Three tests, because only the state dict is available here (federated/param_groups.py
+    does the same job by module type AND name, and is authoritative):
 
       * the key's module name looks like a normalisation layer ('batchnorm',
         'batch_norm', '.bn'), or
+      * the key's module name carries the explicit local-norm token 'norm_local' --
+        how a non-BatchNorm normalisation declares that it is client-local.  The FedGN
+        arm names its layers `groupnorm_local_*`; the federated variant is named
+        `groupnorm_fed_*`, matches nothing here, and is therefore AGGREGATED and inside
+        the DP scope.  Without this test a GroupNorm affine would be federated by
+        default, silently breaking the FedBN parity of the two arms, or
       * the key is a weight/bias/running_*/num_batches_tracked whose SIBLING keys
         include running_mean or running_var -- the structural signature of a
         normalisation layer.
@@ -86,7 +92,8 @@ def identify_batchnorm_keys(state_dict: Dict[str, torch.Tensor]) -> set:
     suffixes = ("running_mean", "running_var", "num_batches_tracked", "weight", "bias")
     for key in state_dict:
         lowered = key.lower()
-        if "batchnorm" in lowered or "batch_norm" in lowered or ".bn" in lowered:
+        if ("batchnorm" in lowered or "batch_norm" in lowered or ".bn" in lowered
+                or "norm_local" in lowered):
             bn_keys.add(key)
         elif any(key.endswith(f".{s}") for s in suffixes):
             base = key.rsplit(".", 1)[0]

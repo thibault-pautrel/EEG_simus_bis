@@ -409,6 +409,25 @@ def _build_arg_parser():
 
     # Training
     p.add_argument("--batch-size", type=int, default=64)
+    p.add_argument("--eegnet-norm-type", type=str, default="batch",
+                   choices=["batch", "group"],
+                   help="EEGNet normalisation. 'batch': the published architecture -- "
+                        "BatchNorm, kept local by FedBN, and under DP its statistics are "
+                        "frozen on the public split (batch statistics would make every "
+                        "per-sample gradient depend on the whole batch and break "
+                        "Delta=2C/B). 'group': ABLATION -- GroupNorm normalises within "
+                        "each sample, so the sensitivity holds with nothing frozen and "
+                        "NO public split is needed. Ignored for spdnet.")
+    p.add_argument("--eegnet-norm-scope", type=str, default="local",
+                   choices=["local", "federated"],
+                   help="Federation scope of the GroupNorm affine. 'local': never "
+                        "aggregated, frozen at init under DP -- matches the BatchNorm "
+                        "arm, so the comparison isolates the statistics. 'federated': "
+                        "aggregated and inside the DP scope, so it trains under DP. "
+                        "Ignored for --eegnet-norm-type batch.")
+    p.add_argument("--eegnet-norm-groups", type=int, default=4,
+                   help="GroupNorm group count, clamped down to a divisor of each "
+                        "channel width. 1 = LayerNorm over channels.")
     p.add_argument("--epochs", type=int, default=300)
     p.add_argument("--learning-rate", type=float, default=1e-3)
     p.add_argument("--weight-decay", type=float, default=0.0)
@@ -454,6 +473,9 @@ def main():
         cov_estimator=args.cov_estimator, cov_shrinkage=args.cov_shrinkage,
         cov_regularization=args.cov_regularization,
         model_type=args.model, spdnet_hidden_dim=args.hidden_dim,
+        eegnet_norm_type=args.eegnet_norm_type,
+        eegnet_norm_scope=args.eegnet_norm_scope,
+        eegnet_norm_groups=args.eegnet_norm_groups,
         spdnet_use_batch_norm=args.use_batch_norm, spdnet_epsilon=args.epsilon,
         spdnet_trace_normalize=args.trace_normalize,
         batch_size=args.batch_size, epochs=args.epochs, learning_rate=args.learning_rate,

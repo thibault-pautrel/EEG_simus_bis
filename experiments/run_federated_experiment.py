@@ -352,6 +352,25 @@ def _build_arg_parser():
                         "on the same scale as C; regenerate clip_report before using "
                         "it. setup_dp then skips calibration and reports the realized "
                         "eps at this sigma.")
+    p.add_argument("--eegnet-norm-type", type=str, default="batch",
+                   choices=["batch", "group"],
+                   help="EEGNet normalisation. 'batch': the published architecture -- "
+                        "BatchNorm, kept local by FedBN, and under DP its statistics are "
+                        "frozen on the public split (batch statistics would make every "
+                        "per-sample gradient depend on the whole batch and break "
+                        "Delta=2C/B). 'group': ABLATION -- GroupNorm normalises within "
+                        "each sample, so the sensitivity holds with nothing frozen and "
+                        "NO public split is needed. Ignored for spdnet.")
+    p.add_argument("--eegnet-norm-scope", type=str, default="local",
+                   choices=["local", "federated"],
+                   help="Federation scope of the GroupNorm affine. 'local': never "
+                        "aggregated, frozen at init under DP -- matches the BatchNorm "
+                        "arm, so the comparison isolates the statistics. 'federated': "
+                        "aggregated and inside the DP scope, so it trains under DP. "
+                        "Ignored for --eegnet-norm-type batch.")
+    p.add_argument("--eegnet-norm-groups", type=int, default=4,
+                   help="GroupNorm group count, clamped down to a divisor of each "
+                        "channel width. 1 = LayerNorm over channels.")
     p.add_argument("--dp-bn-mode", type=str, default="public_frozen",
                    choices=["public_frozen", "public_trainable", "init_frozen"],
                    help="How BatchNorm is handled under DP. The running statistics are "
@@ -441,6 +460,9 @@ def main():
         dp_sigma_override=args.dp_sigma_override,
         dp_warmup_source=args.dp_warmup_source,
         dp_bn_mode=args.dp_bn_mode,
+        eegnet_norm_type=args.eegnet_norm_type,
+        eegnet_norm_scope=args.eegnet_norm_scope,
+        eegnet_norm_groups=args.eegnet_norm_groups,
         dp_accountant_h=args.dp_accountant_h,
         spdnet_federation_mode=args.spdnet_federation_mode,
     )

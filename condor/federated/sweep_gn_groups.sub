@@ -1,0 +1,57 @@
+# file: condor/federated/sweep_gn_groups.sub
+#
+# GROUPNORM GROUP-COUNT SWEEP -- ONE condor job PER cell (120 jobs at the default,
+# BNCI2014_001 only). Same reasoning as real_cho.sub: each cell gets its own wall.
+#
+# LIVES IN condor/federated/ because it is a SWEEP; output goes to fl_sweep_gn/, never
+# to fl_final.
+#
+# WHAT THIS TESTS. norm_groups was fixed at 4 without evidence. It is the one
+# hyperparameter of the GroupNorm arm that the mechanism argument predicts should
+# matter: GroupNorm removed most of EEGNet's cost of admission (14.16 -> 4.16p on BNCI)
+# and gave it all back as noise sensitivity (7.06 -> 16.14p). The proposed reason is
+# that per-sample statistics over only 2-4 channels are unstable, so DP noise on the
+# conv weights gets renormalised back into the signal instead of being absorbed. Fewer
+# groups pool more channels:
+#     g=1 LayerNorm over channels | g=2 | g=4 (what was run) | g=8 ~InstanceNorm
+# PREDICTION: noise cost decreasing in channels-per-group, i.e. g=1 best, g=8 worst.
+# The report tests monotonicity and says so either way -- a flat result falsifies the
+# mechanism, and the conserved total must then be reported as an empirical regularity
+# rather than an explanation.
+#
+# THREE MODES PER CELL (inf, dp0, eps20) because the quantity of interest is the
+# admission/noise DECOMPOSITION, not an accuracy. Each group count needs its OWN epsinf
+# ceiling: changing g changes the architecture, so they cannot share one.
+#
+# TWO-STEP SUBMIT:
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/federated
+#     bash sweep_gn_groups.sh --list > combos_gng.txt      # 120 lines
+#     condor_submit sweep_gn_groups.sub
+#     bash sweep_gn_groups.sh --report
+#
+# To extend to the other datasets afterwards (360 total; do BNCI first -- it is the only
+# dataset with real headroom at eps=20, the others sit near their floors):
+#     DATASETS="BNCI2014_001 Cho2017 Weibo2014" bash sweep_gn_groups.sh --list > combos_gng.txt
+universe              = vanilla
+executable            = /bin/bash
+# $(D) $(M) $(G) $(S) bound per-job from combos_gng.txt by the queue statement.
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/federated/sweep_gn_groups.sh $(D) $(M) $(G) $(S)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+# Every cell is a full EEGNet run (T = 236 on BNCI, ~2h); nothing dies early here.
+# Size from your existing EEGNet submits.
+#+MaxRuntime           = 43200
+# GPU not needed: one DP local step is ~25 ms on 4 CPU threads.
+#request_gpus          = 1
+# Uncomment to overwrite existing fl_results.json instead of skipping.
+#environment = "FORCE=1"
+# Per-job logs, keyed by process so the 90 don't overwrite each other.
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/federated/logs/sweep_gn_groups_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/federated/logs/sweep_gn_groups_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/federated/logs/sweep_gn_groups_$(Cluster).log
+# One job per line of the combo file; whitespace splits into D M G S.
+queue D, M, G, S from combos_gng.txt

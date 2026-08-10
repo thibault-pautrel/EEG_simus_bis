@@ -30,7 +30,17 @@ __all__ = [
     "identify_bn_param_names",
     "identify_bn_buffer_names",
     "identify_classifier_param_names",
+    "LOCAL_NORM_TOKEN",
 ]
+
+# Mirrors models.eegnet.LOCAL_NORM_TOKEN.  A module whose NAME contains this token is
+# CLIENT-LOCAL regardless of its type.  It exists because a non-BatchNorm normalisation
+# -- GroupNorm in the FedGN arm -- is otherwise indistinguishable from a federated one:
+# both are nn.GroupNorm, neither registers a running buffer, and the module tree carries
+# no other signal.  federated/aggregation.py applies the same token to state-dict KEYS,
+# where no module tree exists.  models/eegnet.py names its layers accordingly:
+# `groupnorm_local_*` carries the token, `groupnorm_fed_*` does not.
+LOCAL_NORM_TOKEN = "norm_local"
 
 # Torch normalisation layers whose running statistics must stay local under FedBN.
 _BN_TYPES = (
@@ -39,26 +49,38 @@ _BN_TYPES = (
 )
 
 
-def _is_bn(module: nn.Module) -> bool:
-    """True for a normalisation layer.
+def _is_local_norm(mod_name: str, module: nn.Module) -> bool:
+    """True for a normalisation layer that must stay CLIENT-LOCAL.
 
-    Custom SPD batch-norm modules (e.g. yetanotherspdnet's BatchNormSPDMean) do not
-    subclass the torch types, so fall back to matching the class name.  Note that DP runs
-    reject such layers outright (dp_grad.assert_dp_safe_norm_layers): they cannot be
-    frozen, so their running Frechet mean would be updated on the private batch.  This
-    fallback exists for the NON-private path, where SPD batch norm is allowed and simply
-    stays local.
+    Three tests, in order:
+
+      * the module NAME carries LOCAL_NORM_TOKEN -- an explicit declaration of scope,
+        used by the FedGN arm (`groupnorm_local_*`).  `groupnorm_fed_*` deliberately
+        does not carry it and is therefore federated and inside the DP scope.
+      * a torch BatchNorm type -- always local (FedBN).
+      * a custom class whose name contains 'batchnorm' (e.g. yetanotherspdnet's
+        BatchNormSPDMean), which does not subclass the torch types.  DP runs reject such
+        layers outright (dp_grad.assert_dp_safe_norm_layers): they cannot be frozen, so
+        their running Frechet mean would be updated on the private batch.  This fallback
+        exists for the NON-private path, where SPD batch norm is allowed and stays local.
     """
+    if LOCAL_NORM_TOKEN in mod_name.lower():
+        return True
     if isinstance(module, _BN_TYPES):
         return True
     return "batchnorm" in type(module).__name__.lower()
+
+
+def _is_bn(module: nn.Module) -> bool:
+    """Name-free alias, for callers that hold only the module."""
+    return _is_local_norm("", module)
 
 
 def identify_bn_param_names(model: nn.Module) -> Set[str]:
     """{'<module>.weight', '<module>.bias'} for every normalisation layer."""
     names: Set[str] = set()
     for mod_name, module in model.named_modules():
-        if _is_bn(module):
+        if _is_local_norm(mod_name, module):
             for p_name, _ in module.named_parameters(recurse=False):
                 names.add(f"{mod_name}.{p_name}" if mod_name else p_name)
     return names
@@ -68,7 +90,7 @@ def identify_bn_buffer_names(model: nn.Module) -> Set[str]:
     """running_mean / running_var / num_batches_tracked buffer names."""
     names: Set[str] = set()
     for mod_name, module in model.named_modules():
-        if _is_bn(module):
+        if _is_local_norm(mod_name, module):
             for b_name, buf in module.named_buffers(recurse=False):
                 if buf is not None:
                     names.add(f"{mod_name}.{b_name}" if mod_name else b_name)
@@ -126,5 +148,20 @@ if __name__ == "__main__":
     spd = _ToySPD()
     assert identify_bn_param_names(spd) == set()
     assert "bimap.weight" not in identify_classifier_param_names(spd)
+
+    # GroupNorm: scope is declared by the module NAME, not the type.  Getting this wrong
+    # silently moves the affine between the local set and the DP scope, so it is asserted.
+    class _ToyGN(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.groupnorm_local_a = nn.GroupNorm(4, 8)     # client-local (FedGN)
+            self.groupnorm_fed_b = nn.GroupNorm(4, 8)       # federated, in the DP scope
+            self.classifier = nn.Linear(8, 2)
+
+    gn = _ToyGN()
+    assert identify_bn_param_names(gn) == {"groupnorm_local_a.weight",
+                                           "groupnorm_local_a.bias"}, \
+        identify_bn_param_names(gn)
+    assert identify_bn_buffer_names(gn) == set()
 
     print("federated/param_groups.py: ok")

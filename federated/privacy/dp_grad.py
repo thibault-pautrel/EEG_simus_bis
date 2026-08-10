@@ -80,6 +80,7 @@ __all__ = [
     "assert_dp_safe_norm_layers",
     "assert_bn_frozen",
     "bn_buffer_fingerprint",
+    "freeze_local_norm_at_init",
 ]
 
 # (state-dict name, parameter tensor, is_stiefel) for one federated parameter.
@@ -404,6 +405,48 @@ def assert_bn_frozen(model: nn.Module, *, where: str = "",
             + "; ".join(bad)
             + ". The per-sample forward is not deterministic in the data and the "
               "reported (eps, delta) does not hold.")
+    return n
+
+
+@torch.no_grad()
+def freeze_local_norm_at_init(model: nn.Module) -> int:
+    """Freeze every CLIENT-LOCAL non-BatchNorm normalisation affine at init (1, 0).
+
+    The FedGN counterpart of the affine half of calibrate_and_freeze_bn, and frozen for
+    the identical reason: the affine is local and never released, but it sits in the
+    shared forward, so d loss / d(federated params) flows through it.  A local affine
+    trained on the raw private batch would carry that batch into g~ along a path the
+    accounting does not model.  Frozen is the only sound 'local' choice; the alternative
+    is to federate it, which puts it inside the DP scope instead (norm_scope='federated').
+
+    Unlike BatchNorm, freezing costs the LAYER nothing here: GroupNorm recomputes its
+    statistics per sample at every forward, so with affine (1, 0) it is still a full
+    standardisation.  Nothing is calibrated and NO public split is touched -- which is
+    the whole point of the arm.
+
+    Returns the number of modules frozen; 0 for the BatchNorm arm (handled by
+    calibrate_and_freeze_bn), 0 for federated-scope GroupNorm (nothing is local), and 0
+    for SPDNet.
+    """
+    from federated.param_groups import LOCAL_NORM_TOKEN
+
+    n = 0
+    for mod_name, module in model.named_modules():
+        if isinstance(module, _BN_TYPES):
+            continue                                   # calibrate_and_freeze_bn's job
+        if LOCAL_NORM_TOKEN not in mod_name.lower():
+            continue                                   # federated: stays in the DP scope
+        w = getattr(module, "weight", None)
+        b = getattr(module, "bias", None)
+        if w is None and b is None:
+            continue                                   # affine=False: nothing to freeze
+        if w is not None:
+            w.fill_(1.0)
+            w.requires_grad_(False)
+        if b is not None:
+            b.zero_()
+            b.requires_grad_(False)
+        n += 1
     return n
 
 

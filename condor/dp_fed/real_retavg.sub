@@ -1,0 +1,47 @@
+# file: condor/dp_fed/real_retavg.sub
+#
+# FINAL retavg RUNS at retavg's own tuned lr -- ONE condor job PER experiment (150 jobs).
+#
+# WHAT THESE RUNS ARE. The full retavg curve (epsinf, sigma=0 anchor, eps 20/10/5) at the
+# learning rate found by condor/federated/sweep_retavg_lr.sh, rather than at the shared SPDNet value where
+# the inverse polar retraction leaves its domain. Output fills the retavg gaps in
+# fl_final/<dataset>/spdnet/<tag>/retavg/; projavg and rlavg are untouched.
+#
+# PREREQUISITE. lr_for() in real_retavg.sh must be filled in from
+#     bash ../federated/sweep_retavg_lr.sh --report
+# Any dataset still reading TODO makes its jobs exit 3 immediately.
+#
+# NO FALLBACK. --retavg-on-domain-error stays at 'raise'. These are real PriRFed runs or
+# they are nothing.
+#
+# REPORTING. retavg will sit at a DIFFERENT lr from projavg/rlavg. State both in the
+# caption: the comparison is "each rule at its own best configuration", which is the
+# fairer framing and the harder one to attack.
+#
+# TWO-STEP SUBMIT:
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed
+#     bash real_retavg.sh --list > combos_retavg.txt      # 150 lines
+#     condor_submit real_retavg.sub
+universe              = vanilla
+executable            = /bin/bash
+# Bound per-job from combos_retavg.txt by the queue statement.
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/real_retavg.sh $(D) $(M) $(S)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+# Full SPDNet runs (T = 106-172), plus the O(p^3) Lyapunov solve per client per key per
+# round. Size from your existing SPDNet submits.
+#+MaxRuntime           = 43200
+# GPU not needed: one DP local step is ~25 ms on 4 CPU threads.
+#request_gpus          = 1
+# Uncomment to overwrite existing fl_results.json instead of skipping.
+#environment = "FORCE=1"
+# Per-job logs, keyed by process so the 90 don't overwrite each other.
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/real_retavg_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/real_retavg_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/real_retavg_$(Cluster).log
+# One job per line of the combo file; whitespace splits into D M S.
+queue D, M, S from combos_retavg.txt

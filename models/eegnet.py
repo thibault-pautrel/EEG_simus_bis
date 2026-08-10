@@ -8,28 +8,83 @@ blocks.  Those are part of the published architecture and apply in EVERY arm --
 centralized, federated, and DP.
 
 Architecture:
-    Block 1  temporal conv -> BN -> depthwise spatial conv -> BN -> ELU -> avgpool -> dropout
-    Block 2  separable conv (depthwise + pointwise) -> BN -> ELU -> avgpool -> dropout
+    Block 1  temporal conv -> norm -> depthwise spatial conv -> norm -> ELU -> avgpool -> dropout
+    Block 2  separable conv (depthwise + pointwise) -> norm -> ELU -> avgpool -> dropout
     Head     flatten -> Linear(n_classes)
 
-TWO INTERACTIONS WITH THE REST OF THE PIPELINE
+NORMALISATION: TWO INDEPENDENT AXES
+-----------------------------------
+`norm_type`  WHAT the layer computes.
+`norm_scope` WHETHER its parameters are federated or kept client-local (FedBN-style).
 
-  BatchNorm.  Under FedBN the BN parameters and buffers are kept strictly local and are
-  never aggregated.  Under DP they are additionally calibrated on the public split and
-  FROZEN (statistics and affine), because both shape the released gradients through the
-  shared forward -- see federated/privacy/dp_grad.calibrate_and_freeze_bn.  In full-FC DP
-  mode that leaves EEGNet with no trainable local parameters at all: every weight that
-  moves does so from a privatised gradient.
+They are separate on purpose.  Conflating them is exactly how this ablation goes wrong:
+GroupNorm matches neither `identify_batchnorm_keys` nor `param_groups._is_bn`, so unless
+the scope is made explicit its affine is silently FEDERATED while the BatchNorm arm keeps
+FedBN -- an unintended second difference between the two arms, on top of the intended one.
 
-  Dropout.  The DP per-sample pass runs the model in eval() (to freeze BN), which would
-  silently turn dropout into the identity -- so a DP run at dropout_rate=0.5 would train
-  at 0 while its non-private baseline trains at 0.5, and part of the measured DP gap
-  would be a REGULARISATION gap.  dp_grad._forward_mode therefore switches the dropout
-  layers back on.  The masks are data-independent randomness, so this is free in the
-  privacy budget.
+norm_type='batch'  (DEFAULT -- the published EEGNet)
+    nn.BatchNorm2d, modules named `batchnorm_{slot}`.  Always local; norm_scope is forced
+    to 'local' because aggregating heterogeneous running statistics across subjects
+    collapses the classes.  Under DP the statistics are calibrated on the public split and
+    the affine is frozen at its initial (1, 0) -- see dp_grad.calibrate_and_freeze_bn.
+
+norm_type='group'  (ABLATION -- NOT the published EEGNet; report it as such)
+    nn.GroupNorm.  Statistics are computed WITHIN EACH SAMPLE (over a group of channels
+    and the spatial axes), so the forward is a per-record map: substituting one record
+    perturbs exactly one summand of the averaged clipped gradient, Delta = 2C/B holds with
+    no freezing of the statistics, and no public split is needed for them.  This is the
+    standard DP-compatible substitution for BatchNorm (Opacus' ModuleValidator does the
+    same).  train() and eval() are identical, so the DP per-sample forward and the
+    ordinary batched forward agree exactly.
+
+    norm_scope='local'  (DEFAULT)  modules named `groupnorm_local_{slot}`.
+        The FedBN-MATCHED arm, and the one to compare against norm_type='batch'.  The
+        affine is never aggregated and never leaves the client, exactly like the
+        BatchNorm affine.  Non-privately it trains on the client's own data
+        (personalisation, as FedBN gives); under DP it is frozen at (1, 0) by
+        dp_grad.freeze_local_norm_at_init, exactly as the BatchNorm affine is.  The ONLY
+        remaining difference from the 'batch' arm is what the normalisation computes.
+
+    norm_scope='federated'  modules named `groupnorm_fed_{slot}`.
+        The best-practice DP arm.  The affine is aggregated like any other parameter and
+        sits INSIDE the DP scope, so it actually trains under DP from privatised
+        gradients -- which the BatchNorm affine never does.  No local normalisation state
+        remains, so this arm is not FedBN and forgoes that personalisation.  Compare it
+        against 'local' to isolate the federation scope.
+
+HOW THE SCOPE IS ENFORCED -- READ BEFORE RENAMING ANYTHING
+    federated/aggregation.py sees only state dicts, never a module tree, so the scope has
+    to be readable from the KEY NAME.  The convention is one token:
+
+        LOCAL_NORM_TOKEN = "norm_local"
+
+    `batchnorm_*` is caught by the existing BatchNorm substrings; `groupnorm_local_*`
+    contains "norm_local" and is caught by that token; `groupnorm_fed_*` matches neither
+    and is therefore federated.  federated/param_groups.py applies the same token, and
+    dp_grad.federated_param_groups inherits its decision from param_groups, so the
+    federation scope and the DP scope cannot disagree.
+
+    Renaming these modules silently changes BOTH scopes.  The __main__ block asserts the
+    whole contract against local copies of both matchers; run it in CI.
+
+`norm_groups` is the requested group count, clamped down to the largest divisor of the
+channel count.  The default 4 divides all three EEGNet widths at F1=8, D=2 (8, 16, 16).
+norm_groups=1 is LayerNorm over channels; norm_groups=C is InstanceNorm.
+
+Dropout.  The DP per-sample pass runs the model in eval() (which, under 'batch', is what
+freezes BN), and eval() would silently turn dropout into the identity -- so a DP run at
+dropout_rate=0.5 would train at 0 while its non-private baseline trains at 0.5, and part
+of the measured DP gap would be a REGULARISATION gap.  dp_grad._forward_mode therefore
+switches the dropout layers back on.  The masks are data-independent randomness, so this
+is free in the privacy budget.
+
+BACKWARD COMPATIBILITY.  norm_type defaults to 'batch' and that path is key-for-key
+identical to the previous version: same module names, same state-dict keys, same
+initialisation order, same RNG consumption.  Existing checkpoints load unchanged.
 
 Reference: Lawhern et al. (2018), "EEGNet: a compact convolutional neural network for
 EEG-based brain-computer interfaces".  https://github.com/vlawhern/arl-eegmodels
+GroupNorm: Wu and He (2018).  FedBN: Li et al. (2021).
 """
 
 from __future__ import annotations
@@ -38,6 +93,31 @@ from typing import Optional
 
 import torch
 import torch.nn as nn
+
+__all__ = ["EEGNet", "create_eegnet", "NORM_TYPES", "NORM_SCOPES", "LOCAL_NORM_TOKEN"]
+
+NORM_TYPES = ("batch", "group")
+NORM_SCOPES = ("local", "federated")
+
+# Single source of truth for the "this normalisation is client-local" marker.
+# Mirrored by federated/aggregation.py and federated/param_groups.py.
+LOCAL_NORM_TOKEN = "norm_local"
+
+
+def _resolve_groups(num_channels: int, requested: int) -> int:
+    """Largest divisor of `num_channels` that is <= `requested` (>= 1).
+
+    GroupNorm requires num_channels % num_groups == 0.  EEGNet's three widths are F1,
+    F1*D and F2, which the caller may change, so clamping to a valid divisor is more
+    useful than raising -- and it is deterministic, so two runs at the same config always
+    get the same grouping.
+    """
+    if num_channels < 1:
+        raise ValueError(f"num_channels must be >= 1, got {num_channels}")
+    g = max(1, min(int(requested), int(num_channels)))
+    while num_channels % g != 0:
+        g -= 1
+    return g
 
 
 class EEGNet(nn.Module):
@@ -57,6 +137,10 @@ class EEGNet(nn.Module):
         pool2: second temporal average-pooling size.
         separable_kernel: depthwise temporal kernel in the separable conv.
         dropout_type: 'Dropout' or 'SpatialDropout2D'.
+        norm_type: 'batch' (default, the published architecture) or 'group'.
+        norm_scope: 'local' (default, FedBN-style) or 'federated'.  Forced to 'local'
+            for norm_type='batch'.
+        norm_groups: requested GroupNorm group count; ignored when norm_type='batch'.
 
     Input:  (batch, 1, n_channels, n_timepoints) or (batch, n_channels, n_timepoints)
     Output: (batch, n_classes)
@@ -77,10 +161,26 @@ class EEGNet(nn.Module):
         pool2: int = 8,
         separable_kernel: int = 16,
         dropout_type: str = 'Dropout',
+        norm_type: str = 'batch',
+        norm_scope: str = 'local',
+        norm_groups: int = 4,
     ):
         super().__init__()
 
         F2 = F1 * D if F2 is None else F2
+
+        norm_type = str(norm_type).lower()
+        norm_scope = str(norm_scope).lower()
+        if norm_type not in NORM_TYPES:
+            raise ValueError(f"norm_type must be one of {NORM_TYPES}, got {norm_type!r}")
+        if norm_scope not in NORM_SCOPES:
+            raise ValueError(f"norm_scope must be one of {NORM_SCOPES}, got {norm_scope!r}")
+        if norm_type == 'batch' and norm_scope != 'local':
+            raise ValueError(
+                "norm_type='batch' is always local (FedBN): aggregating heterogeneous "
+                "running statistics across subjects collapses the classes. Use "
+                "norm_type='group' with norm_scope='federated' for a federated "
+                "normalisation affine.")
 
         self.n_classes = n_classes
         self.n_channels = n_channels
@@ -89,6 +189,9 @@ class EEGNet(nn.Module):
         self.norm_rate = norm_rate
         self.pool1, self.pool2 = pool1, pool2
         self.separable_kernel = separable_kernel
+        self.norm_type = norm_type
+        self.norm_scope = norm_scope
+        self.norm_groups = int(norm_groups)
 
         dt = dropout_type.lower()
         if "spatial" in dt:
@@ -101,11 +204,11 @@ class EEGNet(nn.Module):
         # ---- Block 1: temporal conv -> depthwise spatial conv ----
         self.conv_temporal = nn.Conv2d(1, F1, kernel_size=(1, kern_length),
                                        padding='same', bias=False)
-        self.batchnorm_temporal = nn.BatchNorm2d(F1)
+        self._norm_temporal_attr = self._make_norm("temporal", F1)
 
         self.conv_spatial = nn.Conv2d(F1, F1 * D, kernel_size=(n_channels, 1),
                                       groups=F1, bias=False)
-        self.batchnorm_spatial = nn.BatchNorm2d(F1 * D)
+        self._norm_spatial_attr = self._make_norm("spatial", F1 * D)
         self.activation_1 = nn.ELU()
         self.pool_1 = nn.AvgPool2d(kernel_size=(1, pool1))
         self.dropout_1 = dropout_class(dropout_rate)
@@ -115,7 +218,7 @@ class EEGNet(nn.Module):
             F1 * D, F1 * D, kernel_size=(1, separable_kernel),
             padding='same', groups=F1 * D, bias=False)
         self.conv_separable_point = nn.Conv2d(F1 * D, F2, kernel_size=(1, 1), bias=False)
-        self.batchnorm_separable = nn.BatchNorm2d(F2)
+        self._norm_separable_attr = self._make_norm("separable", F2)
         self.activation_2 = nn.ELU()
         self.pool_2 = nn.AvgPool2d(kernel_size=(1, pool2))
         self.dropout_2 = dropout_class(dropout_rate)
@@ -126,11 +229,58 @@ class EEGNet(nn.Module):
 
         self._initialize_weights()
 
+    # ------------------------------------------------------------------ #
+    #  Normalisation construction
+    # ------------------------------------------------------------------ #
+    def _make_norm(self, slot: str, num_features: int) -> str:
+        """Register the norm layer under a TYPE- and SCOPE-dependent attribute name.
+
+        Returns the attribute name so the forward can fetch it with getattr.  The module
+        is stored only once, via setattr -- holding a second reference in another
+        attribute would register it twice and duplicate its state-dict keys.
+
+        The name is load-bearing (see the module docstring): it is the only channel by
+        which federated/aggregation.py, which sees state dicts and no module tree, can
+        learn the federation scope.
+        """
+        if self.norm_type == "batch":
+            attr = f"batchnorm_{slot}"                        # matched: local (FedBN)
+            module: nn.Module = nn.BatchNorm2d(num_features)
+        elif self.norm_scope == "local":
+            attr = f"groupnorm_local_{slot}"                  # matched: local (FedGN)
+            module = nn.GroupNorm(
+                num_groups=_resolve_groups(num_features, self.norm_groups),
+                num_channels=num_features, affine=True)
+        else:
+            attr = f"groupnorm_fed_{slot}"                    # unmatched: federated
+            module = nn.GroupNorm(
+                num_groups=_resolve_groups(num_features, self.norm_groups),
+                num_channels=num_features, affine=True)
+        setattr(self, attr, module)
+        return attr
+
+    @property
+    def norm_temporal(self) -> nn.Module:
+        return getattr(self, self._norm_temporal_attr)
+
+    @property
+    def norm_spatial(self) -> nn.Module:
+        return getattr(self, self._norm_spatial_attr)
+
+    @property
+    def norm_separable(self) -> nn.Module:
+        return getattr(self, self._norm_separable_attr)
+
+    def norm_module_names(self) -> tuple:
+        """The three normalisation attribute names, in forward order."""
+        return (self._norm_temporal_attr, self._norm_spatial_attr,
+                self._norm_separable_attr)
+
     def _initialize_weights(self):
         for m in self.modules():
             if isinstance(m, nn.Conv2d):
                 nn.init.xavier_uniform_(m.weight)
-            elif isinstance(m, nn.BatchNorm2d):
+            elif isinstance(m, (nn.BatchNorm2d, nn.GroupNorm)):
                 nn.init.constant_(m.weight, 1)
                 nn.init.constant_(m.bias, 0)
 
@@ -143,16 +293,16 @@ class EEGNet(nn.Module):
     def _forward_features(self, x: torch.Tensor) -> torch.Tensor:
         """Feature extractor; expects 4-D input (B, 1, C, T)."""
         x = self.conv_temporal(x)
-        x = self.batchnorm_temporal(x)
+        x = self.norm_temporal(x)
         x = self.conv_spatial(x)
-        x = self.batchnorm_spatial(x)
+        x = self.norm_spatial(x)
         x = self.activation_1(x)
         x = self.pool_1(x)
         x = self.dropout_1(x)
 
         x = self.conv_separable_depth(x)
         x = self.conv_separable_point(x)
-        x = self.batchnorm_separable(x)
+        x = self.norm_separable(x)
         x = self.activation_2(x)
         x = self.pool_2(x)
         x = self.dropout_2(x)
@@ -171,7 +321,7 @@ class EEGNet(nn.Module):
 
         Called after every optimiser step by both training loops.  Row-wise (per output
         channel / per class): the depthwise spatial conv at 1.0, the dense layer at
-        norm_rate.
+        norm_rate.  Independent of norm_type and norm_scope.
 
         Under DP this is a deterministic, data-independent map applied to an
         ALREADY-PRIVATE iterate, i.e. post-processing: it is free in the budget.
@@ -181,6 +331,12 @@ class EEGNet(nn.Module):
                 self.conv_spatial.weight.data, p=2, dim=0, maxnorm=1.0)
             self.classifier.weight.data = torch.renorm(
                 self.classifier.weight.data, p=2, dim=0, maxnorm=self.norm_rate)
+
+    def extra_repr(self) -> str:
+        if self.norm_type == "batch":
+            return "norm=batch (local, FedBN)"
+        return (f"norm=group (groups<={self.norm_groups}, "
+                f"{'local, FedGN' if self.norm_scope == 'local' else 'federated'})")
 
 
 def create_eegnet(
@@ -197,6 +353,9 @@ def create_eegnet(
     separable_kernel: Optional[int] = None,
     pool1: int = 4,
     pool2: int = 8,
+    norm_type: str = 'batch',
+    norm_scope: str = 'local',
+    norm_groups: int = 4,
     **kwargs,
 ) -> EEGNet:
     """Build an EEGNet, sizing the temporal kernels from the sampling rate.
@@ -205,8 +364,11 @@ def create_eegnet(
     separable_kernel to a ~500 ms window at the POST-POOLING rate, fs / pool1.  Both fall
     back to the paper's raw sample counts (64, 16) when no sampling rate is given.
 
-    This is why the sampling rate has to be the one the data was actually loaded at:
-    the runs resample to 128 Hz by default, so kern_length = 64 samples = 500 ms.
+    This is why the sampling rate has to be the one the data was actually loaded at: the
+    runs resample to 128 Hz by default, so kern_length = 64 samples = 500 ms.
+
+    norm_type='group' is an ABLATION, not the published EEGNet; see the module docstring
+    for what it changes in the federated and DP paths.
     """
     if kern_length is None:
         if sampling_rate is not None:
@@ -226,6 +388,16 @@ def create_eegnet(
         else:
             separable_kernel = 16
 
+    if str(norm_type).lower() == "group":
+        widths = (F1, F1 * D, F1 * D if F2 is None else F2)
+        resolved = tuple(_resolve_groups(w, norm_groups) for w in widths)
+        scope = str(norm_scope).lower()
+        print(f"[EEGNet] ABLATION: GroupNorm instead of BatchNorm "
+              f"(groups={resolved} for widths {widths}, scope={scope}"
+              + (", FedGN: affine local, never aggregated, frozen under DP)"
+                 if scope == "local"
+                 else ", affine federated and inside the DP scope)"))
+
     return EEGNet(
         n_classes=n_classes,
         n_channels=n_channels,
@@ -239,40 +411,145 @@ def create_eegnet(
         pool2=pool2,
         separable_kernel=separable_kernel,
         dropout_type=dropout_type,
+        norm_type=norm_type,
+        norm_scope=norm_scope,
+        norm_groups=norm_groups,
         **kwargs,
     )
 
 
 if __name__ == "__main__":
-    # Forward pass at each dataset's geometry, after the pipeline's default resampling.
-    configs = [
-        ('BNCI2014_001', 128, 22, 512),
-        ('Weibo2014', 128, 14, 512),
-        ('Cho2017', 128, 64, 512),
-        ('Schirrmeister2017', 128, 128, 512),
-    ]
-    for name, fs, n_ch, n_t in configs:
-        model = create_eegnet(n_classes=2, n_channels=n_ch, n_timepoints=n_t,
-                              sampling_rate=fs)
-        out = model(torch.randn(2, 1, n_ch, n_t))
-        assert out.shape == (2, 2), out.shape
-        assert torch.isfinite(out).all(), "non-finite logits"
-        print(f"  {name}: {sum(p.numel() for p in model.parameters()):,} parameters")
+    # Local copies of the two identification routines, so this file alone proves the
+    # federation-scope contract without importing the federated package.
+    def identify_local_norm_keys(state_dict):
+        """federated/aggregation.py, patched."""
+        keys = set()
+        suffixes = ("running_mean", "running_var", "num_batches_tracked", "weight", "bias")
+        for key in state_dict:
+            lowered = key.lower()
+            if ("batchnorm" in lowered or "batch_norm" in lowered or ".bn" in lowered
+                    or LOCAL_NORM_TOKEN in lowered):
+                keys.add(key)
+            elif any(key.endswith(f".{s}") for s in suffixes):
+                base = key.rsplit(".", 1)[0]
+                if (f"{base}.running_mean" in state_dict
+                        or f"{base}.running_var" in state_dict):
+                    keys.add(key)
+        return keys
 
-    # Max-norm constraints bound every ROW (output channel / class).
-    model = create_eegnet(n_classes=4, n_channels=22, n_timepoints=512, sampling_rate=128)
+    def is_local_norm(mod_name, module):
+        """federated/param_groups.py, patched."""
+        if LOCAL_NORM_TOKEN in mod_name.lower():
+            return True
+        if isinstance(module, (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d,
+                               nn.SyncBatchNorm)):
+            return True
+        return "batchnorm" in type(module).__name__.lower()
+
+    # ---- 1. forward pass at each geometry, all three arms -------------------
+    arms = [("batch", "local"), ("group", "local"), ("group", "federated")]
+    configs = [('BNCI2014_001', 128, 22, 512), ('Weibo2014', 128, 14, 512),
+               ('Cho2017', 128, 64, 512), ('Schirrmeister2017', 128, 128, 512)]
+    for nt, ns in arms:
+        for name, fs, n_ch, n_t in configs:
+            m = create_eegnet(n_classes=2, n_channels=n_ch, n_timepoints=n_t,
+                              sampling_rate=fs, norm_type=nt, norm_scope=ns)
+            out = m(torch.randn(2, 1, n_ch, n_t))
+            assert out.shape == (2, 2) and torch.isfinite(out).all()
+        print(f"  [{nt}/{ns}] forward ok on all {len(configs)} geometries")
+
+    def mk(nt, ns):
+        return create_eegnet(n_classes=4, n_channels=22, n_timepoints=512,
+                             sampling_rate=128, norm_type=nt, norm_scope=ns)
+
+    bn, gl, gf = mk("batch", "local"), mk("group", "local"), mk("group", "federated")
+
+    # ---- 2. backward compatibility: the 'batch' keys are UNCHANGED ---------
+    bn_keys = set(bn.state_dict())
+    for slot in ("temporal", "spatial", "separable"):
+        for sfx in ("weight", "bias", "running_mean", "running_var",
+                    "num_batches_tracked"):
+            assert f"batchnorm_{slot}.{sfx}" in bn_keys, f"missing batchnorm_{slot}.{sfx}"
+    assert not any(k.startswith(("groupnorm", "_norm")) for k in bn_keys)
+
+    # ---- 3. GroupNorm arms: right keys, no buffers, no BatchNorm left ------
+    for model, prefix in ((gl, "groupnorm_local_"), (gf, "groupnorm_fed_")):
+        keys = set(model.state_dict())
+        for slot in ("temporal", "spatial", "separable"):
+            assert f"{prefix}{slot}.weight" in keys and f"{prefix}{slot}.bias" in keys
+        assert not any("batchnorm" in k for k in keys)
+        assert not any("running" in k for k in keys)
+        assert not any(isinstance(mm, nn.modules.batchnorm._BatchNorm)
+                       for mm in model.modules())
+    # Identical parameter counts: the arms differ only in normalisation bookkeeping.
+    assert (sum(p.numel() for p in bn.parameters())
+            == sum(p.numel() for p in gl.parameters())
+            == sum(p.numel() for p in gf.parameters()))
+
+    # ---- 4. THE FEDERATION-SCOPE CONTRACT ---------------------------------
+    # BatchNorm: all 15 keys local (FedBN), unchanged.
+    assert len(identify_local_norm_keys(bn.state_dict())) == 15
+    # GroupNorm local: the 6 affine keys are local -- matched to FedBN.
+    assert identify_local_norm_keys(gl.state_dict()) == {
+        f"groupnorm_local_{s}.{p}" for s in ("temporal", "spatial", "separable")
+        for p in ("weight", "bias")}
+    # GroupNorm federated: nothing local -- affine aggregated and inside the DP scope.
+    assert identify_local_norm_keys(gf.state_dict()) == set()
+    # param_groups must agree with aggregation on every arm.
+    for model, expect in ((bn, True), (gl, True), (gf, False)):
+        got = any(is_local_norm(n, m) for n, m in model.named_modules())
+        assert got is expect, f"param_groups/aggregation disagree for {model.extra_repr()}"
+
+    # ---- 5. GroupNorm is mode-independent (DP forward == ordinary forward) -
+    for model in (gl, gf):
+        model.eval()
+        for mm in model.modules():
+            if isinstance(mm, (nn.Dropout, nn.Dropout2d)):
+                mm.p = 0.0
+        x = torch.randn(4, 1, 22, 512)
+        with torch.no_grad():
+            y_eval = model(x)
+            model.train()
+            y_train = model(x)
+        assert torch.allclose(y_eval, y_train, atol=1e-6)
+
+    # ---- 6. a frozen affine still normalises -------------------------------
+    # Be precise about the comparison.  The DEPLOYED BatchNorm DP path is
+    # calibrate_and_freeze_bn, which FILLS the running statistics from the client's
+    # public val split -- so BatchNorm under DP does normalise, with a dead affine and
+    # with statistics measured on a different split from the private batches.  Only
+    # freeze_bn_at_init (defined, never called) degenerates to ~the identity.  GroupNorm
+    # with a frozen affine standardises per sample, exactly, with no public data.  The
+    # asymmetry is therefore (i) BatchNorm needs the public split and GroupNorm does not,
+    # and (ii) BatchNorm's statistics can mismatch the private batches -- NOT that
+    # BatchNorm stops normalising.
+    gl.eval()
     with torch.no_grad():
-        model.conv_spatial.weight.mul_(10.0)
-        model.classifier.weight.mul_(10.0)
-    model.apply_constraints()
+        z = gl.norm_temporal(torch.randn(4, 8, 22, 64) * 50.0 + 10.0)
+    assert abs(float(z.mean())) < 1e-3 and abs(float(z.std()) - 1.0) < 5e-2, \
+        "frozen GroupNorm should still standardise"
 
-    spatial = model.conv_spatial.weight.data
-    for i in range(spatial.shape[0]):
-        assert float(torch.norm(spatial[i])) <= 1.0 + 1e-5, f"spatial row {i} exceeds 1.0"
-    rows = model.classifier.weight.data.norm(dim=1)
-    assert (rows <= model.norm_rate + 1e-5).all(), rows
+    # ---- 7. max-norm constraints, dropout, group resolution ---------------
+    with torch.no_grad():
+        bn.conv_spatial.weight.mul_(10.0)
+        bn.classifier.weight.mul_(10.0)
+    bn.apply_constraints()
+    assert (bn.conv_spatial.weight.data.flatten(1).norm(dim=1) <= 1.0 + 1e-5).all()
+    rows = bn.classifier.weight.data.norm(dim=1)
+    assert (rows <= bn.norm_rate + 1e-5).all()
+    for m_ in (bn, gl, gf):
+        assert any(isinstance(mm, (nn.Dropout, nn.Dropout2d)) for mm in m_.modules())
+    assert _resolve_groups(8, 4) == 4 and _resolve_groups(16, 4) == 4
+    assert _resolve_groups(6, 4) == 3 and _resolve_groups(5, 4) == 1
+    assert _resolve_groups(8, 32) == 8
 
-    # Dropout must be PRESENT (the DP pass keeps it live; SPDNet, by contrast, has none).
-    assert any(isinstance(m, (nn.Dropout, nn.Dropout2d)) for m in model.modules())
+    # ---- 8. batch + federated is refused ----------------------------------
+    try:
+        mk("batch", "federated")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("norm_type='batch' with norm_scope='federated' must raise")
 
-    print(f"models/eegnet.py: ok (max-norm rows <= {float(rows.max()):.3f})")
+    print(f"models/eegnet.py: ok (max-norm rows <= {float(rows.max()):.3f}; "
+          f"all three arms validated, federation-scope contract holds)")

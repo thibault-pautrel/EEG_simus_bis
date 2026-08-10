@@ -156,7 +156,15 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
     _BN_TYPES = (nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d, nn.SyncBatchNorm)
     n_bn_layers = sum(1 for m in model.modules() if isinstance(m, _BN_TYPES))
     bn_mode = str(getattr(config, "dp_bn_mode", "public_frozen"))
-    if n_bn_layers == 0:
+    n_gn_layers = sum(1 for m in model.modules() if isinstance(m, nn.GroupNorm))
+    if n_bn_layers == 0 and n_gn_layers > 0:
+        # Per-sample normalisation: statistics are recomputed inside each forward from
+        # that sample alone, so the forward stays a per-record map and NO public split is
+        # needed.  Whether the affine is federated (in the DP scope, trainable) or local
+        # (frozen at init by freeze_local_norm_at_init) is set by the module names; see
+        # models/eegnet.py.
+        bn_source, bn_affine_trained = "per_sample:groupnorm", False
+    elif n_bn_layers == 0:
         bn_source, bn_affine_trained = "none", False
     elif bn_mode == "init_frozen":
         # No public data at all: statistics at (0, 1), affine at (1, 0).
@@ -187,6 +195,7 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
         #                 public, then frozen; affine frozen at its initial (1, 0).
         "bn_source": bn_source,
         "n_bn_layers": n_bn_layers,
+        "n_groupnorm_layers": n_gn_layers,
         # The affine is NEVER trained under DP in either case: calibrate_and_freeze_bn
         # sets requires_grad=False on round 1 and nothing restores it, so gamma=1,
         # beta=0 for the whole run. Recorded explicitly because it is a real utility

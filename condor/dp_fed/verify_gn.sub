@@ -1,0 +1,45 @@
+# file: condor/dp_fed/verify_gn.sub
+#
+# PRE-FLIGHT for the GroupNorm arm -- a SINGLE job. Run it and read the output before
+# queueing the 120 real runs.
+#
+# WHAT IT DOES. Two python self-tests (federation-scope contract, identifier agreement),
+# three 3-round smoke runs (BatchNorm / GroupNorm-local / GroupNorm-federated), and a
+# block of assertions over their dp_budget. Minutes, not hours. Scratch output goes to
+# verify_gn/, never to fl_final.
+#
+# THE ASSERTION THAT MATTERS: gn_local must report dp_local_norm_frozen == 3. If it
+# reads 0 the GroupNorm affine was never frozen, which means it is being trained on the
+# private batch OUTSIDE the accounting -- the run completes, reports a valid-looking
+# (eps, delta), and is wrong. That is the one failure mode that is silent, which is why
+# it gets its own job rather than being trusted.
+#
+# SUBMIT (no combo file needed -- this is 'queue 1'):
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed
+#     mkdir -p logs
+#     condor_submit verify_gn.sub
+#     # then read:
+#     tail -40 logs/verify_gn_*.out
+#
+# The job exits nonzero on the first failure, so a held/failed job IS the signal.
+# For just the two self-tests without the smoke runs (seconds, no data, runs fine on a
+# submit node): bash verify_gn.sh --unit
+universe              = vanilla
+executable            = /bin/bash
+# No parameters: one job, one script, all checks inside.
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/verify_gn.sh"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+# Three 3-round smoke runs plus two unit tests: minutes. 2 h is generous.
+#+MaxRuntime           = 7200
+# GPU not needed: one DP local step is ~25 ms on 4 CPU threads.
+#request_gpus          = 1
+# Single job, so no $(Process) keying is needed.
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/verify_gn_$(Cluster).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/verify_gn_$(Cluster).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/verify_gn_$(Cluster).log
+queue 1

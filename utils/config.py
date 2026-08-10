@@ -87,6 +87,25 @@ class ExperimentConfig:
     eegnet_dropout: float = 0.5         # paper: 0.5
     eegnet_dropout_type: str = 'Dropout'       # 'Dropout' | 'SpatialDropout2D'
 
+    # Normalisation.  'batch' is the published EEGNet: BatchNorm, always client-local
+    #     (FedBN).  Under DP its running statistics must be frozen on a split treated as
+    #     PUBLIC -- batch statistics would make every per-sample gradient depend on the
+    #     whole batch and break Delta = 2C/B.
+    # 'group' is an ABLATION: GroupNorm normalises WITHIN each sample, so the forward is
+    #     a per-record map, the sensitivity holds with nothing frozen, and no public
+    #     split is needed at all.  This is the standard DP substitution for BatchNorm
+    #     (Opacus' ModuleValidator does the same).
+    # eegnet_norm_scope selects the federation scope of the GroupNorm affine:
+    #     'local'     never aggregated, frozen at init under DP -- MATCHES the BatchNorm
+    #                 arm's affine treatment, so the comparison isolates the statistics.
+    #     'federated' aggregated and inside the DP scope, so it trains from privatised
+    #                 gradients.  (The bnaffine ablation found a trainable affine is hurt
+    #                 by noise, so expect this to be the weaker of the two.)
+    # Ignored for spdnet.  Forced to 'local' when eegnet_norm_type='batch'.
+    eegnet_norm_type: str = 'batch'            # 'batch' | 'group'
+    eegnet_norm_scope: str = 'local'           # 'local' | 'federated'
+    eegnet_norm_groups: int = 4                # clamped to a divisor of each width
+
     # SPDNet: one BiMap(d -> hidden_dim) block.  hidden_dim <= n_channels; None lets
     # create_spdnet default to n_channels // 2.  The model has NO dropout and no
     # head constraint -- see models/spdnet.py.
@@ -131,6 +150,12 @@ class ExperimentConfig:
                              "(must be 'eegnet' or 'spdnet')")
         if self.normalization_type not in ('per_trial', 'global'):
             raise ValueError(f"Unknown normalization_type: {self.normalization_type!r}")
+        if self.eegnet_norm_type not in ('batch', 'group'):
+            raise ValueError(f"Unknown eegnet_norm_type: {self.eegnet_norm_type!r}")
+        if self.eegnet_norm_scope not in ('local', 'federated'):
+            raise ValueError(f"Unknown eegnet_norm_scope: {self.eegnet_norm_scope!r}")
+        if self.eegnet_norm_type == 'batch' and self.eegnet_norm_scope != 'local':
+            raise ValueError("eegnet_norm_type='batch' is always local (FedBN)")
         if not 0.0 < self.val_size < 1.0 or not 0.0 < self.test_size < 1.0:
             raise ValueError("val_size and test_size must be in (0, 1)")
         if self.val_size + self.test_size >= 1.0:
@@ -152,6 +177,9 @@ class ExperimentConfig:
                 'kern_length': self.eegnet_kern_length,
                 'dropout_rate': self.eegnet_dropout,
                 'dropout_type': self.eegnet_dropout_type,
+                'norm_type': self.eegnet_norm_type,
+                'norm_scope': self.eegnet_norm_scope,
+                'norm_groups': self.eegnet_norm_groups,
             }
         elif self.model_type.lower() == 'spdnet':
             params = {
@@ -173,6 +201,11 @@ class ExperimentConfig:
         config_dict = self.to_dict()
         for key in ('experiment_dir', 'run_name', 'config_hash'):
             config_dict.pop(key, None)
+        # Added after the first campaign: omit at their defaults so every previously
+        # completed run keeps the hash it was saved with.  Remove once regenerated.
+        if config_dict.get('eegnet_norm_type') == 'batch':
+            for key in ('eegnet_norm_type', 'eegnet_norm_scope', 'eegnet_norm_groups'):
+                config_dict.pop(key, None)
         return hashlib.md5(
             json.dumps(config_dict, sort_keys=True).encode()).hexdigest()[:8]
 
@@ -251,6 +284,10 @@ class ExperimentConfig:
         if self.model_type.lower() == 'eegnet':
             print(f"  F1={self.eegnet_F1}  D={self.eegnet_D}  F2={self.eegnet_F2}")
             print(f"  Dropout: {self.eegnet_dropout} ({self.eegnet_dropout_type})")
+            print(f"  Norm: {self.eegnet_norm_type}"
+                  + (f" (groups<={self.eegnet_norm_groups}, "
+                     f"scope={self.eegnet_norm_scope})"
+                     if self.eegnet_norm_type == 'group' else " (BatchNorm, FedBN local)"))
         else:
             print(f"  hidden_dim: "
                   f"{self.spdnet_hidden_dim if self.spdnet_hidden_dim is not None else 'auto (n_channels // 2)'}")

@@ -1,0 +1,121 @@
+{
+  "config": {
+    "experiment_name": "centralized_Weibo2014",
+    "run_name": "eegnet_Weibo2014_seed123",
+    "description": "",
+    "seed": 123,
+    "data_split_seed": 123,
+    "deterministic": true,
+    "dataset": "Weibo2014",
+    "subjects": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10
+    ],
+    "split_type": "random",
+    "data_type": "raw",
+    "task": "all_classes",
+    "resample": 128.0,
+    "fmin": 8.0,
+    "fmax": 32.0,
+    "normalization_type": "per_trial",
+    "cov_estimator": "scm",
+    "cov_shrinkage": 0.0,
+    "cov_regularization": 0.0,
+    "batch_size": 64,
+    "num_workers": 0,
+    "val_size": 0.1,
+    "test_size": 0.15,
+    "model_type": "eegnet",
+    "eegnet_F1": 8,
+    "eegnet_D": 2,
+    "eegnet_F2": null,
+    "eegnet_kern_length": null,
+    "eegnet_dropout": 0.5,
+    "eegnet_dropout_type": "Dropout",
+    "eegnet_norm_type": "group",
+    "eegnet_norm_scope": "local",
+    "eegnet_norm_groups": 4,
+    "spdnet_hidden_dim": null,
+    "spdnet_use_batch_norm": false,
+    "spdnet_epsilon": 0.0001,
+    "spdnet_trace_normalize": true,
+    "epochs": 500,
+    "learning_rate": 0.003,
+    "weight_decay": 0.0,
+    "early_stopping_patience": 75,
+    "loss_type": "cross_entropy",
+    "label_smoothing": 0.0,
+    "focal_gamma": 2.0,
+    "use_class_weights": false,
+    "device": "cuda",
+    "data_root": "./data",
+    "save_root": "./experiments"
+  },
+  "dataset": {
+    "train_samples": 4154,
+    "val_samples": 555,
+    "test_samples": 831
+  },
+  "model": {
+    "type": "eegnet",
+    "n_parameters": 3863
+  },
+  "training": {
+    "best_val_acc": 0.4936936936936937,
+    "best_val_loss": 1.3706758269318589,
+    "final_epoch": 218
+  },
+  "test_metrics": {
+    "accuracy": 0.47653429602888087,
+    "f1_macro": 0.45740515820062344,
+    "precision_macro": 0.46734091313573434,
+    "recall_macro": 0.4758227019621408,
+    "loss": 1.394937841613944
+  },
+  "per_class_metrics": {
+    "f1": [
+      0.48717948717948717,
+      0.136986301369863,
+      0.4523809523809524,
+      0.4575645756457565,
+      0.7398373983739838,
+      0.46332046332046334,
+      0.4645669291338583
+    ],
+    "precision": [
+      0.4956521739130435,
+      0.35714285714285715,
+      0.42857142857142855,
+      0.40522875816993464,
+      0.7222222222222222,
+      0.425531914893617,
+      0.43703703703703706
+    ],
+    "recall": [
+      0.4789915966386555,
+      0.0847457627118644,
+      0.4789915966386555,
+      0.5254237288135594,
+      0.7583333333333333,
+      0.5084745762711864,
+      0.4957983193277311
+    ],
+    "support": [
+      119,
+      118,
+      119,
+      118,
+      120,
+      118,
+      119
+    ]
+  }
+}

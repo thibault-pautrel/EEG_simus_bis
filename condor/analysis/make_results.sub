@@ -1,0 +1,51 @@
+# file: condor/analysis/make_results.sub
+#
+# Regenerate the paper's results tables and figures from fl_final/ -- a SINGLE job.
+#
+# WHY A CONDOR JOB AT ALL. The script needs nothing but the Python standard library
+# (json, glob, statistics, argparse) -- no torch, no numpy, no scipy, no matplotlib -- and
+# takes seconds over ~900 JSON files. If python3 is available where you are, just run
+#     bash condor/analysis/make_results.sh
+# directly. This .sub exists for nodes where the login shell is restricted, and it
+# deliberately does NOT source the venv: figure regeneration must not depend on the
+# environment that produced the runs.
+#
+# RUN THE SCHEMA CHECK FIRST. The per-round test-accuracy key is not identical across
+# runner versions; if it is missing the curves come out EMPTY rather than wrong, which is
+# easy to miss. Either edit `arguments` below to "--inspect" for one pass, or run
+#     bash condor/analysis/make_results.sh --inspect
+# on any machine with python3.
+#
+# SUBMIT (no combo file; this is `queue 1`):
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/analysis
+#     mkdir -p logs
+#     condor_submit make_results.sub
+#     tail -40 logs/make_results_*.out
+#
+# THEN:
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/paper_figs
+#     pdflatex preview.tex
+# Each fragment is a bare tikzpicture or tabular, safe to \input inside a figure or
+# table environment. Copy the \definecolor{C0..C6} lines out of preview.tex into the
+# paper preamble.
+universe              = vanilla
+executable            = /bin/bash
+# No parameters. Swap --all for --inspect to print the JSON schema instead.
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/analysis/make_results.sh --all"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 1
+request_memory        = 4000
+request_disk          = 1000000
+# Seconds of pure JSON parsing. 10 min is already generous.
+#+MaxRuntime           = 600
+# GPU not needed: one DP local step is ~25 ms on 4 CPU threads.
+#request_gpus          = 1
+# Uncomment to overwrite existing fl_results.json instead of skipping.
+#environment = "FORCE=1"
+# Per-job logs, keyed by process so the 90 don't overwrite each other.
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/analysis/logs/make_results_$(Cluster).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/analysis/logs/make_results_$(Cluster).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/analysis/logs/make_results_$(Cluster).log
+queue 1
