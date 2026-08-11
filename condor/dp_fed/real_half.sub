@@ -15,24 +15,32 @@
 # a paper claim, not a flag. VERIFY rather than assume: sigma/q/n_steps in fl_final_half
 # must equal fl_final at the same (dataset, model, eps).
 #
-# !! SCREEN retavg FIRST. Its inverse polar retraction is only defined while each client
-# stays within 90 degrees of the global point, and half participation changes the
-# aggregate they are measured against. The full-participation rates (3e-2 / 1.5e-2 /
-# 1e-2) are NOT known to be safe. Run the two binding modes at 10 seeds:
-#     cd ../federated
-#     CLIENT_FRACTION=0.5 RESULTS_ROOT_SUFFIX=_half DATASETS="BNCI2014_001 Cho2017 Weibo2014" \
-#       MODES="inf dp0" bash sweep_retavg_lr.sh --list > combos_retlr.txt
-# then override in real_half.sh via HALF_RETAVG_LR_{BNCI,CHO,WEIBO} if a rate moves.
-# Cheap either way: a domain failure dies in round 1.
+# retavg IS ALREADY SCREENED at f=0.5 and runs at 2e-2 / 1.5e-2 / 1.5e-2, hard-coded in
+# retavg_lr() in real_half.sh. Two of the three moved relative to full participation and
+# in opposite directions (BNCI tightened, Weibo loosened), because the domain constraint
+# is on each client's drift from the AGGREGATE and half participation changes which
+# clients form it. Nothing further to do here.
+#
+# NOTE the rates are hard-coded rather than exported: getenv = False below means an
+# environment variable set in the submitting shell never reaches the payload. If you ever
+# need to override them for a job, add them here instead:
+#     environment = "HALF_RETAVG_LR_BNCI=... HALF_RETAVG_LR_CHO=... HALF_RETAVG_LR_WEIBO=..."
 #
 # TWO-STEP SUBMIT:
 #     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed
 #     bash real_half.sh --list > combos_half.txt      # 900 lines
 #     condor_submit real_half.sub
 #
-# Subsets, e.g. SPDNet only (450) or one arm (150):
+# RUN THE SPDNet BLOCK FIRST. It contains retavg -- the only arm whose failure mode a
+# screen cannot fully rule out -- so any remaining domain problem surfaces after 450 jobs
+# rather than 900. The EEGNet block shares no failure mode with it and can follow, or run
+# concurrently if the queue allows.
 #     ARMS="spd_projavg spd_rlavg spd_retavg" bash real_half.sh --list > combos_half.txt
-#     ARMS="eeg_gn" bash real_half.sh --list > combos_half.txt
+#     ARMS="eeg_bn eeg_bnaffine eeg_bninit eeg_gn" bash real_half.sh --list > combos_half.txt
+#
+# Sanity-check one retavg run by hand before queueing (the RUN line prints the lr, which
+# should read 2e-2 on BNCI2014_001):
+#     bash real_half.sh BNCI2014_001 spd_retavg 20.0 7
 #
 # real_half.sh in single-run mode (4 args) skips any combo whose fl_results.json exists,
 # so re-submitting after a partial run only fills gaps. FORCE=1 overwrites.

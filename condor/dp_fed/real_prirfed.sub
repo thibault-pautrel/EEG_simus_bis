@@ -1,0 +1,58 @@
+# file: condor/dp_fed/real_prirfed.sub
+#
+# PriRFed END-TO-END (retavg at their own sigma_A) -- ONE condor job PER experiment
+# (30 jobs). Output -> fl_final/<dataset>/spdnet/eps20.0_prirfed/retavg/seed<S>/
+#
+# WHAT THESE ARE. fl_final already has retavg at OUR sigma, which is an aggregation
+# ablation: their lifting rule under our accounting. These add the missing rung -- retavg
+# at sigma_A, the noise PriRFed would itself use to claim eps = 20 -- so the comparison is
+# against PriRFed as a METHOD rather than against half of it. Measured ratio
+# sigma_A/sigma_B is 4.91-5.31x across all datasets and budgets, same accountant branch
+# throughout.
+#
+# PREREQUISITE: the calibrated source runs must already exist, since sigma_A is read out
+# of them per seed:
+#     fl_final/<dataset>/spdnet/eps20.0/retavg/seed<S>/fl_results.json
+# sigma_A is PER SEED, not per dataset -- it varies 2.4% / 5.5% / 9.5% across seeds on
+# BNCI / Cho / Weibo because --seed also sets data_split_seed, shifting m_star and m_max.
+# A hard-coded per-dataset value would be wrong by up to 10% and would correspond to no
+# budget PriRFed actually claims. Check what will be used before submitting:
+#     bash real_prirfed.sh --check
+#
+# EXPECT SOME RUNS TO DIE, AND REPORT IT IF THEY DO. At 5x the noise, retavg may leave the
+# domain of its own inverse retraction at learning rates screened at sigma_B. A
+# "not positive definite" failure here is a RESULT -- PriRFed's noise level being
+# incompatible with PriRFed's retraction -- not a bug to tune around.
+#
+# TWO-STEP SUBMIT:
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed
+#     bash real_prirfed.sh --check                       # sanity: sigma_A per seed
+#     bash real_prirfed.sh --list > combos_prirfed.txt   # 30 lines
+#     condor_submit real_prirfed.sub
+#
+# Each run also writes sigma_provenance.txt next to its results, recording which source
+# run the sigma came from: setup_dp skips the prirfed block on an override run, so the
+# results file itself carries no sigma_A metadata.
+universe              = vanilla
+executable            = /bin/bash
+# $(D) $(S) bound per-job from combos_prirfed.txt by the queue statement.
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/real_prirfed.sh $(D) $(S)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+# Full SPDNet runs (T = 106-172) with the O(p^3) Lyapunov solve. Size from your existing
+# SPDNet submits. Domain failures, if any, exit in round 1.
+#+MaxRuntime           = 43200
+# GPU not needed: one DP local step is ~25 ms on 4 CPU threads.
+#request_gpus          = 1
+# Uncomment to overwrite existing fl_results.json instead of skipping.
+#environment = "FORCE=1"
+# Per-job logs, keyed by process so the 90 don't overwrite each other.
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/real_prirfed_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/real_prirfed_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/real_prirfed_$(Cluster).log
+# One job per line of the combo file; whitespace splits into D S.
+queue D, S from combos_prirfed.txt

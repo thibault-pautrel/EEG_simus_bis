@@ -34,13 +34,13 @@
 # as a protocol; do NOT double T to compensate, or the comparison confounds participation
 # with compute budget. Expect worse utility -- that is the measurement.
 #
-# !! retavg NEEDS RE-SCREENING. Its inverse polar retraction is only defined while every
-# client stays within 90 degrees (principal angle) of the global point. Half participation
-# changes the aggregate each client is measured against, so the learning rates validated
-# at full participation (3e-2 / 1.5e-2 / 1e-2) are NOT known to be safe here. Screen first:
+# retavg HAS BEEN RE-SCREENED at f=0.5 and runs at 2e-2 / 1.5e-2 / 1.5e-2 (see
+# retavg_lr() below). Two of the three moved relative to full participation, in opposite
+# directions, so do not reuse the f=1.0 rates if you change the participation fraction
+# again -- re-screen with:
 #     cd ../federated
-#     CLIENT_FRACTION=0.5 DATASETS=... MODES="inf dp0" bash sweep_retavg_lr.sh --list
-# and override below via HALF_RETAVG_LR if the safe rate moves.
+#     CLIENT_FRACTION=<f> RESULTS_SUFFIX=_<tag> MODES="inf dp0" \
+#       SEEDS="7 42 123 400 800 1200 1600 2000 2400 2800" bash sweep_retavg_lr.sh --list
 #
 # GRID: 30 arm x mode combos per (dataset, seed) x 3 datasets x 10 seeds = 900 runs.
 #   spdnet   {projavg,rlavg,retavg} x {inf,dp0,20,10,5}   = 15
@@ -54,8 +54,15 @@
 #   bash real_half.sh <DATASET> <ARM> <MODE> <SEED> run exactly one
 #   bash real_half.sh                               loop all (interactive ONLY)
 #
-#   Subset with env vars, e.g. the SPDNet block only:
-#     ARMS="spd_projavg spd_rlavg spd_retavg" bash real_half.sh --list
+#   Subset with env vars. RUN THE SPDNet BLOCK FIRST -- it contains retavg, the only arm
+#   with a failure mode that a screen cannot fully rule out, so problems surface after 450
+#   jobs rather than 900:
+#     ARMS="spd_projavg spd_rlavg spd_retavg" bash real_half.sh --list   # 450
+#     ARMS="eeg_bn eeg_bnaffine eeg_bninit eeg_gn" bash real_half.sh --list   # 450
+#
+#   Sanity-check one retavg run before queueing anything (the RUN line prints the lr,
+#   which should read 2e-2 on BNCI2014_001):
+#     bash real_half.sh BNCI2014_001 spd_retavg 20.0 7
 set -uo pipefail
 
 DATASETS=${DATASETS:-"BNCI2014_001 Cho2017 Weibo2014"}
@@ -82,13 +89,30 @@ cfg() {
   esac
 }
 
-# retavg runs at its own rate (its retraction's domain forbids the shared one). These are
-# the FULL-PARTICIPATION picks; re-screen and override if half participation moves them.
+# retavg runs at its own rate: its inverse polar retraction is only defined while every
+# client stays within 90 degrees (principal angle) of the aggregate, and the shared SPDNet
+# rates violate that. These are the HALF-PARTICIPATION picks, screened separately at
+# f=0.5 over 5 rates x 2 binding modes x 10 seeds (fl_sweep_retavg_half/), selected as the
+# largest rate completing at EVERY seed in BOTH modes:
+#
+#     dataset          f=1.0    f=0.5    note
+#     BNCI2014_001      3e-2     2e-2    tightened (3e-2 loses 2/10 at epsinf)
+#     Cho2017         1.5e-2   1.5e-2    unchanged (3e-2 and 2e-2 both fail)
+#     Weibo2014         1e-2   1.5e-2    LOOSENED
+#
+# The shift is not uniform -- BNCI tightens while Weibo loosens -- because the domain
+# constraint is on each client's drift from the AGGREGATE, and half participation changes
+# which clients form it. That is why these were screened rather than inherited.
+#
+# The env overrides exist for re-screening only. NOTE they will NOT reach a condor job:
+# the .sub sets getenv = False, so an exported variable is invisible to the payload. Edit
+# the defaults here, or add an `environment = "..."` line to the .sub -- do not rely on
+# exporting in the submitting shell.
 retavg_lr() {
   case "$1" in
-    BNCI2014_001) echo "${HALF_RETAVG_LR_BNCI:-3e-2}" ;;
+    BNCI2014_001) echo "${HALF_RETAVG_LR_BNCI:-2e-2}" ;;
     Cho2017)      echo "${HALF_RETAVG_LR_CHO:-1.5e-2}" ;;
-    Weibo2014)    echo "${HALF_RETAVG_LR_WEIBO:-1e-2}" ;;
+    Weibo2014)    echo "${HALF_RETAVG_LR_WEIBO:-1.5e-2}" ;;
   esac
 }
 

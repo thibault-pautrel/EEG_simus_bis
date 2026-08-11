@@ -15,6 +15,9 @@ WHAT IT EMITS (into --out, default paper_figs/)
                            seeds, with chance level and the seed count per cell
     table_decomp.tex       cost of admission / cost of noise / total, per arm
     table_aggtime.tex      per-round aggregation time: median, IQR, ratio to projavg
+    table_prirfed.tex      PriRFed: ours / their aggregation / PriRFed entire, plus
+                           sigma_A/sigma_B and the epsilon OUR accountant certifies at
+                           sigma_A. Omitted when the sigma_A runs are absent.
     curve_<ds>_<tag>.tex   test accuracy vs communication round, one line per arm,
                            mean over seeds with an optional +/-1 sd band
     aggtime_<ds>.tex       aggregation seconds vs communication round, one line per rule
@@ -62,6 +65,15 @@ ARMS: List[Tuple[str, str, str, str]] = [
 # variants share eegnet/epsinf (they differ only once DP is enabled), while GroupNorm is a
 # different architecture and has its own.
 CEILING_OF = {"eegnet_bnaffine": "eegnet", "eegnet_bninit": "eegnet"}
+
+# PriRFed run end-to-end: their aggregation (retavg) AT THEIR OWN NOISE sigma_A, the
+# level their Theorem-7 analysis requires to claim the stated epsilon. It lives at its
+# own TAG rather than its own arm directory, so it cannot be expressed in ARMS above --
+# hence the separate constant and the separate table. Drawn on the eps=20 figure only,
+# since that is the only budget it was run at (the sigma_A/sigma_B ratio is flat in
+# epsilon, so the curve adds nothing).
+PRIRFED = ("PriRFed (retavg @ $\\sigma_A$)", "spdnet", "retavg", "eps20.0_prirfed")
+PRIRFED_SRC_TAG = "eps20.0"          # calibrated run sigma_A and its ratio are read from
 
 AGG_RULES = ["projavg", "rlavg", "retavg"]
 
@@ -185,7 +197,16 @@ def band(xs, mu, sd, stride=1) -> str:
 
 
 def esc(s: str) -> str:
-    return s.replace("_", r"\_")
+    """Escape underscores for LaTeX, but ONLY outside math mode.
+
+    Dataset names like BNCI2014_001 need the escape; a label such as
+    "PriRFed (retavg @ $\\sigma_A$)" must not have its subscript mangled into
+    `\\sigma\\_A`, which is a compile error in math mode. Splitting on `$` alternates
+    text and math segments, so escaping only the even ones does both jobs.
+    """
+    parts = s.split("$")
+    return "$".join(q.replace("_", r"\_") if i % 2 == 0 else q
+                    for i, q in enumerate(parts))
 
 
 # --------------------------------------------------------------------------- #
@@ -193,8 +214,13 @@ def esc(s: str) -> str:
 # --------------------------------------------------------------------------- #
 def fig_accuracy(root, ds, tag, stride, show_band) -> Optional[str]:
     lines, legend, seen = [], [], set()
-    for i, (label, arm, agg, d0) in enumerate(ARMS):
-        real = d0 if tag == "SIGMA0" else tag
+    # PriRFed exists at eps=20 only; appended so its colour index never collides with an
+    # ARMS entry and so its absence simply drops the curve.
+    arms = list(ARMS) + ([PRIRFED] if tag == "eps20.0" else [])
+    for i, (label, arm, agg, d0) in enumerate(arms):
+        # For PRIRFED the fourth field IS the tag, not a sigma=0 anchor.
+        real = (d0 if tag == "SIGMA0"
+                else d0 if (label, arm, agg, d0) == PRIRFED else tag)
         src = CEILING_OF.get(arm, arm) if real == "epsinf" else arm
         # CEILING_OF sends the BatchNorm variants back to `eegnet` for their non-private
         # ceiling, because dp_bn_mode is only read once DP is enabled -- with DP off,
@@ -329,6 +355,80 @@ def table_decomp(root, datasets) -> str:
     out += [r"\end{tabular}",
             r"% Admission = non-private $-$ $\sigma{=}0$; Noise = $\sigma{=}0$ $-$ "
             r"$\varepsilon{=}20$. Points."]
+    return "\n".join(out)
+
+
+def table_prirfed(root: str, datasets: Sequence[str],
+                  src_tag: str = PRIRFED_SRC_TAG,
+                  out_tag: str = PRIRFED[3]) -> Optional[str]:
+    """The PriRFed comparison: three rungs at one budget, the sigma ratio, and epsilon'.
+
+    This does not fit the arm x epsilon table. It compares three configurations that
+    differ in how much of the competitor is adopted, all at eps = 20:
+
+        Ours              projavg at our sigma
+        Aggregation only  retavg  at our sigma   -- their lifting rule, our accounting
+        PriRFed entire    retavg  at sigma_A     -- their lifting rule AND their accounting
+
+    The last column is the load-bearing one. At sigma_A, OUR accountant certifies eps'
+    for the identical mechanism. It is task-independent, so it survives datasets whose
+    accuracies have collapsed to chance -- which at 5x the noise is most of them -- and
+    it is the number to lead with.
+
+    sigma_A varies per SEED (the split seed moves m_star and m_max, hence q and n_steps),
+    so the ratio is averaged over seeds rather than quoted once. The override runs carry
+    no prirfed block of their own -- setup_dp skips it when sigma_source != "calibrated"
+    -- so the ratio is read from the CALIBRATED source runs.
+
+    Returns None when the sigma_A runs are absent, so the caller can skip the table.
+    """
+    rows = []
+    for ds in datasets:
+        cells = []
+        for tag, agg in ((src_tag, "projavg"), (src_tag, "retavg"), (out_tag, "retavg")):
+            v = [a for a in (final_acc(p) for p in seed_files(root, ds, "spdnet", tag, agg))
+                 if a is not None]
+            cells.append((st.mean(v), st.stdev(v), len(v)) if len(v) > 1 else None)
+        if cells[2] is None:
+            continue                       # no sigma_A runs for this dataset
+
+        ratio, eps = [], []
+        for path in seed_files(root, ds, "spdnet", src_tag, "retavg"):
+            r = json.load(open(path)).get("dp_budget", {}).get("prirfed", {})
+            if r.get("sigma_ratio_rho1") is not None:
+                ratio.append(r["sigma_ratio_rho1"])
+        for path in seed_files(root, ds, "spdnet", out_tag, "retavg"):
+            b = json.load(open(path)).get("dp_budget", {})
+            if b.get("realized_eps") is not None:
+                eps.append(b["realized_eps"])
+        rows.append((ds, cells, ratio, eps))
+
+    if not rows:
+        return None
+
+    def cell(x):
+        if not x:
+            return "--"
+        mark = "" if x[2] == 10 else r"\textsuperscript{*}"
+        return f"${x[0]:.1f} \\pm {x[1]:.1f}${mark}"
+
+    out = [r"% PriRFed comparison -- generated by analysis/make_results.py",
+           r"\begin{tabular}{lrrrrr}", r"\toprule",
+           r"Dataset & Ours & Aggregation only & PriRFed entire & "
+           r"$\sigma_A/\sigma_B$ & $\varepsilon^{\prime}$ \\", r"\midrule"]
+    for ds, c, ratio, eps in rows:
+        rtxt = f"${st.mean(ratio):.2f}\\times$" if ratio else "--"
+        etxt = (f"${st.mean(eps):.2f} \\pm {st.stdev(eps):.2f}$" if len(eps) > 1
+                else (f"${eps[0]:.2f}$" if eps else "--"))
+        out.append(f"{esc(ds)} & {cell(c[0])} & {cell(c[1])} & {cell(c[2])} & "
+                   f"{rtxt} & {etxt} " + r"\\")
+    out += [r"\bottomrule", r"\end{tabular}",
+            r"% All at $\varepsilon = 20$. Ours = projavg at our $\sigma$; Aggregation only",
+            r"% = retavg at our $\sigma$; PriRFed entire = retavg at $\sigma_A$, the noise",
+            r"% their analysis requires to claim $\varepsilon = 20$. $\varepsilon^{\prime}$ is",
+            r"% what OUR accountant certifies for that identical mechanism: the accounting",
+            r"% gap expressed in $\varepsilon$ rather than in accuracy, and independent of",
+            r"% the task. * fewer than 10 seeds."]
     return "\n".join(out)
 
 
@@ -503,6 +603,9 @@ def main() -> int:
     put("table_final.tex", table_final(a.root, a.datasets, a.tags))
     put("table_decomp.tex", table_decomp(a.root, a.datasets))
     put("table_aggtime.tex", table_aggtime(a.root, a.datasets, a.aggtime_tag))
+    # None (and therefore skipped) unless the sigma_A runs exist -- so this is safe to
+    # run against fl_final_half, where they do not.
+    put("table_prirfed.tex", table_prirfed(a.root, a.datasets))
     if a.centralized and os.path.isdir(a.centralized):
         put("table_centralized.tex", table_centralized(a.centralized, a.datasets))
         put("table_federation_gap.tex",
@@ -522,7 +625,8 @@ def main() -> int:
         r"\usepackage[margin=2cm]{geometry}\usepackage{booktabs}\usepackage{pgfplots}",
         r"\pgfplotsset{compat=1.18}",
         *[f"\\definecolor{{C{i}}}{{HTML}}{{{c}}}" for i, c in enumerate(
-            ["1B6CA8", "E1701A", "2C8B57", "A02C2C", "6A4C93", "8C6D31", "B5379B"])],
+            ["1B6CA8", "E1701A", "2C8B57", "A02C2C", "6A4C93", "8C6D31", "B5379B",
+             "444444"])],
         r"\begin{document}", r"\section*{Generated results}",
         *sum(([r"\begin{table}[h]\centering\small", f"  \\input{{{t}}}",
                f"  \\caption{{{esc(t)}}}", r"\end{table}"] for t in tabs), []),
