@@ -22,8 +22,12 @@ WHAT IT EMITS (into --out, default paper_figs/)
                            their rule @ sigma_A) separate the aggregation gap from the
                            accounting gap, and eps' is what our accountant certifies for
                            the run at sigma_A. Omitted when the sigma_A runs are absent.
-    curve_<ds>_<tag>.tex   test accuracy vs communication round, one line per arm,
-                           mean over seeds with an optional +/-1 sd band
+    curve_<ds>_<tag>.tex   test accuracy vs communication round: the three Riemannian
+                           rules against the published EEGNet (BatchNorm), plus PriRFed
+                           at eps=20. Mean over seeds, optional +/-1 sd band.
+    ablation_<ds>_<tag>.tex the same axes for EEGNet's normalisation variants only
+                           (BatchNorm, BN+affine, BN-init, GroupNorm), with BatchNorm
+                           carried over as the shared reference line
     aggtime_<ds>.tex       aggregation seconds vs communication round, one line per rule
     preview.tex            a standalone document that \\input's everything, so the
                            figures can be compiled and eyeballed before being pasted in
@@ -77,6 +81,26 @@ CEILING_OF = {"eegnet_bnaffine": "eegnet", "eegnet_bninit": "eegnet"}
 # since that is the only budget it was run at (the sigma_A/sigma_B ratio is flat in
 # epsilon, so the curve adds nothing).
 PRIRFED = ("PriRFed (retavg @ $\\sigma_A$)", "spdnet", "retavg", "eps20.0_prirfed")
+
+# Which arms appear on which FIGURE. The tables still cover every arm in ARMS; this only
+# splits the convergence plots, because seven curves on one axis is unreadable and mixes
+# two different questions -- how the two architectures compare, and how EEGNet's
+# normalisation variants compare among themselves.
+#
+#   MAIN      the three Riemannian rules against the PUBLISHED EEGNet (BatchNorm). The
+#             architecture comparison, and the only one the headline claim rests on.
+#   ABLATION  the EEGNet normalisation variants, with BatchNorm carried over as the
+#             reference line so the two figures share a common curve.
+MAIN_FIG_ARMS = [a for a in ARMS
+                 if a[1] == "spdnet" or (a[1] == "eegnet" and a[2] == "fedavg")]
+ABLATION_FIG_ARMS = [a for a in ARMS if a[1].startswith("eegnet")]
+
+# Colour is keyed to the ARM, not to its position within a figure, so EEGNet BatchNorm is
+# the same colour in the main plot and in the ablation plot. Without this the reference
+# line would change colour between the two figures, which is exactly the sort of thing a
+# reader notices and mistrusts.
+ARM_COLOR = {a[0]: i for i, a in enumerate(ARMS)}
+ARM_COLOR[PRIRFED[0]] = len(ARMS)
 PRIRFED_SRC_TAG = "eps20.0"          # calibrated run sigma_A and its ratio are read from
 
 AGG_RULES = ["projavg", "rlavg", "retavg"]
@@ -220,12 +244,21 @@ def esc(s: str) -> str:
 # --------------------------------------------------------------------------- #
 #  Figures
 # --------------------------------------------------------------------------- #
-def fig_accuracy(root, ds, tag, stride, show_band) -> Optional[str]:
+def fig_accuracy(root, ds, tag, stride, show_band, arms=None, title_suffix="",
+                 with_prirfed=True) -> Optional[str]:
+    """Test accuracy vs communication round, one line per arm, mean over seeds.
+
+    `arms` defaults to MAIN_FIG_ARMS. Pass ABLATION_FIG_ARMS for the normalisation
+    ablation figure. Colours come from ARM_COLOR, so an arm keeps its colour across both.
+    """
     lines, legend, seen = [], [], set()
-    # PriRFed exists at eps=20 only; appended so its colour index never collides with an
-    # ARMS entry and so its absence simply drops the curve.
-    arms = list(ARMS) + ([PRIRFED] if tag == "eps20.0" else [])
-    for i, (label, arm, agg, d0) in enumerate(arms):
+    arms = list(MAIN_FIG_ARMS if arms is None else arms)
+    # PriRFed exists at eps=20 only, and belongs to the architecture comparison rather
+    # than the normalisation ablation.
+    if with_prirfed and tag == "eps20.0":
+        arms = arms + [PRIRFED]
+    for (label, arm, agg, d0) in arms:
+        i = ARM_COLOR.get(label, 0)
         # For PRIRFED the fourth field IS the tag, not a sigma=0 anchor.
         real = (d0 if tag == "SIGMA0"
                 else d0 if (label, arm, agg, d0) == PRIRFED else tag)
@@ -265,7 +298,7 @@ def fig_accuracy(root, ds, tag, stride, show_band) -> Optional[str]:
         r"    xlabel={Communication round}, ylabel={Test accuracy (\%)},",
         r"    legend pos=south east, legend cell align=left, legend style={font=\small},",
         r"    grid=major, grid style={gray!20},",
-        f"    title={{{esc(ds)}, {TAG_LABEL.get(tag, esc(tag))}}}]",
+        f"    title={{{esc(ds)}, {TAG_LABEL.get(tag, esc(tag))}{esc(title_suffix)}}}]",
         *lines,
         r"    \legend{" + ", ".join(esc(l) for l in legend) + r"}",
         r"  \end{axis}",
@@ -658,7 +691,13 @@ def main() -> int:
 
     for ds in a.datasets:
         for t in a.curve_tags:
-            put(f"curve_{ds}_{t}.tex", fig_accuracy(a.root, ds, t, a.stride, a.band))
+            put(f"curve_{ds}_{t}.tex",
+                fig_accuracy(a.root, ds, t, a.stride, a.band))
+            put(f"ablation_{ds}_{t}.tex",
+                fig_accuracy(a.root, ds, t, a.stride, a.band,
+                             arms=ABLATION_FIG_ARMS,
+                             title_suffix=" -- EEGNet normalisation",
+                             with_prirfed=False))
         put(f"aggtime_{ds}.tex", fig_aggtime(a.root, ds, a.aggtime_tag, a.stride))
 
     # Default the heading from the root, so the two documents are never confused: they
@@ -667,7 +706,7 @@ def main() -> int:
     title = a.title or ("Half participation results" if "half" in a.root.lower()
                         else "Full participation results")
 
-    figs = [w for w in written if w.startswith(("curve_", "aggtime_"))]
+    figs = [w for w in written if w.startswith(("curve_", "ablation_", "aggtime_"))]
     tabs = [w for w in written if w.startswith("table_")]
     put("preview.tex", "\n".join([
         r"\documentclass[11pt]{article}",
