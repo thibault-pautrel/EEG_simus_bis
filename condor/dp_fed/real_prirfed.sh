@@ -62,14 +62,43 @@ set -uo pipefail
 DATASETS=${DATASETS:-"BNCI2014_001 Cho2017 Weibo2014"}
 SEEDS=${SEEDS:-"7 42 123 400 800 1200 1600 2000 2400 2800"}
 
+# --- which campaign, and which of PriRFed's two sigmas ----------------------
+# PARTICIPATION=full  -> fl_final,      f=1.0, retavg lr 3e-2 / 1.5e-2 / 1e-2
+# PARTICIPATION=half  -> fl_final_half, f=0.5, retavg lr 2e-2 / 1.5e-2 / 1.5e-2
+#   The retavg rates are screened PER participation fraction: its retraction's domain
+#   depends on drift from the AGGREGATE, and half participation changes which clients
+#   form it. Two of the three moved, in opposite directions.
+#
+# RHO_MODE=rho1  sigma_A(rho=1): PriRFed WITHOUT client-subsampling amplification. Sound
+#                under an observable-participation threat model, and the SAME convention
+#                as the full-participation table -- so "PriRFed entire" means the same
+#                thing in both tables. 4.9-5.2x sigma_B.
+# RHO_MODE=rho   sigma_A(rho): amplification GRANTED (their Theorem 7). Exists only at
+#                partial participation. The a-fortiori row: even conceding the
+#                amplification we argue is unavailable, their noise is still 3.0-3.6x
+#                ours. Fails loudly at full participation, where the field is null.
+PARTICIPATION=${PARTICIPATION:-full}
+RHO_MODE=${RHO_MODE:-rho1}
+
+case "$PARTICIPATION" in
+  full) ROOT_NAME=fl_final;      CLIENT_FRACTION=1.0 ;;
+  half) ROOT_NAME=fl_final_half; CLIENT_FRACTION=0.5 ;;
+  *) echo "FATAL: PARTICIPATION must be 'full' or 'half'"; exit 1 ;;
+esac
+case "$RHO_MODE" in
+  rho1) SIGMA_KEY=sigma_A_rho1; RATIO_KEY=sigma_ratio_rho1; TAG_SUFFIX=_prirfed ;;
+  rho)  SIGMA_KEY=sigma_A_rho;  RATIO_KEY=sigma_ratio_rho;  TAG_SUFFIX=_prirfed_rho ;;
+  *) echo "FATAL: RHO_MODE must be 'rho1' or 'rho'"; exit 1 ;;
+esac
+
 SCHED=cosine
 LR_MIN=1e-4
 DP_DELTA=1e-5
 DP_WARMUP_SRC=val
 DP_ACCT_H=0.01
 CLIP_C=1.0
-SRC_TAG=eps20.0            # the calibrated run sigma_A is read from
-OUT_TAG=eps20.0_prirfed
+SRC_TAG=eps20.0                       # the calibrated run sigma_A is read from
+OUT_TAG="eps20.0${TAG_SUFFIX}"
 
 #   dataset : spc  B   hidden reeig  T
 cfg() {
@@ -81,13 +110,21 @@ cfg() {
   esac
 }
 
-# retavg's own screened rates at FULL participation (its domain forbids the shared ones).
+# retavg's own screened rates -- per participation fraction (see the header).
 retavg_lr() {
-  case "$1" in
-    BNCI2014_001) echo "3e-2" ;;
-    Cho2017)      echo "1.5e-2" ;;
-    Weibo2014)    echo "1e-2" ;;
-  esac
+  if [ "$PARTICIPATION" = half ]; then
+    case "$1" in
+      BNCI2014_001) echo "2e-2" ;;
+      Cho2017)      echo "1.5e-2" ;;
+      Weibo2014)    echo "1.5e-2" ;;
+    esac
+  else
+    case "$1" in
+      BNCI2014_001) echo "3e-2" ;;
+      Cho2017)      echo "1.5e-2" ;;
+      Weibo2014)    echo "1e-2" ;;
+    esac
+  fi
 }
 
 if [ "${1:-}" = "--list" ]; then
@@ -108,25 +145,33 @@ export MNE_DATASETS_EEGBCI_PATH=/uds_data/listic/thibaultp/mne_data
 export MNE_DATASETS_PHYSIONET_MI_PATH=/uds_data/listic/thibaultp/mne_data
 export TMPDIR=/uds_data/listic/thibaultp/tmp
 export PYTHONUNBUFFERED=1
-RESULTS_ROOT="$BASE/fl_final"
+RESULTS_ROOT="$BASE/${ROOT_NAME}"
 
 # sigma_A for THIS (dataset, seed), read from the matching calibrated run.
 sigma_A_for() {
   local DATASET="$1" SEED="$2"
-  python3 - "$RESULTS_ROOT/${DATASET}/spdnet/${SRC_TAG}/retavg/seed${SEED}/fl_results.json" <<'PYEOF'
+  python3 - "$RESULTS_ROOT/${DATASET}/spdnet/${SRC_TAG}/retavg/seed${SEED}/fl_results.json" \
+           "$SIGMA_KEY" "$RATIO_KEY" <<'PYEOF'
 import json, sys
+path, skey, rkey = sys.argv[1], sys.argv[2], sys.argv[3]
 try:
-    b = json.load(open(sys.argv[1]))["dp_budget"]
+    b = json.load(open(path))["dp_budget"]
 except Exception as e:
-    sys.exit(f"cannot read {sys.argv[1]}: {type(e).__name__}")
+    sys.exit(f"cannot read {path}: {type(e).__name__}")
 p = b.get("prirfed")
-if not p or "sigma_A_rho1" not in p:
-    sys.exit("no prirfed.sigma_A_rho1 (was the source run an override?)")
-print(f"{p['sigma_A_rho1']:.10g} {b['sigma']:.10g} {p.get('sigma_ratio_rho1', 0):.4g}")
+if not p:
+    sys.exit("no prirfed block (was the source run an override?)")
+if p.get(skey) is None:
+    # sigma_A_rho is null at full participation: with rho = 1 there is no amplification
+    # to grant, so the row does not exist. Asking for it there is a config error.
+    sys.exit(f"prirfed.{skey} is null -- RHO_MODE=rho needs partial participation")
+print(f"{p[skey]:.10g} {b['sigma']:.10g} {p.get(rkey) or 0:.4g}")
 PYEOF
 }
 
 if [ "${1:-}" = "--check" ]; then
+  echo "participation=${PARTICIPATION} (f=${CLIENT_FRACTION})  key=${SIGMA_KEY}"
+  echo "root=${ROOT_NAME}  out_tag=${OUT_TAG}"
   printf "%-14s %6s %14s %14s %8s\n" dataset seed sigma_B sigma_A ratio
   for d in ${DATASETS}; do for s in ${SEEDS}; do
     if out=$(sigma_A_for "$d" "$s" 2>&1); then
@@ -160,11 +205,11 @@ run_one() {
   if [ -z "${FORCE:-}" ] && [ -f "$OUT/fl_results.json" ]; then
     echo "SKIP  ${DATASET} prirfed seed=${SEED}"; return 0
   fi
-  echo "RUN   ${DATASET} retavg@sigma_A seed=${SEED}  sigma_A=${SIGMA_A} (=${RATIO}x sigma_B=${SIGMA_B})  lr=${LR} T=${T}  $(date -Is)"
+  echo "RUN   ${DATASET} retavg@${SIGMA_KEY} seed=${SEED}  f=${CLIENT_FRACTION}  sigma_A=${SIGMA_A} (=${RATIO}x sigma_B=${SIGMA_B})  lr=${LR} T=${T}  $(date -Is)"
   # Record where the sigma came from: the run itself will not carry it, because setup_dp
   # skips the prirfed block on an override run.
-  printf 'sigma_A_rho1=%s\nsigma_B=%s\nratio=%s\nsource=%s\n' \
-    "$SIGMA_A" "$SIGMA_B" "$RATIO" \
+  printf '%s=%s\nsigma_B=%s\nratio=%s\nparticipation=%s\nclient_fraction=%s\nsource=%s\n' \
+    "$SIGMA_KEY" "$SIGMA_A" "$SIGMA_B" "$RATIO" "$PARTICIPATION" "$CLIENT_FRACTION" \
     "$RESULTS_ROOT/${DATASET}/spdnet/${SRC_TAG}/retavg/seed${SEED}/fl_results.json" \
     > "$OUT/sigma_provenance.txt"
 
@@ -173,7 +218,7 @@ run_one() {
     --model spdnet --aggregation retavg \
     --subjects-per-client "$SPC" \
     --rounds "$T" --local-epochs 1 \
-    --client-fraction 1.0 \
+    --client-fraction "$CLIENT_FRACTION" \
     --resample 128 --seed "$SEED" \
     --batch-size "$B" --learning-rate "$LR" \
     --hidden-dim "$HIDDEN" --epsilon "$REEIG" \
@@ -200,7 +245,8 @@ fi
 
 N=$(( $(echo ${DATASETS} | wc -w) * $(echo ${SEEDS} | wc -w) ))
 echo "=========================================================================="
-echo " PriRFed end-to-end (retavg @ sigma_A) -> ${RESULTS_ROOT}/*/spdnet/${OUT_TAG}/"
+echo " PriRFed end-to-end (retavg @ ${SIGMA_KEY}, f=${CLIENT_FRACTION})"
+echo "   -> ${RESULTS_ROOT}/*/spdnet/${OUT_TAG}/retavg/"
 echo " ${N} runs   $(date -Is)"
 echo "=========================================================================="
 rc=0; i=0

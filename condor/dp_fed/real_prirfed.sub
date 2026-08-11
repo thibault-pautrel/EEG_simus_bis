@@ -1,7 +1,8 @@
 # file: condor/dp_fed/real_prirfed.sub
 #
 # PriRFed END-TO-END (retavg at their own sigma_A) -- ONE condor job PER experiment
-# (30 jobs). Output -> fl_final/<dataset>/spdnet/eps20.0_prirfed/retavg/seed<S>/
+# (30 jobs). Output root and tag are set by the environment line below:
+#     fl_final{,_half}/<dataset>/spdnet/eps20.0_prirfed{,_rho}/retavg/seed<S>/
 #
 # WHAT THESE ARE. fl_final already has retavg at OUR sigma, which is an aggregation
 # ablation: their lifting rule under our accounting. These add the missing rung -- retavg
@@ -48,9 +49,16 @@ request_disk          = 8000000
 #+MaxRuntime           = 43200
 # GPU not needed: one DP local step is ~25 ms on 4 CPU threads.
 #request_gpus          = 1
-# Uncomment to overwrite existing fl_results.json instead of skipping.
-#environment = "FORCE=1"
-# Per-job logs, keyed by process so the 90 don't overwrite each other.
+# REQUIRED: getenv = False above means PARTICIPATION and RHO_MODE set in the submitting
+# shell never reach the payload. Without this line every job silently defaults to
+# full/rho1, targets fl_final/eps20.0_prirfed/ where results already exist, and skips --
+# a submission that looks clean and produces nothing. Edit this line, not your shell.
+#   full participation, no amplification : PARTICIPATION=full RHO_MODE=rho1
+#   half participation, no amplification : PARTICIPATION=half RHO_MODE=rho1
+#   half participation, amplification    : PARTICIPATION=half RHO_MODE=rho
+# Add FORCE=1 to the same string to overwrite existing results instead of skipping.
+environment = "PARTICIPATION=half RHO_MODE=rho1"
+# Per-job logs, keyed by process so the 30 don't overwrite each other.
 output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/real_prirfed_$(Cluster)_$(Process).out
 error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/real_prirfed_$(Cluster)_$(Process).err
 log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/real_prirfed_$(Cluster).log
