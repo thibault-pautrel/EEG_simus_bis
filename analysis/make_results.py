@@ -618,6 +618,12 @@ def main() -> int:
     p.add_argument("--stride", type=int, default=1,
                    help="Plot every k-th round; raises compile speed on long runs.")
     p.add_argument("--band", action="store_true", help="Shade +/-1 sd around each curve.")
+    p.add_argument("--title", default=None,
+                   help="Heading for preview.tex. Defaults to 'Half participation "
+                        "results' when --root contains 'half', else 'Full participation "
+                        "results'. The two documents are otherwise identical in layout, "
+                        "so a distinguishing title is the only thing stopping them being "
+                        "confused once printed.")
     p.add_argument("--inspect", action="store_true")
     a = p.parse_args()
 
@@ -655,6 +661,12 @@ def main() -> int:
             put(f"curve_{ds}_{t}.tex", fig_accuracy(a.root, ds, t, a.stride, a.band))
         put(f"aggtime_{ds}.tex", fig_aggtime(a.root, ds, a.aggtime_tag, a.stride))
 
+    # Default the heading from the root, so the two documents are never confused: they
+    # have identical filenames and near-identical layout, and the only visible difference
+    # once printed is this line.
+    title = a.title or ("Half participation results" if "half" in a.root.lower()
+                        else "Full participation results")
+
     figs = [w for w in written if w.startswith(("curve_", "aggtime_"))]
     tabs = [w for w in written if w.startswith("table_")]
     put("preview.tex", "\n".join([
@@ -664,7 +676,12 @@ def main() -> int:
         *[f"\\definecolor{{C{i}}}{{HTML}}{{{c}}}" for i, c in enumerate(
             ["1B6CA8", "E1701A", "2C8B57", "A02C2C", "6A4C93", "8C6D31", "B5379B",
              "444444"])],
-        r"\begin{document}", r"\section*{Generated results}",
+        r"\begin{document}",
+        f"\\section*{{{esc(title)}}}",
+        f"\\noindent\\small Generated from \\texttt{{{esc(a.root)}}}"
+        + (f", centralized \\texttt{{{esc(a.centralized)}}}"
+           if a.centralized and os.path.isdir(a.centralized) else "")
+        + r".\par\medskip",
         *sum(([r"\begin{table}[h]\centering\small", f"  \\input{{{t}}}",
                f"  \\caption{{{esc(t)}}}", r"\end{table}"] for t in tabs), []),
         *sum(([r"\begin{figure}[h]\centering", f"  \\input{{{f}}}",
