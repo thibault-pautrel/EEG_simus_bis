@@ -508,8 +508,8 @@ def table_prirfed(root: str, datasets: Sequence[str],
 
 
 def table_mechanism(root: str, datasets: Sequence[str],
-                    tags: Sequence[str] = ("eps20.0", "eps10.0", "eps5.0")
-                    ) -> Optional[str]:
+                    tags: Sequence[str] = ("eps20.0", "eps10.0", "eps5.0"),
+                    arms: Optional[Sequence] = None) -> Optional[str]:
     """The privacy mechanism, per arm: what was actually composed and at what noise.
 
     Exists because SPDNet and EEGNet were granted different round budgets, so they compose
@@ -521,10 +521,19 @@ def table_mechanism(root: str, datasets: Sequence[str],
     client sizes and hence q, the composition count and sigma. The integer fields are
     reported at the first seed and asserted constant across seeds -- if they were not, the
     arms would not be comparable and the discrepancy would be worth knowing about.
+
+    `arms` defaults to MAIN_FIG_ARMS: the three Riemannian rules and EEGNet. The EEGNet
+    normalisation variants are deliberately excluded, because they share EEGNet's
+    mechanism EXACTLY -- same B, q, tau, composition count, C and sigma -- and differ only
+    in the normalisation layer. Listing them would add rows identical in every column of
+    this table, which is misleading rather than merely redundant: a reader takes repeated
+    rows to carry information. That the mechanism is identical across the variants is what
+    makes the normalisation ablation a comparison of normalisation alone, and it belongs
+    in that section rather than here.
     """
     rows = []
     for ds in datasets:
-        for label, arm, agg, _d0 in ARMS:
+        for label, arm, agg, _d0 in (MAIN_FIG_ARMS if arms is None else arms):
             for tag in tags:
                 fs = seed_files(root, ds, arm, tag, agg)
                 if not fs:
@@ -564,7 +573,10 @@ def table_mechanism(root: str, datasets: Sequence[str],
             r"% $\sigma$, $\mu_0$ and the realised $\varepsilon$ are means over seeds:",
             r"% the split seed moves the client sizes and hence the whole chain.",
             r"% \dag\ marks an arm whose integer mechanism fields are not constant across",
-            r"% seeds; absent it, they are."]
+            r"% seeds; absent it, they are.",
+            r"% The EEGNet normalisation variants share this mechanism exactly and are",
+            r"% omitted: they differ only in the normalisation layer, which is the point",
+            r"% of that ablation."]
     return "\n".join(out)
 
 
