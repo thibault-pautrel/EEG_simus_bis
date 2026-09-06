@@ -51,11 +51,16 @@ NORM_GROUPS=4
 # per-dataset EEGNet hyperparameters -- MUST match the BatchNorm centralized runs in
 # centralized.sh, so the normalisation layer is the only difference.
 #   dataset : BATCH LR
+# Retained by the GroupNorm centralized grid (centralized_gn_sweep.sh --report), by
+# argmax of mean validation accuracy over 3 seeds on ceil(N/2) subjects, each axis
+# interior at the other's incumbent.  These are NOT the BatchNorm values: GroupNorm's
+# optimum moved on both axes on BNCI and on lr on Weibo, which is why the arm needed
+# its own grid rather than the inherited one.
 cfg() {
   case "$1" in
-    BNCI2014_001) echo "64 3e-3" ;;
-    Cho2017)      echo "32 3e-3" ;;
-    Weibo2014)    echo "64 3e-3" ;;
+    BNCI2014_001) echo "32 1e-3" ;;
+    Cho2017)      echo "32 3e-3" ;;   # pending the lr=1e-2 / b=16 edge cells
+    Weibo2014)    echo "64 1e-3" ;;
     *) echo "" ;;
   esac
 }

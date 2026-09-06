@@ -87,6 +87,7 @@ from federated.privacy.dp_grad import (
     dp_local_step,
     federated_param_groups,
     freeze_bn_at_init,
+    freeze_local_fc_at_init,
     freeze_local_norm_at_init,
 )
 
@@ -228,14 +229,44 @@ class DPFLClient(FLClient):
             print(f"[DP][client {self.client_id}] norm freeze: bn_mode={bn_mode} "
                   f"bn_frozen={n_bn} local_norm_frozen={n_ln}")
             self._logged_norm_freeze = True
+        # ---- local head ------------------------------------------------------
+        #   'public'       personalised on the public split, then frozen.
+        #   'frozen_init'  pinned at its data-independent initialisation; no public data
+        #                  is touched, and each client re-fits it on its own records
+        #                  AFTER the last release (federated/personalization.py).
+        # Either way the head must be NON-TRAINABLE before the first private gradient.
+        # 'dp_trained' is the one mode that leaves the head TRAINABLE in the private
+        # phase, and it is sound for the same reason dp_bn_mode='public_trainable' is:
+        # the head is put INSIDE the DP scope below, so it is clipped and noised with
+        # everything else and is a function of the privatised stream alone.  It is still
+        # never uploaded -- the two scopes are decoupled here and nowhere else.
         n_fc = 0
-        if self.use_local_fc and self._local_fc_param_names \
-                and bool(getattr(self.config, "dp_public_local_fc", True)):
-            n_fc = calibrate_and_freeze_local_fc(
-                model, self._local_fc_param_names, self._public_loader(),
-                criterion, self.device,
-                epochs=int(getattr(self.config, "dp_local_fc_epochs", 5)),
-                lr=learning_rate)
+        fc_mode = str(getattr(self.config, "local_fc_mode", "public"))
+        if self.use_local_fc and self._local_fc_param_names and fc_mode != "dp_trained":
+            if fc_mode == "frozen_init":
+                n_fc = freeze_local_fc_at_init(model, self._local_fc_param_names)
+            elif bool(getattr(self.config, "dp_public_local_fc", True)):
+                n_fc = calibrate_and_freeze_local_fc(
+                    model, self._local_fc_param_names, self._public_loader(),
+                    criterion, self.device,
+                    epochs=int(getattr(self.config, "dp_local_fc_epochs", 5)),
+                    lr=learning_rate)
+
+        # PRECONDITION, checked rather than assumed.  A local head left trainable is
+        # updated from the RAW private batch by branch (a) of dp_local_step: every later
+        # release then depends on that batch outside the accounting and Delta = 2C/B
+        # fails.  assert_bn_frozen catches this only on models that HAVE BatchNorm --
+        # on SPDNet and on the GroupNorm arms it would pass silently and the run would
+        # report a valid-looking (eps, delta) it does not satisfy.
+        if self.use_local_fc and self._local_fc_param_names and fc_mode != "dp_trained":
+            leaked = sorted(n for n, p in model.named_parameters()
+                            if n in self._local_fc_param_names and p.requires_grad)
+            if leaked:
+                raise RuntimeError(
+                    f"[DP][client {self.client_id}] the local head is still trainable in "
+                    f"the private phase: {leaked}. Use local_fc_mode='public' or "
+                    "'frozen_init' ('trained' is rejected at config validation). "
+                    "The reported (eps, delta) would not hold.")
 
         # FAIL-SAFE: leave the model in eval().  Every gradient-producing forward in the
         # DP path runs inside dp_grad._forward_mode, which sets eval() (so BatchNorm uses
@@ -251,7 +282,13 @@ class DPFLClient(FLClient):
             weight_decay=float(getattr(self.config, "weight_decay", 0.0)))
 
         # In local-FC ('bimap_only') the head is out of the DP scope; in full-FC it is in.
-        federate_classifier = not bool(self.use_local_fc)
+        # 'dp_trained' decouples the two scopes: the head stays OUT of the aggregation
+        # (train_local strips it from the uploaded state dict, receive_global_model
+        # protects it) but goes INSIDE the DP scope, so its per-sample gradient is part
+        # of the jointly clipped vector and it is updated from g~ like any federated
+        # parameter.  dp_local_step's local-gradient branch is then not taken, because
+        # the head is in `groups` and has_local_grads stays False.
+        federate_classifier = (not bool(self.use_local_fc)) or fc_mode == "dp_trained"
         groups = federated_param_groups(model, federate_classifier=federate_classifier,
                                         bn_affine_local=bn_affine_local)
         vectorized = bool(getattr(self.config, "dp_vectorized_grads", True))
@@ -326,6 +363,7 @@ class DPFLClient(FLClient):
             "dp_bn_frozen": n_bn,
             "dp_bn_mode": bn_mode,
             "dp_local_norm_frozen": n_ln,
+            "local_fc_mode": fc_mode if self.use_local_fc else "n/a",
             # BN layers whose buffers were fingerprinted and verified unmoved.
             # Counted by distinct module prefix rather than by dividing the buffer
             # count: the fingerprint deliberately holds only running_mean/running_var

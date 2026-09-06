@@ -1,0 +1,70 @@
+# file: condor/federated/sweep_gn_fed.sub
+#
+# Federated EEGNet+GroupNorm AXIS SWEEP at eps=20 -- ONE condor job PER cell, NOT one job
+# for the whole axis. EEGNet federated runs are slow (~2h each at these T); a single job
+# for 27 of them will hit the wall, as the lr-extend job did.
+#
+# WHAT THESE RUNS ARE. Stage 3, after the centralized grid and the T re-derivation. The
+# protocol of app:grids-fed applied to GroupNorm: eps=20, delta=1e-5, C=1 pinned, cosine
+# with lr_min=1e-4, full participation, three seeds per cell, EACH AXIS SWEPT AT THE
+# INCUMBENT VALUE OF THE OTHER. Selection is on pooled VALIDATION accuracy; the retained
+# value must beat both its neighbours, and an edge optimum means extend the grid.
+# Output -> fl_sweep_gn_hp/<DATASET>/eegnet_gn_local/eps20.0/clipC1.0/
+#               tune_b<B>_lr<LR>_cosine/fullfc/fedavg/seed<SEED>/
+# A sweep tree of its own: never fl_final, and distinct from fl_sweep_gn/ (the group-count
+# sweep), so the two cannot collide.
+#
+# TWO SUBMISSIONS, IN ORDER. This is not one batch:
+#     AXIS=lr  at the centralized batch size   -> --report -> put the winner in cfg()
+#     AXIS=b   at the retained lr              -> --report -> put the winner in cfg()
+# Running them together, or reusing one combo file for both, sweeps two axes at once and
+# forfeits the incumbent structure the protocol is built on.
+#
+# cfg() IN THE SCRIPT MUST BE FILLED FIRST (spc B lr T). --list refuses to emit anything
+# while it still reads TODO, so a half-configured submission cannot reach the queue. T is
+# the GroupNorm p75, not BatchNorm's 236/207/202.
+#
+# THE INCUMBENT CELL IS RE-RUN, not reused. The existing fl_final GroupNorm runs are at
+# BatchNorm's T, so they are not cells of this sweep.
+#
+# TWO-STEP SUBMIT (the combo list must exist before condor reads it):
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/federated
+#     mkdir -p logs
+#     AXIS=lr bash sweep_gn_fed.sh --list > combos_gnfed.txt   # 27 lines "DATASET B LR SEED"
+#     condor_submit sweep_gn_fed.sub
+#     bash sweep_gn_fed.sh --report
+#
+# sweep_gn_fed.sh in single-run mode (4 args) runs exactly one experiment and skips it if
+# its fl_results.json already exists, so re-submitting after a partial run only fills gaps.
+#
+# GETENV = FALSE. AXIS, LRS, BATCHES, SEEDS and DATASETS shape the --list output only,
+# which is produced on the SUBMIT node -- they do not need to reach the payload and will
+# not. The single-run path receives B and LR already resolved, so which axis was swept is
+# recorded in combos_gnfed.txt and in the output path, nowhere else. FORCE is the
+# exception: run_one reads it, so it must travel through the environment line below.
+#
+# BEFORE QUEUEING, verify on one run:  dp_local_norm_frozen == 3 in the client metrics.
+# If it reads 0 the GroupNorm affine is training on private data unaccounted -- stop.
+universe              = vanilla
+executable            = /bin/bash
+# $(D) $(B) $(L) $(S) are bound per-job from combos_gnfed.txt by the queue statement.
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/federated/sweep_gn_fed.sh $(D) $(B) $(L) $(S)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+# EEGNet federated runs are ~2h each at these T; size from your existing real_cho.sub.
+# Adjust the knob name to your pool if +MaxRuntime is not honoured.
+#+MaxRuntime           = 21600
+# GPU not needed: one DP local step is ~25 ms on 4 CPU threads.
+#request_gpus          = 1
+# Uncomment to overwrite existing fl_results.json instead of skipping.
+#environment = "FORCE=1"
+# Per-job logs, keyed by process so the cells don't overwrite each other.
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/federated/logs/gnfed_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/federated/logs/gnfed_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/federated/logs/gnfed_$(Cluster).log
+# One job per line of the combo file; whitespace splits into D B L S.
+queue D, B, L, S from combos_gnfed.txt

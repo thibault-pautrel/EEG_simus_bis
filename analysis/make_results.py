@@ -73,11 +73,29 @@ ARMS: List[Tuple[str, str, str, str]] = [
     ("EEGNet BN+affine",  "eegnet_bnaffine", "fedavg",  "epsinf_dp0"),
     ("EEGNet BN-init",    "eegnet_bninit",   "fedavg",  "epsinf_dp0"),
     ("EEGNet GroupNorm",  "eegnet_gn_local", "fedavg",  "epsinf_dp0"),
+    # ---- ICASSP local-FC campaign -----------------------------------------
+    # Head client-local and OUT of the DP scope: pinned at its data-independent
+    # initialisation during the rounds, re-fitted on each client's own records after the
+    # last release.  final_acc() reads personalized_metrics for these.
+    ("SPDNet local-FC",   "spdnet_localfc",           "projavg", "epsinf_dp0"),
+    ("EEGNet local-FC",   "eegnet_localfc",           "fedavg",  "epsinf_dp0"),
+    ("EEGNet BN+aff local-FC", "eegnet_bnaffine_localfc", "fedavg", "epsinf_dp0"),
+    # Head client-local but INSIDE the DP scope: trained during the rounds from the
+    # clipped and noised gradient (FedPer under DP).  Reported from final_metrics.
+    ("SPDNet local-FC (DP-trained)", "spdnet_localfcdpt",  "projavg", "epsinf_dp0"),
+    ("EEGNet local-FC (DP-trained)", "eegnet_localfcdpt",  "fedavg",  "epsinf_dp0"),
 ]
 # Arms whose non-private ceiling lives under a DIFFERENT directory: the BatchNorm
 # variants share eegnet/epsinf (they differ only once DP is enabled), while GroupNorm is a
 # different architecture and has its own.
-CEILING_OF = {"eegnet_bnaffine": "eegnet", "eegnet_bninit": "eegnet"}
+CEILING_OF = {"eegnet_bnaffine": "eegnet", "eegnet_bninit": "eegnet",
+              # The BN+affine local-FC arm has no epsinf of its own: without DP the two
+              # BatchNorm treatments are the same run.
+              "eegnet_bnaffine_localfc": "eegnet_localfc",
+              # The DP-trained-head arms exist only under DP, so their non-private
+              # ceiling is the pinned-head arm's epsinf -- the same trunk algorithm.
+              "spdnet_localfcdpt": "spdnet_localfc",
+              "eegnet_localfcdpt": "eegnet_localfc"}
 
 # PriRFed run end-to-end: their aggregation (retavg) AT THEIR OWN NOISE sigma_A, the
 # level their Theorem-7 analysis requires to claim the stated epsilon. It lives at its
@@ -98,7 +116,22 @@ PRIRFED = ("PriRFed (retavg @ $\\sigma_A$)", "spdnet", "retavg", "eps20.0_prirfe
 #             reference line so the two figures share a common curve.
 MAIN_FIG_ARMS = [a for a in ARMS
                  if a[1] == "spdnet" or (a[1] == "eegnet" and a[2] == "fedavg")]
-ABLATION_FIG_ARMS = [a for a in ARMS if a[1].startswith("eegnet")]
+ABLATION_FIG_ARMS = [a for a in ARMS
+                     if a[1].startswith("eegnet") and not a[1].endswith(
+                         ("_localfc", "_localfcdpt"))]
+
+# The local-FC campaign's own figure: the head-scope comparison, one architecture pair
+# per curve set.
+#
+# WARNING ON THE CURVES.  In the PINNED-head arms (spdnet_localfc, eegnet_localfc,
+# eegnet_bnaffine_localfc) the per-round accuracy in round_history is measured through a
+# RANDOM classifier -- the head is only fitted after the last round.  Those curves
+# therefore understate the arm at every point and are NOT comparable to a full-FC curve;
+# only their endpoint, once personalized_metrics is used, is.  Use this list for the
+# TABLES; for a convergence figure either restrict to the DP-trained-head arms, whose
+# heads are live throughout, or label the axis accordingly.
+LOCALFC_TABLE_ARMS = [a for a in ARMS
+                      if a[1].endswith(("_localfc", "_localfcdpt"))]
 
 # Colour is keyed to the ARM, not to its position within a figure, so EEGNet BatchNorm is
 # the same colour in the main plot and in the ablation plot. Without this the reference
@@ -118,11 +151,19 @@ CENTRAL_OF = {
     "spdnet": "spdnet",
     "eegnet": "eegnet", "eegnet_bnaffine": "eegnet", "eegnet_bninit": "eegnet",
     "eegnet_gn_local": "eegnet_gn",
+    # local-FC is a federation-scope choice: it has no meaning without clients, so the
+    # centralized upper bound is the same run as for the corresponding full-FC arm.
+    "spdnet_localfc": "spdnet", "spdnet_localfcdpt": "spdnet",
+    "eegnet_localfc": "eegnet", "eegnet_localfcdpt": "eegnet",
+    "eegnet_bnaffine_localfc": "eegnet",
 }
 CENTRAL_ARMS = [("SPDNet", "spdnet"), ("EEGNet BatchNorm", "eegnet"),
                 ("EEGNet GroupNorm", "eegnet_gn")]
 CHANCE = {"BNCI2014_001": 25.0, "Cho2017": 50.0, "Weibo2014": 100.0 / 7.0}
 TAG_LABEL = {"epsinf": r"non-private", "epsinf_dp0": r"$\sigma=0$",
+             # local-FC only: the non-private cell in which the head trains during the
+             # rounds (FedPer), as opposed to epsinf where it is pinned.
+             "epsinf_headtrained": r"non-private, FedPer",
              # SIGMA0 is the pseudo-tag that resolves per arm to its own sigma=0 anchor
              # (epsinf_frozenbn for BatchNorm EEGNet, epsinf_dp0 for everything else).
              # Without an entry here the table header printed the literal "SIGMA0".
@@ -143,8 +184,26 @@ def seed_files(root: str, ds: str, arm: str, tag: str, agg: str) -> List[str]:
 
 
 def final_acc(path: str) -> Optional[float]:
+    """Test accuracy of the model the protocol actually delivers, in percent.
+
+    In the local-FC arms with a pinned head, `final_metrics` measures the model BEFORE
+    each client re-fits its classifier, i.e. with a RANDOM head: reporting it would
+    understate those arms by tens of points.  `personalized_metrics` is written by
+    experiments/run_federated_experiment.py exactly when a post-training fit took place,
+    so preferring it when present is the same rule in every arm and needs no per-arm
+    table.  It is absent (null) wherever the head trained during the rounds -- fullfc,
+    localfc at epsinf_headtrained, and every localfc_dpt cell -- and `final_metrics` is
+    then the number.
+    """
     try:
-        return 100.0 * json.load(open(path))["final_metrics"]["global_test_acc"]
+        d = json.load(open(path))
+    except Exception:
+        return None
+    pm = d.get("personalized_metrics")
+    if isinstance(pm, dict) and pm.get("personalized_test_acc") is not None:
+        return 100.0 * pm["personalized_test_acc"]
+    try:
+        return 100.0 * d["final_metrics"]["global_test_acc"]
     except Exception:
         return None
 

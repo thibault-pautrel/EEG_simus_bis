@@ -1,0 +1,61 @@
+# file: condor/centralized/centralized_gn_sweep.sub
+#
+# Centralized EEGNet+GroupNorm GRID SEARCH -- ONE condor job PER cell (81 jobs), NOT one
+# job for the whole grid. Same reasoning as centralized_gn.sub: each run gets its own
+# wall, so a preemption costs one run instead of the batch.
+#
+# WHAT THESE RUNS ARE. Stage 1 of giving the GroupNorm arm its own hyperparameters
+# instead of BatchNorm's. Non-private, non-federated EEGNet with GroupNorm, over the
+# grid B x lr, on ceil(N/2) subjects, three seeds {7,42,123}, <=300 epochs (400 on
+# Weibo2014) -- the protocol of app:grids-central, applied to GroupNorm exactly as it
+# was applied to BatchNorm and SPDNet. The retained cell is the SMALLEST one within one
+# standard deviation of the best mean validation accuracy.
+# Output -> centralized_sweep_gn/<DATASET>/b<B>_lr<LR>/seed<SEED>/, a SWEEP tree that
+# never touches centralized/ or fl_final/.
+#
+# THIS IS NOT THE RUN T COMES FROM. T is p75 over seeds of (final_epoch - 75) on the
+# FINAL runs: all subjects, ten seeds, 500-epoch cap, written by centralized_gn.sh once
+# its cfg() carries the cell retained here. Order matters:
+#     this grid  ->  --report  ->  edit centralized_gn.sh cfg()  ->  centralized_gn.sub
+#     ->  --report-T  ->  sweep_gn_fed.sh
+#
+# TWO-STEP SUBMIT (the combo list must exist before condor reads it):
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized
+#     mkdir -p logs
+#     bash centralized_gn_sweep.sh --list > combos_cgns.txt   # 81 lines "DATASET B LR SEED"
+#     condor_submit centralized_gn_sweep.sub
+#     bash centralized_gn_sweep.sh --report
+#
+# centralized_gn_sweep.sh in single-run mode (4 args) runs exactly one experiment and
+# skips it if its centralized_results.json already exists, so re-submitting after a
+# partial run only fills gaps. Set FORCE=1 below to overwrite existing results.
+#
+# GETENV = FALSE. LRS, BATCHES, SEEDS and DATASETS shape the --list output only, which is
+# produced on the SUBMIT node before condor ever runs -- they do not need to reach the
+# payload and will not. Widening the grid means regenerating combos_cgns.txt and
+# resubmitting, not exporting a variable. FORCE is the exception: run_one reads it, so it
+# has to travel through the environment line below.
+universe              = vanilla
+executable            = /bin/bash
+# $(D) $(B) $(L) $(S) are bound per-job from combos_cgns.txt by the queue statement.
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/centralized_gn_sweep.sh $(D) $(B) $(L) $(S)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+# Shorter than centralized_gn.sub: half the subjects and a 300/400-epoch cap rather than
+# 500 on the full dataset. Sized from your existing centralized.sub; adjust the knob name
+# to your pool if +MaxRuntime is not honoured.
+#+MaxRuntime           = 28800
+# GPU not needed.
+#request_gpus          = 1
+# Uncomment to overwrite existing centralized_results.json instead of skipping.
+#environment = "FORCE=1"
+# Per-job logs, keyed by process so the 81 don't overwrite each other.
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/logs/cgns_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/logs/cgns_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/logs/cgns_$(Cluster).log
+# One job per line of the combo file; whitespace splits into D B L S.
+queue D, B, L, S from combos_cgns.txt

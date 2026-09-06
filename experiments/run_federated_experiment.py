@@ -194,6 +194,35 @@ def run_federated_experiment(
         server.run_round(round_num=round_num, clients=clients,
                          criterion=criterion, verbose=verbose)
 
+    # ---- post-training personalisation of the local head ---------------------
+    # Second half of the local-FC design: during training the head is pinned (it sits
+    # above the federated trunk, so a head that moved on the private records would carry
+    # them into the RELEASED gradients).  Here, after the LAST release, each client
+    # re-fits it on its own records.  Nothing is published afterwards, so this is
+    # post-processing and costs nothing in the budget.
+    #
+    # Run for the non-private local-FC arm too: the head must get the same treatment on
+    # both sides of the privacy axis, or the measured cost of privacy absorbs the
+    # difference between a pinned head and a trained one.
+    personalized_metrics = None
+    _fc_mode = str(getattr(config, "local_fc_mode", "trained"))
+    _needs_personalisation = (bool(getattr(config, "fl_local_fc", False))
+                              and _fc_mode == "frozen_init")
+    if _needs_personalisation and int(getattr(config, "local_fc_finetune_max_epochs", 0)) > 0:
+        from federated.personalization import (
+            parse_weight_decays, personalize_and_evaluate,
+        )
+        # Same learning rate and batch size as the run itself; only the weight decay is
+        # tuned, on each client's own validation split.
+        personalized_metrics = personalize_and_evaluate(
+            clients, server.global_state_dict, criterion, device,
+            lr=float(config.learning_rate),
+            weight_decays=parse_weight_decays(config.local_fc_weight_decays),
+            max_epochs=int(config.local_fc_finetune_max_epochs),
+            tol=float(config.local_fc_finetune_tol),
+            patience=int(config.local_fc_finetune_patience),
+            verbose=verbose)
+
     # ---- results -------------------------------------------------------------
     # HEADLINE = the FINAL round.  The validation-selected round is recorded too, so
     # a selected-round table can be produced later without re-running, but it is not
@@ -225,6 +254,10 @@ def run_federated_experiment(
             "client_train_samples": [c.n_samples for c in clients],
         },
         "dp_budget": dp_budget,
+        # Personalised metrics are the reported ones in the local-FC arm with a pinned
+        # head: `final_metrics` there measures the model BEFORE the heads are fitted,
+        # i.e. with a random classifier, and is kept only for reference.
+        "personalized_metrics": personalized_metrics,
         "final_metrics": final_metrics,                    # <- reported
         "selected_round": {"round": sel_round, **sel_metrics},   # <- reference only
         "round_history": server.round_history,
@@ -371,6 +404,34 @@ def _build_arg_parser():
     p.add_argument("--eegnet-norm-groups", type=int, default=4,
                    help="GroupNorm group count, clamped down to a divisor of each "
                         "channel width. 1 = LayerNorm over channels.")
+    p.add_argument("--local-fc-mode", type=str, default="trained",
+                   choices=["trained", "frozen_init", "dp_trained", "public"],
+                   help="How the local head is handled during the rounds (--local-fc "
+                        "only). 'trained': it trains on the client's own records each "
+                        "round -- NON-PRIVATE runs only, it breaks record-level DP. "
+                        "'frozen_init': pinned at its data-independent initialisation "
+                        "and re-fitted locally AFTER the last round; valid with and "
+                        "without DP, uses no public data, and is the same algorithm on "
+                        "both sides of the privacy axis. 'dp_trained': DP only, the head "
+                        "trains during the rounds from the CLIPPED AND NOISED gradient "
+                        "-- FedPer under DP; it stays out of the aggregation but sits in "
+                        "the DP scope, so the sensitivity benefit of holding it out is "
+                        "given up. 'public': DP only, personalised each round on the "
+                        "client's public split, then frozen.")
+    p.add_argument("--local-fc-finetune-max-epochs", type=int, default=500,
+                   help="Cap on the post-training head fit. The epoch count is SELECTED "
+                        "on the client's validation split, not run out, so this is a "
+                        "ceiling rather than a target. 0 disables the fit. Applies "
+                        "wherever --local-fc-mode is 'frozen_init'.")
+    p.add_argument("--local-fc-finetune-tol", type=float, default=0.0,
+                   help="Minimum validation-accuracy improvement that counts as progress "
+                        "during the head fit.")
+    p.add_argument("--local-fc-finetune-patience", type=int, default=20,
+                   help="Stale epochs (no validation improvement) that end the head fit.")
+    p.add_argument("--local-fc-weight-decays", type=str, default="0,1e-4,1e-3,1e-2,1e-1",
+                   help="Ascending comma-separated weight-decay grid for the head fit, "
+                        "selected on each client's own VALIDATION split. The learning "
+                        "rate and batch size are those of the run.")
     p.add_argument("--dp-bn-mode", type=str, default="public_frozen",
                    choices=["public_frozen", "public_trainable", "init_frozen"],
                    help="How BatchNorm is handled under DP. The running statistics are "
@@ -460,6 +521,11 @@ def main():
         dp_sigma_override=args.dp_sigma_override,
         dp_warmup_source=args.dp_warmup_source,
         dp_bn_mode=args.dp_bn_mode,
+        local_fc_mode=args.local_fc_mode,
+        local_fc_finetune_max_epochs=args.local_fc_finetune_max_epochs,
+        local_fc_finetune_tol=args.local_fc_finetune_tol,
+        local_fc_finetune_patience=args.local_fc_finetune_patience,
+        local_fc_weight_decays=args.local_fc_weight_decays,
         eegnet_norm_type=args.eegnet_norm_type,
         eegnet_norm_scope=args.eegnet_norm_scope,
         eegnet_norm_groups=args.eegnet_norm_groups,

@@ -334,7 +334,9 @@ def run_centralized_experiment(
         'training': {
             'best_val_acc': training_results['best_val_acc'],
             'best_val_loss': training_results['best_val_loss'],
+            'best_epoch': training_results.get('best_epoch'),
             'final_epoch': training_results['final_epoch'],
+            'val_acc_history': training_results['history']['val_acc'],
         },
         'test_metrics': {
             'accuracy': test_results['accuracy'],

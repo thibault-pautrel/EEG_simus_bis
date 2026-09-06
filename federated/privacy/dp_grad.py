@@ -77,6 +77,7 @@ __all__ = [
     "calibrate_and_freeze_bn",
     "freeze_bn_at_init",
     "calibrate_and_freeze_local_fc",
+    "freeze_local_fc_at_init",
     "assert_dp_safe_norm_layers",
     "assert_bn_frozen",
     "bn_buffer_fingerprint",
@@ -294,6 +295,31 @@ def calibrate_and_freeze_bn(model: nn.Module, loader, device: torch.device,
             if bn.bias is not None:
                 bn.bias.requires_grad_(False)
     return len(bns)
+
+
+def freeze_local_fc_at_init(model: nn.Module, fc_param_names: Sequence[str]) -> int:
+    """Pin the local head at its initialisation.  NO data of any kind is touched.
+
+    The 'frozen_init' counterpart of calibrate_and_freeze_local_fc, and the only head
+    treatment that uses no public split.  The head is local and never released, but it
+    sits above the federated trunk, so d loss / d(federated params) backpropagates
+    THROUGH it: a head that moved on the private records would carry them into the
+    released gradients along a path the accounting does not model.  Pinned at an
+    initialisation drawn independently of the data, it cannot.
+
+    The personalisation is not lost, only deferred: each client re-fits the head on its
+    own records AFTER the last release (federated/personalization.py), which is
+    post-processing of an already-private model and free in the budget.
+
+    Returns the number of head parameters pinned.
+    """
+    names = set(fc_param_names)
+    n = 0
+    for name, p in model.named_parameters():
+        if name in names:
+            p.requires_grad_(False)
+            n += 1
+    return n
 
 
 def calibrate_and_freeze_local_fc(model: nn.Module, fc_param_names: Sequence[str],

@@ -1,0 +1,57 @@
+# file: condor/dp_fed/refit_heads.sub
+#
+# HEAD RE-FIT -- one condor job per run directory. No training is redone.
+#
+# WHAT IT FIXES. The post-training head fit hit its 200-epoch cap on the EEGNet local-FC
+# arms, so those heads are under-fitted and their reported accuracy is an underestimate.
+# The bias flatters SPDNet, so it has to go before the numbers are used. The trunk is
+# loaded from global_model_final.pt and never moves; only the head is re-optimised, with a
+# larger cap. It is post-processing of an already-released model, so no privacy claim
+# changes and nothing is spent.
+#
+# TWO-STEP SUBMIT:
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed
+#     bash refit_heads.sh --list > combos_refit.txt      # only the capped runs
+#     wc -l combos_refit.txt
+#     condor_submit refit_heads.sub
+#
+# To re-fit EVERY pinned-head run rather than only the capped ones -- worth doing once so
+# that every reported cell comes from the same procedure:
+#     ALL=1 bash refit_heads.sh --list > combos_refit.txt
+#
+# The re-fit is idempotent: it always restarts from the pinned head, so re-running after
+# an eviction is safe and re-submitting the same list simply redoes the work. The original
+# value is kept in fl_results.json under `personalized_metrics_prev`, and is NOT overwritten
+# on a second pass, so the first-pass number stays recoverable.
+#
+# CHECK BEFORE QUEUEING THE WHOLE LIST -- one run, interactively:
+#     bash refit_heads.sh $(head -1 combos_refit.txt)
+#     python3 -c "
+#     import json,sys; r=json.load(open(sys.argv[1]+'/fl_results.json'))
+#     print('now ', r['personalized_metrics']['personalized_test_acc'],
+#           r['personalized_metrics']['personalized_all_converged'])
+#     print('was ', r['personalized_metrics_prev']['personalized_test_acc'])
+#     " $(head -1 combos_refit.txt)
+#
+# AFTER IT FINISHES: re-run analysis/inspect_icassp.py. The line `head fit hit the epoch
+# cap` must be gone. If it is not, the cap was not the binding constraint and the
+# convergence criterion itself needs revisiting -- raising MAX_EPOCHS again would not help.
+universe              = vanilla
+executable            = /bin/bash
+# $(D) is one run directory per line of combos_refit.txt.
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/refit_heads.sh $(D)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+# Minutes per job: the trunk is frozen and in eval(), the head is a few hundred parameters,
+# and the only slow step is reloading the dataset through MOABB.
+#+MaxRuntime           = 7200
+# Raise the epoch cap or change the grid for the whole batch from here.
+#environment = "MAX_EPOCHS=5000 WDS=0,1e-5,1e-4,1e-3,1e-2,1e-1"
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/refit_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/refit_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/refit_$(Cluster).log
+queue D from combos_refit.txt

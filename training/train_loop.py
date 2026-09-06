@@ -322,10 +322,17 @@ def train_model(
     print(f"Best validation accuracy: {best_val_acc:.4f}")
     print(f"{'='*70}\n")
     
+        # T is p75 over seeds of (final_epoch - early_stopping_patience), which equals the
+    # peak epoch exactly on any early-stopped run.  Recording the peak directly costs
+    # nothing and detects the one case where the two differ: a run that hit the epoch
+    # cap without ever tripping early stopping.
+    from training.selection import best_index
+    best_pos = best_index(history['val_acc'], 'val_acc') if history['val_acc'] else None
     return {
         'history': history,
         'best_val_loss': best_val_loss,
         'best_val_acc': best_val_acc,
+        'best_epoch': history['epoch'][best_pos] if best_pos is not None else None,
         'final_epoch': epoch
     }
 

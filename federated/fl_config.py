@@ -175,6 +175,48 @@ class FLConfig(ExperimentConfig):
     dp_public_local_fc: bool = True
     dp_local_fc_epochs: int = 5
 
+    # How the local head is handled DURING the rounds.  ONE field for both the private
+    # and the non-private path, so the two are always comparable:
+    #
+    #   'trained'     the head trains on the client's own records at every round, like
+    #                 any other local parameter (FedPer / FedRep style).  Sound WITHOUT
+    #                 DP only: the head sits above the federated trunk, so a head that
+    #                 moved on the private records would carry them into the RELEASED
+    #                 gradients and Delta = 2C/B would fail.  REJECTED when dp_enabled.
+    #   'frozen_init' the head is pinned at its data-independent initialisation for the
+    #                 whole of training, and each client re-fits it on its OWN records
+    #                 AFTER the last release (federated/personalization.py).  Valid with
+    #                 and without DP, and it is the SAME algorithm on both sides of the
+    #                 privacy axis -- which is what makes the non-private run a usable
+    #                 ceiling for the private ones.  Uses no public data.
+    #   'dp_trained'  DP only: the head trains during the rounds like 'trained', but from
+    #                 the CLIPPED AND NOISED gradient, so it is a function of the
+    #                 privatised stream and the guarantee holds by post-processing.  It
+    #                 stays out of the aggregation (never uploaded) while sitting INSIDE
+    #                 the DP scope -- the two scopes are decoupled here and nowhere else.
+    #                 This is FedPer under DP.  The price is that the head is back in the
+    #                 clipped vector, so the sensitivity benefit of holding it out is
+    #                 given up; what remains is the personalisation itself.  Running it
+    #                 against 'frozen_init' is what separates the two effects.
+    #   'public'      DP only: personalised on the client's public split at the start of
+    #                 every round, then frozen.  Keeps a per-round personalisation at the
+    #                 cost of a public-split assumption.
+    local_fc_mode: str = "trained"
+
+    # Post-training personalisation of the local head (local_fc_mode='frozen_init').
+    # With the trunk frozen the fit is convex, so the TRAINING loss has one optimum and
+    # running longer always reaches it -- but the test risk does not follow: the epoch
+    # count is itself a regulariser, and fitting to convergence over-fits the few hundred
+    # trials a client holds.  So the number of epochs is SELECTED, jointly with the weight
+    # decay, on the client's own VALIDATION split, and the head is restored to the best
+    # epoch (post-processing; selecting on test would not be).  `tol` is the minimum
+    # validation improvement that counts and `patience` the stale epochs that end a fit.
+    # Set max_epochs to 0 to disable the fit entirely.
+    local_fc_finetune_max_epochs: int = 500
+    local_fc_finetune_tol: float = 0.0
+    local_fc_finetune_patience: int = 20
+    local_fc_weight_decays: str = "0,1e-4,1e-3,1e-2,1e-1"
+
     # ==================== Validation ====================
     def __post_init__(self):
         super().__post_init__()
@@ -225,6 +267,53 @@ class FLConfig(ExperimentConfig):
         if self.dp_bn_mode not in ('public_frozen', 'public_trainable', 'init_frozen'):
             raise ValueError(
                 "dp_bn_mode must be 'public_frozen', 'public_trainable' or 'init_frozen'")
+
+        if self.local_fc_mode not in ('trained', 'frozen_init', 'dp_trained', 'public'):
+            raise ValueError("local_fc_mode must be 'trained', 'frozen_init', "
+                             "'dp_trained' or 'public'")
+        if self.local_fc_mode in ('frozen_init', 'dp_trained'):
+            # The head must not be trainable during the private phase: branch (a) of
+            # dp_local_step would update it from the RAW batch, which makes every later
+            # release depend on that batch outside the accounting.  'frozen_init' pins it
+            # without touching data of any kind.
+            self.dp_public_local_fc = False
+        if self.dp_enabled and self.fl_local_fc and self.local_fc_mode == 'trained':
+            raise ValueError(
+                "local_fc_mode='trained' is not compatible with differential privacy: "
+                "the head sits above the federated trunk, so training it on the raw "
+                "private batch carries that batch into the RELEASED gradients and the "
+                "sensitivity Delta = 2C/B no longer holds. Use 'frozen_init' (no public "
+                "data; the head is re-fitted after the last release) or 'public'.")
+        if not self.dp_enabled and self.local_fc_mode in ('public', 'dp_trained'):
+            raise ValueError(
+                f"local_fc_mode={self.local_fc_mode!r} only makes sense under DP. "
+                "Without a privacy mechanism, 'dp_trained' is just 'trained' and "
+                "'public' has no reason to hold the head off the training split.")
+        if self.local_fc_mode == 'dp_trained' and not self.fl_local_fc:
+            raise ValueError(
+                "local_fc_mode='dp_trained' requires fl_local_fc: it is what makes the "
+                "head local (kept out of the aggregation) while leaving it inside the DP "
+                "scope. Without fl_local_fc the head is federated anyway.")
+        if self.local_fc_finetune_max_epochs < 0:
+            raise ValueError("local_fc_finetune_max_epochs must be >= 0")
+        if self.local_fc_finetune_tol < 0:
+            raise ValueError("local_fc_finetune_tol must be >= 0 (it is the minimum "
+                             "validation-accuracy improvement that counts)")
+        if self.local_fc_finetune_patience < 1:
+            raise ValueError("local_fc_finetune_patience must be >= 1")
+        try:
+            _wds = [float(v) for v in
+                    str(self.local_fc_weight_decays).replace(";", ",").split(",")
+                    if v.strip()]
+        except ValueError:
+            raise ValueError("local_fc_weight_decays must be a comma-separated list of "
+                             f"floats, got {self.local_fc_weight_decays!r}")
+        if not _wds or any(w < 0 for w in _wds):
+            raise ValueError("local_fc_weight_decays must be non-empty and non-negative")
+        if _wds != sorted(_wds):
+            raise ValueError("local_fc_weight_decays must be given in ascending order: "
+                             "ties on validation accuracy go to the first value tried, "
+                             "so the order decides which regularisation wins a tie")
 
         if not self.dp_enabled:
             return
@@ -321,6 +410,16 @@ class FLConfig(ExperimentConfig):
                      "init_frozen": "  (no public data; BN ~ identity)"}[self.dp_bn_mode])
             print(f"  Scope:                "
                   f"{'BiMap only' if self.fl_local_fc else 'all federated params'}")
+            if self.fl_local_fc:
+                print(f"  Local head:           {self.local_fc_mode}"
+                      + {"trained": "  (trained during the rounds)",
+                         "dp_trained": ("  (trained during the rounds from the clipped "
+                                        "and noised gradient; in the DP scope, out of "
+                                        "the aggregation)"),
+                         "public": "  (personalised on the public split, then frozen)",
+                         "frozen_init": ("  (pinned at init; re-fitted locally after the "
+                                         "last release, no public data)")}
+                      [self.local_fc_mode])
         print("-" * 70)
 
 

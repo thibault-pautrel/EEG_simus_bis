@@ -1,0 +1,20 @@
+# file: condor/centralized/centralized_gn_sweep_retry.sub
+#
+# Retry of the cells missing from cluster 59037. Reads combos_cgns_cho.txt, one line
+# "DATASET B LR SEED", identical in every other respect to centralized_gn_sweep.sub.
+# The script skips any cell whose centralized_results.json already exists, so
+# resubmitting is always safe.
+universe              = vanilla
+executable            = /bin/bash
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/centralized_gn_sweep.sh $(D) $(B) $(L) $(S)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+#+MaxRuntime           = 28800
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/logs/cgns_cho_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/logs/cgns_cho_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/logs/cgns_cho_$(Cluster).log
+queue D, B, L, S from combos_cgns_cho.txt

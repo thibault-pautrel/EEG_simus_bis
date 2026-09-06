@@ -226,6 +226,21 @@ class FLClient:
             raise RuntimeError("Data not prepared. Call prepare_data_from_splits() first.")
 
         model = self.local_model
+
+        # Local head, NON-PRIVATE path.  'frozen_init' pins it at its data-independent
+        # initialisation for the whole of training; each client re-fits it on its own
+        # records after the last round (federated/personalization.py).  This is the exact
+        # non-private twin of the private local-FC design, and it is what makes this run
+        # a usable ceiling for the private ones: with the head trained during the rounds
+        # instead, the measured cost of privacy would absorb the difference between a
+        # head that learned for T rounds and a head that was pinned throughout.
+        # 'trained' (the default) leaves the previous behaviour untouched.
+        if (self.use_local_fc and self._local_fc_param_names
+                and str(getattr(self.config, "local_fc_mode", "trained")) == "frozen_init"):
+            for name, p in model.named_parameters():
+                if name in self._local_fc_param_names:
+                    p.requires_grad_(False)
+
         model.train()                    # BN: batch statistics, running stats updated
 
         optimizer = torch.optim.Adam(

@@ -1,0 +1,49 @@
+# file: condor/centralized/centralized_gn.sub
+#
+# Centralized EEGNet+GroupNorm CONTROL -- ONE condor job PER experiment (30 jobs), NOT
+# one job for the whole script. Same reasoning as real_cho.sub: each run gets its own
+# wall, so a preemption costs one run instead of the batch.
+#
+# WHAT THESE RUNS ARE. Non-private, non-federated EEGNet with GroupNorm instead of
+# BatchNorm, at the same hyperparameters and the same 10 seeds as the existing
+# centralized eegnet/ runs. They answer one question, and the federated GroupNorm arm
+# cannot be interpreted without it: DOES GROUPNORM COST ACCURACY ON ITS OWN? If GN
+# matches BN here, every federated difference is attributable to the DP interaction; if
+# it does not, that offset must be subtracted first.
+# Output -> centralized/<DATASET>/eegnet_gn/seed<SEED>/, beside centralized/*/eegnet/.
+#
+# TWO-STEP SUBMIT (the combo list must exist before condor reads it):
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized
+#     bash centralized_gn.sh --list > combos_cgn_weibo.txt      # 30 lines "DATASET SEED"
+#     condor_submit centralized_gn.sub
+#
+# centralized_gn.sh in single-run mode (2 args) runs exactly one experiment and skips it
+# if its centralized_results.json already exists, so re-submitting after a partial run
+# only fills gaps. Set FORCE=1 below to overwrite existing results.
+#
+# The comparison is PAIRED: --seed also sets data_split_seed, so BN and GN see the
+# identical split at each seed. Use Wilcoxon signed-rank over the 10 seeds.
+universe              = vanilla
+executable            = /bin/bash
+# $(D) $(S) are bound per-job from combos_cgn_weibo.txt by the queue statement.
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/centralized_gn.sh $(D) $(S)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+# 500 epochs on the full dataset (all subjects), so these are longer than one federated
+# round-set. Size from your existing centralized.sub. Adjust the knob name to your pool
+# if +MaxRuntime is not honoured.
+#+MaxRuntime           = 43200
+# GPU not needed: one DP local step is ~25 ms on 4 CPU threads.
+#request_gpus          = 1
+# Uncomment to overwrite existing fl_results.json instead of skipping.
+#environment = "FORCE=1"
+# Per-job logs, keyed by process so the 30 don't overwrite each other.
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/logs/cgn_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/logs/cgn_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/logs/cgn_$(Cluster).log
+# One job per line of the combo file; whitespace splits into D S.
+queue D, S from combos_cgn_weibo.txt

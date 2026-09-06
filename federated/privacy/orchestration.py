@@ -87,7 +87,12 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
     target_delta = float(config.dp_target_delta)
     h = float(getattr(config, "dp_accountant_h", 0.01))
     warmup_source = str(getattr(config, "dp_warmup_source", "val"))
-    federate_classifier = not bool(getattr(config, "fl_local_fc", False))
+    # 'dp_trained' keeps the head local (never uploaded) but inside the DP scope, so the
+    # clip estimate must cover it -- the scope C is measured on has to be the scope the
+    # mechanism actually clips.  Inert when C is pinned, which it is in the reported runs.
+    local_fc_mode = str(getattr(config, "local_fc_mode", "trained"))
+    federate_classifier = ((not bool(getattr(config, "fl_local_fc", False)))
+                           or local_fc_mode == "dp_trained")
 
     # ---- 1. the clip constant ------------------------------------------------
     # Capture the pin flag NOW: config.dp_clip_C is overwritten below, after which
@@ -185,6 +190,8 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
         "realized_eps": realized_eps,
         "sigma_source": sigma_source,
         "federate_classifier": federate_classifier,
+        "local_fc": bool(getattr(config, "fl_local_fc", False)),
+        "local_fc_mode": local_fc_mode,
         # How the clip constant was obtained: "fixed" when --dp-clip-C pins it (no data
         # touched), else the held-out split the median was measured on (public data).
         "clip_source": "fixed" if C_pinned else warmup_source,
