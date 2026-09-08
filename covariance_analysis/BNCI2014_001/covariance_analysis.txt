@@ -1,0 +1,20 @@
+COVARIANCE ANALYSIS — ReEig calibration
+generated 2026-09-08T10:30:08.056931
+frame: trace-normalized;  epsilon clamps ~15.0% of eigenvalues (ReEig as rectifier)
+========================================================================================================
+dataset               dim    T/C   SPD%  log10cond    eps_in  %clamp_in      eps_1      eps_2  %clamp1
+--------------------------------------------------------------------------------------------------------
+BNCI2014_001           22   23.3     8e-05        5.2     0.0001     0.0002      8.5
+========================================================================================================
+Apply: --epsilons eps_1[,eps_2] together with --hidden-dims.
+epsilon_2 MUST strictly exceed epsilon_1: with semi-orthogonal BiMap
+weights the spectrum after a block is contained in the spectrum before it
+(Poincare separation), so a non-increasing threshold leaves the second ReEig
+acting as the identity and the two blocks collapse into one.
+eps_in is epsilon calibrated on the INPUT covariance spectrum, and %clamp_in
+what it clamps once the BiMap congruence has been applied. When the BiMap
+reduces dimension this is near zero: by Poincare interlacing the congruence
+already removes the bottom tail that eps_in was set to rectify, so the ReEig
+is inert and the block is a congruence followed by LogEig. eps_1 is the same
+percentile taken in the POST-CONGRUENCE frame, which is the one the ReEig
+actually sees, and %clamp1 confirms it clamps the intended fraction.

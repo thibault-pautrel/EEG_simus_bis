@@ -18,13 +18,36 @@
 # ANALYTICALLY, not approximately.
 #
 # THE THREE ARMS.
-#   d1      one block          the existing epsinf runs -- NOT re-run here.
-#   d2flat  two blocks, eps_2 = eps_1     provably equivalent to d1.  The control: if it
-#           does not match d1, something in the implementation is wrong, and the
-#           comparison below cannot be trusted.
-#   d2      two blocks, eps_2 > eps_1     the only configuration where depth can help.
+#   d1       one block, eps calibrated on the INPUT covariance spectrum -- the existing
+#            epsinf runs, NOT re-run here.  Measurement says that eps clamps 6.5% / 0.0% /
+#            2.4% of the eigenvalues the ReEig actually sees on BNCI / Cho / Weibo: the
+#            congruence removes the bottom tail before the threshold can act (Poincare
+#            interlacing), so the whole campaign ran with an essentially INERT
+#            nonlinearity -- a congruence followed by LogEig.
+#   d1recal  one block, eps re-calibrated in the POST-CONGRUENCE frame, so the ReEig
+#            really does rectify ~15%.  d1recal - d1 is what the nonlinearity is worth
+#            when it is actually switched on.  If it is nothing, the SPD feature
+#            extractor is a congruence whether or not ReEig fires -- a stronger statement
+#            than "the nonlinearity never fires".
+#   d1narrow one block straight to the FINAL width (d -> h2), eps re-calibrated.  This is
+#            the correct control partner, and the reason it exists is worth stating.  With
+#            eps_2 = eps_1 the second ReEig is the identity, so d2flat computes
+#            W2^T g(W1^T X W1) W2 = W~^T g(W1^T X W1) W~ with W~ = W1 W2 semi-orthogonal:
+#            the same CLASS of function as one block, but with output dimension h2, not
+#            h1.  Comparing d2flat against d1recal (d -> h1) therefore compares two
+#            different widths -- 36 features against 136 on BNCI -- and cannot be expected
+#            to match.  d1narrow fixes the width, and only then is the collapse testable.
+#   d2flat   two blocks, eps_2 = eps_1     provably equivalent to ONE BLOCK OF WIDTH h2,
+#            i.e. to d1narrow.  If those two do not match, the implementation is wrong and
+#            nothing else here can be read.
+#   d2       two blocks, eps_2 > eps_1     the only schedule where depth can help.
 #
-# Reading:  d2flat == d1 validates the setup;  d2 - d1 is what depth is worth.
+# Reading:
+#   d1recal  - d1        what the nonlinearity is worth once it fires
+#   d2flat  == d1narrow  the analytic control -- same width, same function class
+#   d2       - d1narrow  what depth is worth AT EQUAL FINAL WIDTH
+#   d1narrow - d1recal   what the extra dimension reduction costs on its own, which is the
+#                        confound d1narrow was added to remove.
 #
 # HEADS.  fed (ordinary FL) and probe (head pinned, fitted after the last round), the two
 # scopes the headline rests on.  Add fedper with HEADS if you want the third.
@@ -39,14 +62,16 @@
 #   bash depth_ablation.sh <DATASET> <DEPTH> <HEAD> <SEED>  run exactly one
 #   bash depth_ablation.sh                                 loop all (interactive ONLY)
 #
-# 2 depths x 2 heads x 3 datasets x 10 seeds = 120 runs.
-# The cheapest pass that answers the question:
-#     DEPTHS="d2" HEADS="fed" bash depth_ablation.sh --list      # 30
+# 4 depths x 2 heads x 3 datasets x 10 seeds = 240 runs.
+# If the first three depths are already running, the missing control alone is 60 runs:
+#     DEPTHS="d1narrow" bash depth_ablation.sh --list
+# The cheapest self-contained pass (90 runs):
+#     DEPTHS="d1recal d1narrow d2" HEADS="fed" bash depth_ablation.sh --list
 set -uo pipefail
 
 DATASETS=(BNCI2014_001 Cho2017 Weibo2014)
 SEEDS=(7 42 123 400 800 1200 1600 2000 2400 2800)
-DEPTHS=${DEPTHS:-"d2 d2flat"}
+DEPTHS=${DEPTHS:-"d1recal d1narrow d2 d2flat"}
 HEADS=${HEADS:-"fed probe"}
 
 SCHED=cosine
@@ -77,9 +102,13 @@ if not os.path.exists(p):
     sys.exit(f"FATAL: {p} missing -- run condor/analysis/covariance_calibration.sh first")
 r = json.load(open(p))["datasets"][0]
 b = r.get("block2") or {}
-e1, e2 = r.get("recommended_epsilon"), b.get("recommended_epsilon2")
+# The POST-CONGRUENCE eps_1, not the input-frame one: when the BiMap reduces dimension
+# the congruence already removes the bottom tail (Poincare interlacing), so a threshold
+# calibrated on the input covariances clamps almost nothing and the ReEig is inert.
+e1, e2 = b.get("recommended_epsilon1_post"), b.get("recommended_epsilon2")
 if e1 is None or e2 is None:
-    sys.exit("FATAL: the calibration has no epsilon_2 -- rerun it with --hidden-dim-block1")
+    sys.exit("FATAL: the calibration has no post-congruence thresholds -- rerun "
+             "covariance_calibration.sh with the patched analyze_covariances.py")
 if not e2 > e1:
     sys.exit(f"FATAL: eps_2={e2:g} <= eps_1={e1:g}: the second ReEig would be the "
              "identity and the two blocks would collapse into one.")
@@ -128,13 +157,20 @@ run_one() {
   read -r E1 E2 <<< "$(read_eps "$DATASET")" || { echo "FATAL: calibration missing"; return 1; }
   [ -z "${E2:-}" ] && { echo "FATAL: could not read the calibrated thresholds"; return 1; }
 
-  local EPS_ARGS DEPTH_TAG
+  local EPS_ARGS DEPTH_TAG DIMS="${H1},${H2}"
   case "$DEPTH" in
+    # One block at the RE-CALIBRATED threshold: same architecture as the existing epsinf
+    # runs, only the ReEig floor differs, so the difference isolates the nonlinearity.
+    d1recal) EPS_ARGS=(--epsilons "${E1}"); DEPTH_TAG=d1recal; DIMS="${H1}" ;;
+    # One block straight to the FINAL width: the width-matched partner of d2flat, without
+    # which the collapse cannot be tested (d2flat outputs h2 features, d1recal h1).
+    d1narrow) EPS_ARGS=(--epsilons "${E1}"); DEPTH_TAG=d1narrow; DIMS="${H2}" ;;
     d2)     EPS_ARGS=(--epsilons "${E1},${E2}"); DEPTH_TAG=d2 ;;
     # eps_2 = eps_1: analytically equivalent to one block.  --allow-flat-epsilons is
     # required because the model refuses this schedule by default.
     d2flat) EPS_ARGS=(--epsilons "${E1},${E1}" --allow-flat-epsilons); DEPTH_TAG=d2flat ;;
-    *) echo "FATAL: depth must be d2 | d2flat, got '$DEPTH'"; return 1 ;;
+    *) echo "FATAL: depth must be d1recal | d1narrow | d2 | d2flat, got '$DEPTH'"
+       return 1 ;;
   esac
 
   local ARMDIR TAG HEAD_ARGS=()
@@ -165,7 +201,7 @@ run_one() {
     return 0
   fi
   echo "RUN   ${DATASET} ${ARMDIR}/${TAG} (head=${HEAD}) seed=${SEED}  "
-  echo "      ${H1},${H2}  eps=${EPS_ARGS[1]}  T=${T}  $(date -Is)"
+  echo "      dims=${DIMS}  eps=${EPS_ARGS[1]}  T=${T}  $(date -Is)"
 
   # NO DP flags: this is the non-private depth ablation.  --track-clipping records how
   # much each ReEig actually changes its input, so an inert nonlinearity is visible in
@@ -178,7 +214,7 @@ run_one() {
     --resample 128 --seed "$SEED" \
     --batch-size "$B" --learning-rate "$LR" \
     --lr-schedule "$SCHED" --lr-min "$LR_MIN" \
-    --hidden-dims "${H1},${H2}" "${EPS_ARGS[@]}" --track-clipping \
+    --hidden-dims "$DIMS" "${EPS_ARGS[@]}" --track-clipping \
     "${HEAD_ARGS[@]}" \
     --experiment-name "depth_${DATASET}" \
     --save-dir "$OUT" > "$OUT/run.log" 2>&1
@@ -205,7 +241,9 @@ while read -r D DEP H S; do
 done < <(emit_combos)
 echo "=========================================================================="
 echo " DONE rc=$rc  $(date -Is)"
-echo " d2flat vs d1 (epsinf)  : must match -- the collapse is analytic"
-echo " d2     vs d1 (epsinf)  : what depth is actually worth"
+echo " d1recal  vs d1 (epsinf) : what the ReEig nonlinearity is worth once it fires"
+echo " d2flat   vs d1narrow    : must match -- the collapse is analytic, at equal width"
+echo " d2       vs d1narrow    : what depth is worth at equal final width"
+echo " d1narrow vs d1recal     : the cost of the extra dimension reduction alone"
 echo "=========================================================================="
 exit "$rc"

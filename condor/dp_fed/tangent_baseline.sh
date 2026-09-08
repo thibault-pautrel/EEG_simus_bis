@@ -69,17 +69,25 @@ export TMPDIR=/uds_data/listic/thibaultp/tmp
 export PYTHONUNBUFFERED=1
 RESULTS_ROOT="$BASE/fl_final"
 
+# STD=1 (default) standardises the tangent features; STD=0 fits them raw.  The two are
+# reported side by side: standardising fixes the conditioning but removes the relative
+# magnitudes of the log-eigenvalues, which are discriminative -- 6 points on Cho2017 and
+# 13 on Weibo2014 on this campaign.  Raw runs land in tangent_raw/ so both survive.
+STD=${STD:-1}
+
 run_one() {
   local DATASET="$1" SEED="$2"
-  local OUT="$RESULTS_ROOT/${DATASET}/tangent/seed${SEED}"
+  local SUB="tangent" SC="--standardize"
+  [ "$STD" = 0 ] && { SUB="tangent_raw"; SC="--no-standardize"; }
+  local OUT="$RESULTS_ROOT/${DATASET}/${SUB}/seed${SEED}"
   mkdir -p "$OUT"
   if [ -z "${FORCE:-}" ] && [ -f "$OUT/tangent.json" ]; then
-    echo "SKIP  ${DATASET} tangent seed=${SEED}"
+    echo "SKIP  ${DATASET} ${SUB} seed=${SEED}"
     return 0
   fi
-  echo "RUN   ${DATASET} tangent seed=${SEED}  $(date -Is)"
+  echo "RUN   ${DATASET} ${SUB} seed=${SEED}  $(date -Is)"
   python3 analysis/tangent_baseline.py \
-    --dataset "$DATASET" --seed "$SEED" \
+    --dataset "$DATASET" --seed "$SEED" $SC \
     --out "$OUT/tangent.json" > "$OUT/run.log" 2>&1
   local rc=$?
   echo "      done rc=$rc  $(date -Is)"

@@ -155,7 +155,8 @@ def post_block_spectrum(covs: np.ndarray, h: int, eps1: float, seed: int = 0,
     lam = np.linalg.eigvalsh(np.einsum('ij,njk,kl->nil', W.T, x, W))
     lam = np.sort(lam, axis=1)
     clamped = float(np.mean(lam < eps1))
-    return {"eigs": np.clip(lam, eps1, None), "frac_clamped_by_eps1": clamped}
+    return {"eigs": np.clip(lam, eps1, None), "eigs_prefloor": lam,
+            "frac_clamped_by_eps1": clamped}
 
 
 def recommend_epsilon2(post_eigs: np.ndarray, eps1: float, percentile: float) -> float:
@@ -239,15 +240,43 @@ def analyze_one(dataset_name: str, args) -> Optional[Dict[str, Any]]:
     block2 = None
     if args.hidden_dim_block1:
         try:
-            pb = post_block_spectrum(covs, args.hidden_dim_block1, eps,
+            h1 = args.hidden_dim_block1
+            # THE FRAME THE FIRST ReEig ACTUALLY SEES.  Calibrating eps_1 on the INPUT
+            # spectrum is wrong whenever the BiMap reduces dimension: by Poincare
+            # interlacing the eigenvalues of W^T X W satisfy mu_i >= lambda_{i+d-h}, so
+            # the congruence removes exactly the bottom tail eps_1 was set to rectify.
+            # Measured here: an input-frame eps_1 clamps a few percent at best, and
+            # nothing at all when d >> h.  eps_1 is therefore RE-calibrated on the
+            # post-congruence spectrum, which is what makes the nonlinearity do anything.
+            pre = post_block_spectrum(covs, h1, 0.0,
+                                      trace_normalize=args.trace_normalize)
+            frac_input_frame = float(np.mean(pre["eigs_prefloor"] < eps))
+            eps1_post_exact = recommend_epsilon(pre["eigs_prefloor"], pct)
+            eps1_post = _round_1sig(eps1_post_exact)
+
+            pb = post_block_spectrum(covs, h1, eps1_post,
                                      trace_normalize=args.trace_normalize)
-            eps2_exact = recommend_epsilon2(pb["eigs"], eps, pct)
+            eps2_exact = recommend_epsilon2(pb["eigs"], eps1_post, pct)
+            # Rounding must never undo the strict inequality: eps_2 == eps_1 is exactly
+            # the degenerate schedule, so fall back to more significant figures on BOTH
+            # thresholds rather than emit a pair that collapses the second block.
             eps2 = _round_1sig(eps2_exact)
-            if eps2 <= eps:            # rounding must not undo the strict inequality
-                eps2 = float(f"{eps2_exact:.2g}")
+            if eps2 <= eps1_post:
+                eps1_post = float(f"{eps1_post_exact:.3g}")
+                eps2 = float(f"{eps2_exact:.3g}")
+            if eps2 <= eps1_post:
+                raise ValueError(
+                    f"eps_2 ({eps2_exact:.4g}) is not separated from eps_1 "
+                    f"({eps1_post_exact:.4g}) at this percentile: the post-block spectrum "
+                    "is too concentrated for a second ReEig to bite. Lower "
+                    "--epsilon-clamp-percentile, or take the second block as pointless.")
             block2 = {
-                "hidden_dim_block1": args.hidden_dim_block1,
+                "hidden_dim_block1": h1,
+                "frac_clamped_by_input_frame_epsilon1": frac_input_frame,
+                "recommended_epsilon1_post": eps1_post,
+                "recommended_epsilon1_post_exact": eps1_post_exact,
                 "frac_clamped_by_epsilon1": pb["frac_clamped_by_eps1"],
+                "post_congruence_spectrum": spectrum_stats(pre["eigs_prefloor"]),
                 "post_block_spectrum": spectrum_stats(pb["eigs"]),
                 "recommended_epsilon2": eps2,
                 "recommended_epsilon2_exact": eps2_exact,
@@ -298,16 +327,21 @@ def _print_one(r: Dict[str, Any]) -> None:
 
     b = r.get("block2")
     if b:
-        print(f"  -- after block 1 (BiMap {r['n_channels']} -> {b['hidden_dim_block1']}, "
-              f"ReEig {r['recommended_epsilon']:g}, random Stiefel W) --")
-        print(f"  epsilon_1 clamped {100*b['frac_clamped_by_epsilon1']:.2f}% of the "
-              "post-congruence eigenvalues")
+        print(f"  -- after the block-1 congruence ({r['n_channels']} -> "
+              f"{b['hidden_dim_block1']}, random Stiefel W) --")
+        print(f"  the INPUT-frame epsilon_1 = {r['recommended_epsilon']:g} clamps only "
+              f"{100*b['frac_clamped_by_input_frame_epsilon1']:.2f}% here: the congruence "
+              "already removed the bottom tail (Poincare interlacing), so a threshold "
+              "calibrated before it is largely inert.")
+        print(f"  RE-calibrated epsilon_1 = {b['recommended_epsilon1_post']:g} "
+              f"(exact {b['recommended_epsilon1_post_exact']:.2e}) -> clamps "
+              f"{100*b['frac_clamped_by_epsilon1']:.2f}%")
         print(f"  recommended epsilon_2 = {b['recommended_epsilon2']:g} "
               f"(exact {b['recommended_epsilon2_exact']:.2e}; "
               f"{r['epsilon_clamp_percentile']:g}th percentile of the eigenvalues left "
               "FREE by epsilon_1)")
         print(f"  --hidden-dims {b['hidden_dim_block1']},<h2>  "
-              f"--epsilons {r['recommended_epsilon']:g},{b['recommended_epsilon2']:g}")
+              f"--epsilons {b['recommended_epsilon1_post']:g},{b['recommended_epsilon2']:g}")
 
 
 def write_outputs(results: List[Dict[str, Any]], output_dir: str, meta: Dict[str, Any]) -> None:
@@ -322,25 +356,30 @@ def write_outputs(results: List[Dict[str, Any]], output_dir: str, meta: Dict[str
              "(ReEig as rectifier)",
              "=" * 104,
              f"{'dataset':<20}{'dim':>5}{'T/C':>7}{'SPD%':>7}{'log10cond':>11}"
-             f"{'mean_eig':>12}{'max_eig':>12}{'eps_1':>11}{'eps_2':>11}{'%clamp1':>9}",
+             f"{'eps_in':>10}{'%clamp_in':>11}{'eps_1':>11}{'eps_2':>11}{'%clamp1':>9}",
              "-" * 104]
     for r in results:
-        raw = r["raw_spectrum"]; b = r.get("block2") or {}
+        b = r.get("block2") or {}
+        e1 = f"{b['recommended_epsilon1_post']:g}" if b else "-"
         e2 = f"{b['recommended_epsilon2']:g}" if b else "-"
+        cin = f"{100*b['frac_clamped_by_input_frame_epsilon1']:.1f}" if b else "-"
         c1 = f"{100*b['frac_clamped_by_epsilon1']:.1f}" if b else "-"
         lines.append(
             f"{r['dataset']:<20}{r['n_channels']:>5}{r['tc_ratio']:>7.1f}"
-            f"{raw['spd_percentage']:>7.1f}{raw['log10_cond_mean']:>11.1f}"
-            f"{raw['eig_mean']:>12.2e}{raw['max_eig_mean']:>12.2e}"
-            f"{r['recommended_epsilon']:>11g}{e2:>11}{c1:>9}")
+            f"{r['recommended_epsilon']:>10g}{cin:>11}{e1:>11}{e2:>11}{c1:>9}")
     lines += ["=" * 104,
               "Apply: --epsilons eps_1[,eps_2] together with --hidden-dims.",
               "epsilon_2 MUST strictly exceed epsilon_1: with semi-orthogonal BiMap",
               "weights the spectrum after a block is contained in the spectrum before it",
               "(Poincare separation), so a non-increasing threshold leaves the second ReEig",
               "acting as the identity and the two blocks collapse into one.",
-              "%clamp1 is what the FIRST ReEig actually clamps after the congruence: near",
-              "zero would mean the nonlinearity is inert and depth is moot."]
+              "eps_in is epsilon calibrated on the INPUT covariance spectrum, and %clamp_in",
+              "what it clamps once the BiMap congruence has been applied. When the BiMap",
+              "reduces dimension this is near zero: by Poincare interlacing the congruence",
+              "already removes the bottom tail that eps_in was set to rectify, so the ReEig",
+              "is inert and the block is a congruence followed by LogEig. eps_1 is the same",
+              "percentile taken in the POST-CONGRUENCE frame, which is the one the ReEig",
+              "actually sees, and %clamp1 confirms it clamps the intended fraction."]
     report = "\n".join(lines)
     with open(os.path.join(output_dir, "covariance_analysis.txt"), "w") as f:
         f.write(report + "\n")

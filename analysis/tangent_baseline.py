@@ -95,10 +95,33 @@ def _dump(loader) -> Tuple[np.ndarray, np.ndarray]:
     return np.concatenate(xs), np.concatenate(ys)
 
 
-def _fit_predict(xtr, ytr, xte, C: float) -> np.ndarray:
+def _fit_predict(xtr, ytr, xte, C: float, standardize: bool = True) -> np.ndarray:
+    """Multinomial logistic regression, optionally standardised on the TRAIN split.
+
+    THE TRADE-OFF, measured rather than assumed.  The tangent features mix log-eigenvalues
+    on the diagonal with sqrt(2)-weighted off-diagonal terms, so their scales differ by
+    orders of magnitude and lbfgs hits its iteration cap at the weakly regularised end of
+    the grid: an early-stopped fit is an uncontrolled, unreported regularisation.
+    Standardising fixes the conditioning -- but it also removes the RELATIVE MAGNITUDES of
+    the log-eigenvalues, which are discriminative in their own right (they are the power
+    along each direction), and on this campaign it cost 6 points on Cho2017 and 13 on
+    Weibo2014.
+
+    So the scaler is a flag, not a default assumption, and the two variants are reported
+    side by side.  Either way max_iter is large enough that lbfgs converges, which is what
+    makes the comparison about the transformation rather than about the optimiser.  The
+    scaler sees only the training rows, so nothing leaks from validation or test.
+
+    No multi_class= : removed in scikit-learn 1.7, and lbfgs is multinomial by default.
+    """
     from sklearn.linear_model import LogisticRegression
-    # No multi_class= : removed in scikit-learn 1.7, and lbfgs is multinomial by default.
-    clf = LogisticRegression(C=C, max_iter=2000)
+    lr = LogisticRegression(C=C, max_iter=200000)
+    if not standardize:
+        lr.fit(xtr, ytr)
+        return lr.predict(xte)
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import StandardScaler
+    clf = make_pipeline(StandardScaler(), lr)
     clf.fit(xtr, ytr)
     return clf.predict(xte)
 
@@ -106,11 +129,11 @@ def _fit_predict(xtr, ytr, xte, C: float) -> np.ndarray:
 # Reaching well below 1: the tangent features are d(d+1)/2 wide -- 253 on BNCI but 2080
 # on Cho and 1830 on Weibo -- against a few hundred trials per client, so the useful
 # regularisation sits at the strong end and a grid starting at 0.01 would clip it.
-_C_GRID = (1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0, 1e2, 1e3, 1e4, 1e5)
+_C_GRID = (1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0)
 
 
 def run_one(dataset: str, seed: int, *, device=None,
-            grid=_C_GRID) -> Dict[str, Any]:
+            grid=_C_GRID, standardize: bool = True) -> Dict[str, Any]:
     import torch
     from sklearn.metrics import f1_score
     from data.registry import get_subjects
@@ -151,14 +174,15 @@ def run_one(dataset: str, seed: int, *, device=None,
 
     out: Dict[str, Any] = {"dataset": dataset, "seed": seed,
                            "n_clients": len(clients),
+                           "standardize": bool(standardize),
                            "n_features": tr[0][0].shape[1]}
 
     # ---- personalised: one classifier per client, C chosen on its own val split ----
     preds, labs, per_client, chosen = [], [], [], []
     for (xt, yt), (xv, yv), (xs, ys) in zip(tr, va, te):
-        best = max(grid, key=lambda C: (_fit_predict(xt, yt, xv, C) == yv).mean())
+        best = max(grid, key=lambda C: (_fit_predict(xt, yt, xv, C, standardize) == yv).mean())
         chosen.append(float(best))
-        p = _fit_predict(xt, yt, xs, best)
+        p = _fit_predict(xt, yt, xs, best, standardize)
         per_client.append(float((p == ys).mean()))
         preds.extend(p.tolist()); labs.extend(ys.tolist())
     out["personalised_acc"] = float(np.mean([(np.array(preds) == np.array(labs)).mean()]))
@@ -171,8 +195,8 @@ def run_one(dataset: str, seed: int, *, device=None,
     Xt = np.concatenate([x for x, _ in tr]); Yt = np.concatenate([y for _, y in tr])
     Xv = np.concatenate([x for x, _ in va]); Yv = np.concatenate([y for _, y in va])
     Xs = np.concatenate([x for x, _ in te]); Ys = np.concatenate([y for _, y in te])
-    best = max(grid, key=lambda C: (_fit_predict(Xt, Yt, Xv, C) == Yv).mean())
-    p = _fit_predict(Xt, Yt, Xs, best)
+    best = max(grid, key=lambda C: (_fit_predict(Xt, Yt, Xv, C, standardize) == Yv).mean())
+    p = _fit_predict(Xt, Yt, Xs, best, standardize)
     out["pooled_C"] = float(best)
     out["pooled_acc"] = float((p == Ys).mean())
     out["pooled_f1"] = float(f1_score(Ys, p, average="macro", zero_division=0))
@@ -188,6 +212,16 @@ def main() -> None:
                     help="Where this job writes its result. Under condor give each job a "
                          "UNIQUE path -- the file is rewritten whole, so concurrent jobs "
                          "sharing one path would lose each other's rows.")
+    sc = ap.add_mutually_exclusive_group()
+    sc.add_argument("--standardize", dest="standardize", action="store_true",
+                    help="Centre and scale the tangent features on the train split "
+                         "(default). Fixes the conditioning; also removes the relative "
+                         "magnitudes of the log-eigenvalues, which are discriminative.")
+    sc.add_argument("--no-standardize", dest="standardize", action="store_false",
+                    help="Fit on the raw tangent features. max_iter is large enough that "
+                         "lbfgs still converges, so the comparison isolates the "
+                         "transformation rather than the optimiser.")
+    ap.set_defaults(standardize=True)
     ap.add_argument("--summary", default=None,
                     help="Glob of result files to aggregate and print; nothing is "
                          "computed. e.g. 'fl_final/*/tangent/seed*/tangent.json'")
@@ -204,9 +238,15 @@ def main() -> None:
         for d, rs in sorted(by.items()):
             pa = [100*r["personalised_acc"] for r in rs]
             po = [100*r["pooled_acc"] for r in rs]
-            print(f"{d:<14} personalised {np.mean(pa):6.2f} +/- {np.std(pa, ddof=1):4.2f}"
-                  f"   pooled {np.mean(po):6.2f} +/- {np.std(po, ddof=1):4.2f}"
-                  f"   (n={len(rs)})")
+            sc = {r.get("standardize", True) for r in rs}
+            tag = ("std" if sc == {True} else "raw" if sc == {False} else "MIXED")
+            print(f"{d:<14} [{tag}] personalised {np.mean(pa):6.2f} +/- "
+                  f"{np.std(pa, ddof=1) if len(pa) > 1 else 0:4.2f}"
+                  f"   pooled {np.mean(po):6.2f} +/- "
+                  f"{np.std(po, ddof=1) if len(po) > 1 else 0:4.2f}   (n={len(rs)})")
+            if tag == "MIXED":
+                print("      WARNING: standardised and raw runs pooled together -- "
+                      "separate them before reading these numbers.")
         return
 
     jobs = ([(d, s) for d in DATASETS for s in SEEDS] if args.all
@@ -221,7 +261,7 @@ def main() -> None:
     for d, s in jobs:
         if (d, s) in done:
             print(f"SKIP {d} seed={s}"); continue
-        r = run_one(d, s)
+        r = run_one(d, s, standardize=args.standardize)
         rows.append(r)
         print(f"{d:<14} seed={s:<5} personalised {100*r['personalised_acc']:6.2f}%   "
               f"pooled {100*r['pooled_acc']:6.2f}%   ({r['n_features']} features)")

@@ -35,7 +35,9 @@ request_cpus          = 4
 request_memory        = 32000
 request_disk          = 8000000
 #+MaxRuntime           = 3600
-#environment = "FORCE=1 PCT=15"
+# MAX_SUBJECTS=3 reproduces the setting the campaign's thresholds were calibrated with,
+# so the re-calibrated eps_1 is comparable to the one the existing runs used.
+environment = "FORCE=1 PCT=15 MAX_SUBJECTS=3"
 output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/analysis/logs/calib_$(Cluster)_$(Process).out
 error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/analysis/logs/calib_$(Cluster)_$(Process).err
 log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/analysis/logs/calib_$(Cluster).log
