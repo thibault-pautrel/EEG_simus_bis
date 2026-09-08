@@ -1,0 +1,43 @@
+# file: condor/analysis/make_curves.sub
+#
+# Regenerate the learning-curve figures from fl_final/ -- a SINGLE job.
+#
+# WHY A CONDOR JOB AT ALL. analysis/make_curves.py needs nothing but the Python standard
+# library and takes seconds. If python3 is available where you are, just run
+#     bash condor/analysis/make_curves.sh
+# directly. This .sub exists for nodes where the login shell is restricted, and it
+# deliberately does NOT source the venv: figure regeneration must not depend on the
+# environment that produced the runs.
+#
+# RUN THE SCHEMA CHECK FIRST. The per-round test-accuracy key is not identical across
+# runner versions; if it is missing the curves come out EMPTY rather than wrong, which is
+# easy to miss. Either swap `arguments` below for "--inspect" for one pass, or run
+#     bash condor/analysis/make_curves.sh --inspect
+# on any machine with python3. The inspection also counts the seeds available per cell,
+# and a cell with fewer than two seeds is silently skipped.
+#
+# SUBMIT (no combo file; this is `queue 1`):
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/analysis
+#     mkdir -p logs
+#     condor_submit make_curves.sub
+#     tail -40 logs/make_curves_*.out
+#
+# THEN:
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/paper_figs
+#     pdflatex preview_curves.tex
+universe              = vanilla
+executable            = /bin/bash
+# Swap for "--inspect" to print the schema instead of writing figures.
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/analysis/make_curves.sh"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 1
+request_memory        = 4000
+request_disk          = 1000000
+# Seconds of pure JSON parsing.
+#+MaxRuntime           = 600
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/analysis/logs/make_curves_$(Cluster).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/analysis/logs/make_curves_$(Cluster).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/analysis/logs/make_curves_$(Cluster).log
+queue 1

@@ -133,7 +133,8 @@ _C_GRID = (1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0)
 
 
 def run_one(dataset: str, seed: int, *, device=None,
-            grid=_C_GRID, standardize: bool = True) -> Dict[str, Any]:
+            grid=_C_GRID, standardize: bool = True,
+            max_train_per_client: int = 0) -> Dict[str, Any]:
     import torch
     from sklearn.metrics import f1_score
     from data.registry import get_subjects
@@ -164,6 +165,11 @@ def run_one(dataset: str, seed: int, *, device=None,
     clients = create_fl_clients(dataset_name=dataset, all_subjects=subjects,
                                 subjects_per_client=spc, config=cfg,
                                 device=device, verbose=False)
+    # Same cap, same seed, same client order as the federated runs, so the local
+    # reference is fitted on exactly the trials the federated arms saw.
+    if int(max_train_per_client) > 0:
+        from federated.subsample import cap_client_train
+        cap_client_train(clients, int(max_train_per_client), seed, verbose=False)
 
     tr, va, te = [], [], []
     for c in clients:
@@ -175,6 +181,7 @@ def run_one(dataset: str, seed: int, *, device=None,
     out: Dict[str, Any] = {"dataset": dataset, "seed": seed,
                            "n_clients": len(clients),
                            "standardize": bool(standardize),
+                           "max_train_per_client": int(max_train_per_client),
                            "n_features": tr[0][0].shape[1]}
 
     # ---- personalised: one classifier per client, C chosen on its own val split ----
@@ -212,6 +219,9 @@ def main() -> None:
                     help="Where this job writes its result. Under condor give each job a "
                          "UNIQUE path -- the file is rewritten whole, so concurrent jobs "
                          "sharing one path would lose each other's rows.")
+    ap.add_argument("--max-train-per-client", type=int, default=0,
+                    help="Keep at most this many training trials per client (0 = all), "
+                         "with the same subsets the federated runs use at this seed.")
     sc = ap.add_mutually_exclusive_group()
     sc.add_argument("--standardize", dest="standardize", action="store_true",
                     help="Centre and scale the tangent features on the train split "
@@ -261,7 +271,8 @@ def main() -> None:
     for d, s in jobs:
         if (d, s) in done:
             print(f"SKIP {d} seed={s}"); continue
-        r = run_one(d, s, standardize=args.standardize)
+        r = run_one(d, s, standardize=args.standardize,
+                    max_train_per_client=args.max_train_per_client)
         rows.append(r)
         print(f"{d:<14} seed={s:<5} personalised {100*r['personalised_acc']:6.2f}%   "
               f"pooled {100*r['pooled_acc']:6.2f}%   ({r['n_features']} features)")

@@ -162,6 +162,15 @@ def run_federated_experiment(
     if not clients:
         raise ValueError("No clients created. Check the subject list.")
 
+    # Scarce-calibration regime: keep only a fixed number of TRAINING trials per client.
+    # Applied here, right after the clients are built and before anything reads
+    # n_samples, so the aggregation weights and (under DP) the subsampling rate are
+    # computed on the capped sizes rather than on the original ones.
+    cap = int(getattr(config, "fl_max_train_per_client", 0) or 0)
+    if cap > 0:
+        from federated.subsample import cap_client_train
+        cap_client_train(clients, cap, config.seed, verbose=verbose)
+
     # n_channels / n_timepoints / sampling_rate are shared across clients; the label
     # space is not (see _global_n_classes).
     data_info = clients[0].info
@@ -442,6 +451,11 @@ def _build_arg_parser():
     p.add_argument("--track-clipping", dest="track_clipping", action="store_true",
                    help="Record how much each ReEig actually changes its input, to check "
                         "whether the nonlinearity does anything on this data.")
+    p.add_argument("--max-train-per-client", type=int, default=0,
+                   help="Keep at most this many training trials per client (0 = all); "
+                        "validation and test are untouched. The subset depends only on "
+                        "the seed and the client index, so every arm and the tangent "
+                        "baseline see exactly the same trials.")
     p.add_argument("--freeze-trunk", dest="freeze_trunk", action="store_true",
                    help="Pin the feature extractor at its initialisation and train only "
                         "the classifier head. The random-feature control: it measures how "
@@ -555,6 +569,7 @@ def main():
         dp_bn_mode=args.dp_bn_mode,
         local_fc_mode=args.local_fc_mode,
         fl_freeze_trunk=args.freeze_trunk,
+        fl_max_train_per_client=args.max_train_per_client,
         spdnet_hidden_dims=args.hidden_dims,
         spdnet_epsilons=args.epsilons,
         spdnet_track_clipping=args.track_clipping,

@@ -225,6 +225,13 @@ class FLConfig(ExperimentConfig):
     # non-private path.
     fl_freeze_trunk: bool = False
 
+    # Keep at most this many TRAINING trials per client (0 = keep everything).  The
+    # validation and test splits are untouched.  This reproduces the scarce-calibration
+    # regime federation is actually meant for: with a thousand trials per subject a
+    # per-subject classifier trained alone is already competitive, which says nothing
+    # about the deployment case where a new user provides a few dozen trials.
+    fl_max_train_per_client: int = 0
+
     # SPDNet depth.  Empty strings keep the historical single-block model, whose state
     # dict is unchanged, so old checkpoints still load.  Given as comma-separated lists,
     # e.g. "16,8" and "1e-4,1e-2".  The ReEig thresholds MUST strictly increase: with

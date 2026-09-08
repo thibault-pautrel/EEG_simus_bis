@@ -1,0 +1,54 @@
+# file: condor/dp_fed/calibration_size.sub
+#
+# SCARCE-CALIBRATION STUDY -- one condor job per run, 180 with the default grid, no DP.
+#
+# WHAT IT SETTLES. The main results show a per-subject classifier, trained alone with no
+# communication, matching or beating every federated configuration. That reads as "FL is
+# useless" only because every subject here contributes about a thousand labelled trials.
+# A deployed BCI collects a calibration session of a few dozen. This study caps the
+# training set of each client at CAP trials -- validation and test untouched -- and re-runs
+# the federated arms together with the local reference on exactly the same trials.
+#
+# Either the federated arms overtake the local one as CAP shrinks, and federation is
+# vindicated in the regime it was designed for while the main result becomes a statement
+# about data-rich benchmarks; or they do not, and the negative result is far stronger than
+# what the paper currently claims. Both outcomes are worth the compute.
+#
+# REQUIRES the patched federated/fl_config.py, experiments/run_federated_experiment.py,
+# analysis/tangent_baseline.py and the new federated/subsample.py.
+#
+# TWO-STEP SUBMIT:
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed
+#     bash calibration_size.sh --list > combos_cap.txt      # 180 lines
+#     condor_submit calibration_size.sub
+#
+# THE CHEAPEST PASS that answers the question (60 jobs):
+#     CAPS="50" bash calibration_size.sh --list > combos_cap.txt
+#
+# CHECK ONE RUN FIRST. The cap changes the batch size, so a silent failure would look
+# like a normal run:
+#     bash calibration_size.sh BNCI2014_001 50 shared 7
+#     grep -i "\[cap\]" .../run.log        # one line per client, 1299 -> 50
+#     python3 -c "
+#     import json; r=json.load(open('.../cap50/projavg/seed7/fl_results.json'))
+#     print(r['config']['fl_max_train_per_client'], r['config']['batch_size'])
+#     print(r['fl_info']['client_train_samples'])"
+# client_train_samples must read [50, 50, 50]. If it still reads the full sizes the cap
+# did not reach the clients and every number from this campaign is meaningless.
+universe              = vanilla
+executable            = /bin/bash
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/calibration_size.sh $(D) $(CAP) $(ARM) $(S)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+# Much faster than the full-data runs: the same number of rounds over a fiftieth of the
+# data. The tangent arms take minutes, dominated by the MOABB load.
+#+MaxRuntime           = 21600
+#environment = "FORCE=1"
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/cap_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/cap_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/cap_$(Cluster).log
+queue D, CAP, ARM, S from combos_cap.txt
