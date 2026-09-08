@@ -1,0 +1,55 @@
+# file: condor/dp_fed/depth_ablation.sub
+#
+# SPDNet DEPTH ABLATION -- one condor job per run, 120 in total, no DP.
+#
+# ANSWERS THE MAIN OBJECTION to the campaign's headline. "A random BiMap matches the
+# trained federated SPDNet" invites "your network has one block; a deeper one would learn
+# something". This tests it, with a control that makes the test self-checking:
+#
+#   d1      one block (the existing epsinf runs; NOT re-run here)
+#   d2flat  two blocks, eps_2 = eps_1 -- ANALYTICALLY equivalent to d1, because with
+#           semi-orthogonal weights the spectrum after a block is contained in the one
+#           before it (Poincare separation), so that ReEig is the identity. If d2flat
+#           does not match d1, the implementation is wrong and nothing else can be read.
+#   d2      two blocks, eps_2 > eps_1 -- the only schedule where depth can help.
+#
+# REQUIRES the calibration to have run first: the thresholds are read from
+# covariance_analysis/<dataset>/covariance_analysis.json and there is deliberately NO
+# hard-coded fallback -- a wrong eps_2 would silently reproduce d1 and look like a result.
+#
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/analysis
+#     bash covariance_calibration.sh --list > combos_calib.txt
+#     condor_submit covariance_calibration.sub
+#     # wait, then check covariance_analysis/*/covariance_analysis.txt
+#
+# TWO-STEP SUBMIT:
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed
+#     bash depth_ablation.sh --list > combos_depth.txt      # 120 lines
+#     condor_submit depth_ablation.sub
+#
+# THE CHEAPEST PASS that answers the question (30 jobs):
+#     DEPTHS="d2" HEADS="fed" bash depth_ablation.sh --list > combos_depth.txt
+#
+# CHECK ONE RUN FIRST -- the thresholds are read at runtime, so a missing calibration
+# fails there rather than at submit time:
+#     bash depth_ablation.sh BNCI2014_001 d2 fed 7
+#     grep -i "SPDNet\|eps" .../run.log | head
+# The log must show two BiMap blocks and two DIFFERENT ReEig thresholds. Runs are tagged
+# --track-clipping, so the relative change each ReEig applies is recorded: a second block
+# whose ReEig changes nothing is inert whatever its threshold.
+universe              = vanilla
+executable            = /bin/bash
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/depth_ablation.sh $(D) $(DEP) $(H) $(S)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+# Two blocks cost roughly what one costs plus a second eigendecomposition per forward.
+#+MaxRuntime           = 43200
+#environment = "FORCE=1"
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/depth_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/depth_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/depth_$(Cluster).log
+queue D, DEP, H, S from combos_depth.txt

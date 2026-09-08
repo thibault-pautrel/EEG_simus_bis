@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+# file: analysis/tangent_baseline.py
+"""
+The no-network baseline: log-Euclidean tangent features + logistic regression.
+
+WHY IT DECIDES HOW THE PAPER READS.  The campaign shows that a RANDOM BiMap followed by a
+personalised linear probe matches -- and on two datasets beats -- the fully trained
+federated SPDNet.  The first question a reader asks is then: does the network contribute
+anything at all, or would half-vectorised log-covariances and a per-subject logistic
+regression do as well?  Without that number the result is "the learned BiMap adds little";
+with it, the claim becomes the sharper and more useful "on cross-subject EEG the shared
+representation adds little against a personalised decision layer".
+
+WHAT IT COMPUTES.  Exactly SPDNet with the BiMap removed:
+
+    Sigma -> [trace-normalise] -> logm -> vech -> linear classifier
+
+so the only thing dropped between this and the random-trunk arm is the random Stiefel
+projection, and the only thing dropped against the trained arm is the projection AND its
+training.  Two head scopes, mirroring the federated design:
+
+    personalised  one logistic regression per client, fitted on its own training split.
+                  The counterpart of the local-FC arm.
+    pooled        one logistic regression fitted on every client's training data at once.
+                  The counterpart of the federated head -- and an UPPER bound on it, since
+                  a central fit sees the pooled data directly rather than through rounds
+                  of averaging.  If the federated arm does not beat this, federation is
+                  buying nothing here.
+
+The clients, splits and seeds are rebuilt exactly as the federated runs build them, so the
+numbers sit in the same table as the rest.
+
+    python3 analysis/tangent_baseline.py --dataset BNCI2014_001 --seed 7
+    python3 analysis/tangent_baseline.py --all            # every dataset x seed
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import sys
+from dataclasses import fields
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+import numpy as np
+
+# torch, the project modules and sklearn are imported LAZILY, inside the compute path.
+# --summary only reads JSON, and it has to work from a shell where the venv is not
+# activated -- which is exactly where one looks at results.
+sys.path.insert(0, str(Path(__file__).parent.parent))
+
+DATASETS = {
+    # dataset      : (subjects_per_client, batch_size)
+    "BNCI2014_001": (3, 96),
+    "Cho2017":      (2, 32),
+    "Weibo2014":    (2, 96),
+}
+SEEDS = (7, 42, 123, 400, 800, 1200, 1600, 2000, 2400, 2800)
+
+
+def _tangent(x: np.ndarray, trace_normalize: bool = True) -> np.ndarray:  # noqa: D401
+    """(n, d, d) SPD -> (n, d(d+1)/2) half-vectorised matrix logarithm.
+
+    Trace normalisation and the sqrt(2) weighting of the off-diagonal entries match
+    SPDNet's own forward, so the feature space is the one the network sees after LogEig
+    and Vech -- with the BiMap taken out.
+    """
+    x = np.asarray(x, dtype=np.float64)
+    if x.ndim != 3 or x.shape[-1] != x.shape[-2]:
+        raise ValueError(
+            f"expected SPD matrices (n, d, d), got {x.shape}. The loaders are returning "
+            "raw epochs: set data_type='covariance' on the config.")
+    if trace_normalize:
+        tr = np.trace(x, axis1=-2, axis2=-1)[:, None, None]
+        x = x / np.clip(tr, 1e-8, None)
+    w, v = np.linalg.eigh(x)
+    w = np.clip(w, 1e-10, None)
+    logx = (v * np.log(w)[:, None, :]) @ np.transpose(v, (0, 2, 1))
+    d = logx.shape[-1]
+    iu = np.triu_indices(d, k=1)
+    diag = logx[:, np.arange(d), np.arange(d)]
+    off = logx[:, iu[0], iu[1]] * np.sqrt(2.0)
+    return np.concatenate([diag, off], axis=1)
+
+
+def _dump(loader) -> Tuple[np.ndarray, np.ndarray]:
+    xs, ys = [], []
+    for x, y in loader:
+        xs.append(x.detach().cpu().numpy())
+        ys.append(y.detach().cpu().numpy())
+    if not xs:
+        return np.zeros((0, 1, 1)), np.zeros((0,), dtype=int)
+    return np.concatenate(xs), np.concatenate(ys)
+
+
+def _fit_predict(xtr, ytr, xte, C: float) -> np.ndarray:
+    from sklearn.linear_model import LogisticRegression
+    # No multi_class= : removed in scikit-learn 1.7, and lbfgs is multinomial by default.
+    clf = LogisticRegression(C=C, max_iter=2000)
+    clf.fit(xtr, ytr)
+    return clf.predict(xte)
+
+
+# Reaching well below 1: the tangent features are d(d+1)/2 wide -- 253 on BNCI but 2080
+# on Cho and 1830 on Weibo -- against a few hundred trials per client, so the useful
+# regularisation sits at the strong end and a grid starting at 0.01 would clip it.
+_C_GRID = (1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0, 1e2, 1e3, 1e4, 1e5)
+
+
+def run_one(dataset: str, seed: int, *, device=None,
+            grid=_C_GRID) -> Dict[str, Any]:
+    import torch
+    from sklearn.metrics import f1_score
+    from data.registry import get_subjects
+    from federated.fl_config import FLConfig
+    from federated.server import create_fl_clients
+    from utils.reproducibility import set_seed
+
+    device = device or torch.device("cpu")
+    spc, batch = DATASETS[dataset]
+    known = {f.name for f in fields(FLConfig)}
+    # data_type MUST be set: without it the loaders hand back raw epochs
+    # (n_channels x n_times) instead of covariance matrices, and eigh fails on a
+    # non-square input.  run_federated_experiment.py derives it the same way.
+    cfg = FLConfig(**{k: v for k, v in dict(
+        model_type="spdnet", data_type="covariance",
+        dataset=dataset, subjects=None, batch_size=batch, seed=seed,
+        fl_subjects_per_client=spc, resample=128, task="all_classes",
+    ).items() if k in known})
+
+    # The subject list is NOT resolved by create_fl_clients: the runner looks it up in the
+    # registry first (run_federated_experiment.py does the same), and passing None here
+    # fails inside create_client_subject_mapping.
+    subjects = get_subjects(dataset)
+    if "subjects" in known:
+        cfg.subjects = subjects
+
+    set_seed(seed, deterministic=getattr(cfg, "deterministic", True))
+    clients = create_fl_clients(dataset_name=dataset, all_subjects=subjects,
+                                subjects_per_client=spc, config=cfg,
+                                device=device, verbose=False)
+
+    tr, va, te = [], [], []
+    for c in clients:
+        xt, yt = _dump(c.train_loader); xv, yv = _dump(c.val_loader)
+        xs, ys = _dump(c.test_loader)
+        tr.append((_tangent(xt), yt)); va.append((_tangent(xv), yv))
+        te.append((_tangent(xs), ys))
+
+    out: Dict[str, Any] = {"dataset": dataset, "seed": seed,
+                           "n_clients": len(clients),
+                           "n_features": tr[0][0].shape[1]}
+
+    # ---- personalised: one classifier per client, C chosen on its own val split ----
+    preds, labs, per_client, chosen = [], [], [], []
+    for (xt, yt), (xv, yv), (xs, ys) in zip(tr, va, te):
+        best = max(grid, key=lambda C: (_fit_predict(xt, yt, xv, C) == yv).mean())
+        chosen.append(float(best))
+        p = _fit_predict(xt, yt, xs, best)
+        per_client.append(float((p == ys).mean()))
+        preds.extend(p.tolist()); labs.extend(ys.tolist())
+    out["personalised_acc"] = float(np.mean([(np.array(preds) == np.array(labs)).mean()]))
+    out["personalised_f1"] = float(f1_score(labs, preds, average="macro", zero_division=0))
+    out["personalised_per_client"] = per_client
+    out["personalised_C"] = chosen
+    out["C_grid"] = [float(c) for c in grid]
+
+    # ---- pooled: one classifier on everyone's training data ------------------------
+    Xt = np.concatenate([x for x, _ in tr]); Yt = np.concatenate([y for _, y in tr])
+    Xv = np.concatenate([x for x, _ in va]); Yv = np.concatenate([y for _, y in va])
+    Xs = np.concatenate([x for x, _ in te]); Ys = np.concatenate([y for _, y in te])
+    best = max(grid, key=lambda C: (_fit_predict(Xt, Yt, Xv, C) == Yv).mean())
+    p = _fit_predict(Xt, Yt, Xs, best)
+    out["pooled_C"] = float(best)
+    out["pooled_acc"] = float((p == Ys).mean())
+    out["pooled_f1"] = float(f1_score(Ys, p, average="macro", zero_division=0))
+    return out
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--dataset", default=None, choices=sorted(DATASETS))
+    ap.add_argument("--seed", type=int, default=None)
+    ap.add_argument("--all", action="store_true")
+    ap.add_argument("--out", default="fl_final/tangent_baseline.json",
+                    help="Where this job writes its result. Under condor give each job a "
+                         "UNIQUE path -- the file is rewritten whole, so concurrent jobs "
+                         "sharing one path would lose each other's rows.")
+    ap.add_argument("--summary", default=None,
+                    help="Glob of result files to aggregate and print; nothing is "
+                         "computed. e.g. 'fl_final/*/tangent/seed*/tangent.json'")
+    args = ap.parse_args()
+
+    if args.summary:
+        rows = []
+        for f in sorted(glob.glob(args.summary)):
+            r = json.load(open(f))
+            rows.extend(r if isinstance(r, list) else [r])
+        by: Dict[str, List[Dict[str, Any]]] = {}
+        for r in rows:
+            by.setdefault(r["dataset"], []).append(r)
+        for d, rs in sorted(by.items()):
+            pa = [100*r["personalised_acc"] for r in rs]
+            po = [100*r["pooled_acc"] for r in rs]
+            print(f"{d:<14} personalised {np.mean(pa):6.2f} +/- {np.std(pa, ddof=1):4.2f}"
+                  f"   pooled {np.mean(po):6.2f} +/- {np.std(po, ddof=1):4.2f}"
+                  f"   (n={len(rs)})")
+        return
+
+    jobs = ([(d, s) for d in DATASETS for s in SEEDS] if args.all
+            else [(args.dataset, args.seed)])
+    if any(d is None or s is None for d, s in jobs):
+        ap.error("give --dataset and --seed, or --all")
+
+    rows: List[Dict[str, Any]] = []
+    if os.path.exists(args.out):
+        rows = json.load(open(args.out))
+    done = {(r["dataset"], r["seed"]) for r in rows}
+    for d, s in jobs:
+        if (d, s) in done:
+            print(f"SKIP {d} seed={s}"); continue
+        r = run_one(d, s)
+        rows.append(r)
+        print(f"{d:<14} seed={s:<5} personalised {100*r['personalised_acc']:6.2f}%   "
+              f"pooled {100*r['pooled_acc']:6.2f}%   ({r['n_features']} features)")
+        os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
+        json.dump(rows, open(args.out, "w"), indent=2)
+
+    by: Dict[str, List[Dict[str, Any]]] = {}
+    for r in rows:
+        by.setdefault(r["dataset"], []).append(r)
+    print()
+    for d, rs in sorted(by.items()):
+        pa = [100*r["personalised_acc"] for r in rs]
+        po = [100*r["pooled_acc"] for r in rs]
+        print(f"{d:<14} personalised {np.mean(pa):6.2f} +/- {np.std(pa, ddof=1):4.2f}   "
+              f"pooled {np.mean(po):6.2f} +/- {np.std(po, ddof=1):4.2f}   (n={len(rs)})")
+
+
+if __name__ == "__main__":
+    main()

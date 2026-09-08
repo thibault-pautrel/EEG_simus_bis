@@ -1,32 +1,42 @@
 #!/usr/bin/env python3
 # file: experiments/analyze_covariances.py
 """
-Covariance spectrum analysis for the real MOABB datasets, to calibrate the
-SPDNet ReEig floor:
+Covariance spectrum analysis for the real MOABB datasets, to calibrate the SPDNet ReEig
+floors:
 
-  * epsilon    -- the ReEig eigenvalue floor (lambda -> max(lambda, epsilon)).
-                  Should sit just above the noise floor of the spectrum.
+  * epsilon_1 -- the ReEig floor of the FIRST block (lambda -> max(lambda, eps)).
+  * epsilon_2 -- the floor of the SECOND block, for a two-block SPDNet.
 
-For each dataset it estimates covariances exactly as the training pipeline does
-(build_dataset(..., 'covariance')), then reports the raw spectrum, the
-calibration-frame spectrum (trace-normalized by default, matching the model),
-and an epsilon-clamping table so you can pick the floor with the clamped
-fraction in view. Nothing is mutated -- the recommended epsilon is printed/saved
-for you to copy into the sweep (--epsilons).
+WHY epsilon_2 NEEDS ITS OWN CALIBRATION.  ReEig is the identity on [eps, inf) and its
+image lies in that interval, so after block 1 every eigenvalue is >= eps_1.  Poincare's
+separation theorem says a congruence by a SEMI-ORTHOGONAL matrix cannot leave the
+spectral interval, so the eigenvalues entering the second ReEig are still >= eps_1.  If
+eps_2 <= eps_1 that ReEig is the identity and the two blocks collapse into one, whatever
+the depth (Oswald & Massart, arXiv:2606.02490, Prop. 2 and Cor. 2).  eps_2 > eps_1 is
+therefore NECESSARY -- and not sufficient: eigenvalues must actually fall in
+[eps_1, eps_2) for the nonlinearity to bite.
 
-Numerical scaling is handled entirely by trace-normalization inside SPDNet, so
-there is no covariance scale to tune.
+AND WHY THE PERCENTILE MUST BE CONDITIONAL.  The first ReEig has already lifted its
+bottom tail to exactly eps_1, so if eps_1 clamps 15% of the spectrum, the 15th percentile
+of the post-block spectrum IS eps_1 -- and eps_2 = eps_1 is precisely the degenerate case.
+epsilon_2 is therefore taken at the requested percentile of the eigenvalues left STRICTLY
+FREE by eps_1, which keeps eps_2 > eps_1 by construction.
 
-This is a diagnostic; it never trains.
+For each dataset the script estimates covariances exactly as the training pipeline does
+(build_dataset(..., 'covariance')), reports the raw spectrum, the calibration-frame
+spectrum (trace-normalized by default, matching the model), an epsilon-clamping table,
+and -- with --hidden-dim-block1 -- the post-block spectrum and epsilon_2.
+
+Numerical scaling is handled entirely by trace-normalization inside SPDNet, so there is
+no covariance scale to tune.  This is a diagnostic; it never trains.
 
 Examples
 --------
-All considered datasets, 5 subjects each, default caps:
+Single-block calibration, all datasets:
     python analyze_covariances.py
 
-A subset, more subjects, custom epsilon grid:
-    python analyze_covariances.py --datasets Weibo2014 PhysionetMI Cho2017 \
-        --max-subjects 8 --epsilon-candidates 1e-1 1e-2 1e-3 1e-4 1e-5
+Two-block calibration for a 22 -> 16 -> 8 SPDNet:
+    python analyze_covariances.py --datasets BNCI2014_001 --hidden-dim-block1 16
 """
 
 import os
@@ -69,7 +79,7 @@ def spectrum_stats(eigs: np.ndarray) -> Dict[str, Any]:
     per_max = eigs[:, -1]
     pos = np.clip(per_min, 1e-30, None)
     cond = per_max / pos
-    pcts = [0.1, 1, 5, 50, 95, 99, 99.9]
+    pcts = [0.1, 1, 5, 15, 50, 95, 99, 99.9]
     return {
         "n_matrices": int(N), "dim": int(C),
         "eig_mean": float(flat.mean()), "eig_median": float(np.median(flat)),
@@ -111,13 +121,57 @@ def recommend_epsilon(eigs_cal: np.ndarray, percentile: float) -> float:
     """ReEig floor that clamps ~`percentile`% of the eigenvalues.
 
     ReEig is treated as a rectifying nonlinearity, so epsilon is set to the
-    `percentile`-th percentile of the calibration-frame spectrum (the spectrum
-    the model actually feeds ReEig): eigenvalues below it get lifted to epsilon.
-    Calibrate on the trace-normalized spectrum when the model trace-normalizes,
-    since that is what ReEig sees and it makes epsilon transferable across
-    datasets (the scale is fixed at trace = 1).
+    `percentile`-th percentile of the calibration-frame spectrum (the spectrum the model
+    actually feeds ReEig): eigenvalues below it get lifted to epsilon.  Calibrate on the
+    trace-normalized spectrum when the model trace-normalizes, since that is what ReEig
+    sees and it makes epsilon transferable across datasets (scale fixed at trace = 1).
     """
     return float(np.percentile(eigs_cal.reshape(-1), percentile))
+
+
+def post_block_spectrum(covs: np.ndarray, h: int, eps1: float, seed: int = 0,
+                        trace_normalize: bool = True) -> Dict[str, Any]:
+    """Spectrum entering the SECOND ReEig, given a first block (BiMap -> ReEig).
+
+    W is drawn as a random point of the Stiefel manifold St(d, h).  The question here is
+    the ORDER OF MAGNITUDE eps_2 needs to have for the second nonlinearity to bite, and by
+    Poincare's separation theorem the spectral interval after a semi-orthogonal congruence
+    is contained in the one before it whatever W is -- so a random W is representative
+    enough to fix a hyperparameter.  A trained W will shift the spectrum somewhat, and the
+    realised clamp fraction will drift during training; that is a known and acceptable
+    approximation, stated here rather than hidden.
+
+    Returns the post-block eigenvalues (after the eps_1 floor) together with the fraction
+    the FIRST ReEig actually clamped -- the direct measurement of whether that first
+    nonlinearity does anything at all on this data.
+    """
+    x = np.asarray(covs, dtype=np.float64)
+    if trace_normalize:
+        x = x / np.trace(x, axis1=-2, axis2=-1)[:, None, None]
+    d = x.shape[-1]
+    if h > d:
+        raise ValueError(f"hidden dim {h} > input dim {d}")
+    W, _ = np.linalg.qr(np.random.RandomState(seed).normal(size=(d, h)))
+    lam = np.linalg.eigvalsh(np.einsum('ij,njk,kl->nil', W.T, x, W))
+    lam = np.sort(lam, axis=1)
+    clamped = float(np.mean(lam < eps1))
+    return {"eigs": np.clip(lam, eps1, None), "frac_clamped_by_eps1": clamped}
+
+
+def recommend_epsilon2(post_eigs: np.ndarray, eps1: float, percentile: float) -> float:
+    """eps_2 at `percentile` of the post-block spectrum, ABOVE the eps_1 floor.
+
+    Conditioning on the strictly-free eigenvalues is what keeps eps_2 > eps_1: the raw
+    percentile would return eps_1 itself whenever eps_1 clamped more than `percentile`% of
+    the spectrum, and eps_2 = eps_1 makes the second ReEig the identity.
+    """
+    free = post_eigs.reshape(-1)
+    free = free[free > eps1]
+    if free.size == 0:
+        raise ValueError(
+            f"every eigenvalue sits at the eps_1 floor {eps1:g}: the first ReEig "
+            "saturates the spectrum, and a second block cannot add anything.")
+    return float(np.percentile(free, percentile))
 
 
 # --------------------------------------------------------------------------- #
@@ -163,15 +217,12 @@ def analyze_one(dataset_name: str, args) -> Optional[Dict[str, Any]]:
 
     covs = loaded["covs"]
     eigs = np.linalg.eigvalsh(covs)                          # (N, C) ascending
-    eigs = np.clip(eigs, 0.0, None)                          # tiny negatives -> 0 (numerical)
+    eigs = np.clip(eigs, 0.0, None)                          # tiny negatives -> 0
     raw = spectrum_stats(eigs)
 
-    # Calibration frame = the spectrum the model actually feeds ReEig.
-    # With trace-normalization each matrix is divided by its trace (eigenvalues
-    # sum to 1), which is what ReEig sees and makes epsilon transferable across
-    # datasets. Without trace-normalization the model feeds raw covariances to
-    # ReEig (there is no covariance pre-scaling any more), so epsilon is
-    # calibrated directly on the raw spectrum.
+    # Calibration frame = the spectrum the model actually feeds ReEig.  With
+    # trace-normalization each matrix is divided by its trace (eigenvalues sum to 1),
+    # which makes epsilon transferable across datasets.
     if args.trace_normalize:
         cal = eigs / eigs.sum(axis=1, keepdims=True)
         frame = "trace-normalized"
@@ -184,6 +235,27 @@ def analyze_one(dataset_name: str, args) -> Optional[Dict[str, Any]]:
     eps_exact = recommend_epsilon(cal, pct)
     eps = _round_1sig(eps_exact)
     table = epsilon_clamp_table(cal, args.epsilon_candidates)
+
+    block2 = None
+    if args.hidden_dim_block1:
+        try:
+            pb = post_block_spectrum(covs, args.hidden_dim_block1, eps,
+                                     trace_normalize=args.trace_normalize)
+            eps2_exact = recommend_epsilon2(pb["eigs"], eps, pct)
+            eps2 = _round_1sig(eps2_exact)
+            if eps2 <= eps:            # rounding must not undo the strict inequality
+                eps2 = float(f"{eps2_exact:.2g}")
+            block2 = {
+                "hidden_dim_block1": args.hidden_dim_block1,
+                "frac_clamped_by_epsilon1": pb["frac_clamped_by_eps1"],
+                "post_block_spectrum": spectrum_stats(pb["eigs"]),
+                "recommended_epsilon2": eps2,
+                "recommended_epsilon2_exact": eps2_exact,
+                "epsilon2_clamp_table": epsilon_clamp_table(pb["eigs"],
+                                                            args.epsilon_candidates),
+            }
+        except ValueError as e:
+            print(f"  [block2] {e}")
 
     C, T = loaded["n_channels"], loaded["n_timepoints"]
     res = {
@@ -198,6 +270,7 @@ def analyze_one(dataset_name: str, args) -> Optional[Dict[str, Any]]:
         "recommended_epsilon": eps,
         "recommended_epsilon_exact": eps_exact,
         "epsilon_clamp_table": table,
+        "block2": block2,
     }
     _print_one(res)
     return res
@@ -215,7 +288,7 @@ def _print_one(r: Dict[str, Any]) -> None:
         print("  [note] T/C < 10: mild ill-conditioning; lwf shrinkage may help")
     print(f"  calibration frame: {r['calibration_frame']}  "
           f"-> eig mean={cal['eig_mean']:.2e} median={cal['eig_median']:.2e}")
-    print(f"  recommended epsilon = {r['recommended_epsilon']:g} "
+    print(f"  recommended epsilon_1 = {r['recommended_epsilon']:g} "
           f"(exact {r['recommended_epsilon_exact']:.2e}; clamps ~{r['epsilon_clamp_percentile']:g}% "
           f"of eigenvalues, ReEig as rectifier)")
     print(f"  {'epsilon':>10}{'%eig clamped':>16}{'%matrices clamped':>20}")
@@ -223,33 +296,51 @@ def _print_one(r: Dict[str, Any]) -> None:
         print(f"  {row['epsilon']:>10.0e}{100*row['frac_eigenvalues_clamped']:>15.2f}%"
               f"{100*row['frac_matrices_clamped']:>19.2f}%")
 
+    b = r.get("block2")
+    if b:
+        print(f"  -- after block 1 (BiMap {r['n_channels']} -> {b['hidden_dim_block1']}, "
+              f"ReEig {r['recommended_epsilon']:g}, random Stiefel W) --")
+        print(f"  epsilon_1 clamped {100*b['frac_clamped_by_epsilon1']:.2f}% of the "
+              "post-congruence eigenvalues")
+        print(f"  recommended epsilon_2 = {b['recommended_epsilon2']:g} "
+              f"(exact {b['recommended_epsilon2_exact']:.2e}; "
+              f"{r['epsilon_clamp_percentile']:g}th percentile of the eigenvalues left "
+              "FREE by epsilon_1)")
+        print(f"  --hidden-dims {b['hidden_dim_block1']},<h2>  "
+              f"--epsilons {r['recommended_epsilon']:g},{b['recommended_epsilon2']:g}")
+
 
 def write_outputs(results: List[Dict[str, Any]], output_dir: str, meta: Dict[str, Any]) -> None:
     os.makedirs(output_dir, exist_ok=True)
     with open(os.path.join(output_dir, "covariance_analysis.json"), "w") as f:
         json.dump({"meta": meta, "datasets": results}, f, indent=2, cls=NumpyEncoder)
 
-    lines = ["COVARIANCE ANALYSIS — epsilon calibration",
+    lines = ["COVARIANCE ANALYSIS — ReEig calibration",
              f"generated {datetime.now().isoformat()}",
              f"frame: {'trace-normalized' if meta.get('trace_normalize') else 'raw'};  "
-             f"epsilon clamps ~{meta.get('epsilon_clamp_percentile')}% of eigenvalues (ReEig as rectifier)",
-             "=" * 92,
+             f"epsilon clamps ~{meta.get('epsilon_clamp_percentile')}% of eigenvalues "
+             "(ReEig as rectifier)",
+             "=" * 104,
              f"{'dataset':<20}{'dim':>5}{'T/C':>7}{'SPD%':>7}{'log10cond':>11}"
-             f"{'mean_eig':>12}{'max_eig':>12}{'rec_eps':>11}",
-             "-" * 92]
+             f"{'mean_eig':>12}{'max_eig':>12}{'eps_1':>11}{'eps_2':>11}{'%clamp1':>9}",
+             "-" * 104]
     for r in results:
-        raw = r["raw_spectrum"]
+        raw = r["raw_spectrum"]; b = r.get("block2") or {}
+        e2 = f"{b['recommended_epsilon2']:g}" if b else "-"
+        c1 = f"{100*b['frac_clamped_by_epsilon1']:.1f}" if b else "-"
         lines.append(
             f"{r['dataset']:<20}{r['n_channels']:>5}{r['tc_ratio']:>7.1f}"
             f"{raw['spd_percentage']:>7.1f}{raw['log10_cond_mean']:>11.1f}"
             f"{raw['eig_mean']:>12.2e}{raw['max_eig_mean']:>12.2e}"
-            f"{r['recommended_epsilon']:>11g}")
-    lines += ["=" * 92,
-              "Apply: pass the chosen epsilon(s) to spdnet_hparam_sweep.py via --epsilons.",
-              "Epsilon is set so ReEig rectifies the bottom ~P% of the spectrum (the frame the",
-              "model feeds ReEig). With trace-normalization epsilon is transferable across",
-              "datasets (the scale is fixed at trace = 1).",
-              "Use the clamp table in covariance_analysis.json to pick a softer/harder floor."]
+            f"{r['recommended_epsilon']:>11g}{e2:>11}{c1:>9}")
+    lines += ["=" * 104,
+              "Apply: --epsilons eps_1[,eps_2] together with --hidden-dims.",
+              "epsilon_2 MUST strictly exceed epsilon_1: with semi-orthogonal BiMap",
+              "weights the spectrum after a block is contained in the spectrum before it",
+              "(Poincare separation), so a non-increasing threshold leaves the second ReEig",
+              "acting as the identity and the two blocks collapse into one.",
+              "%clamp1 is what the FIRST ReEig actually clamps after the congruence: near",
+              "zero would mean the nonlinearity is inert and depth is moot."]
     report = "\n".join(lines)
     with open(os.path.join(output_dir, "covariance_analysis.txt"), "w") as f:
         f.write(report + "\n")
@@ -259,12 +350,12 @@ def write_outputs(results: List[Dict[str, Any]], output_dir: str, meta: Dict[str
 
 def main():
     p = argparse.ArgumentParser(
-        description="Covariance spectrum analysis -> epsilon calibration",
+        description="Covariance spectrum analysis -> ReEig epsilon calibration",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter)
     p.add_argument("--datasets", type=str, nargs="+", default=sorted(DATASET_CONFIGS),
                    choices=sorted(DATASET_CONFIGS), help="Datasets to analyze.")
     p.add_argument("--max-subjects", type=int, default=5,
-                   help="Cap subjects per dataset (None-like large value to use all).")
+                   help="Cap subjects per dataset.")
     p.add_argument("--max-samples", type=int, default=2000,
                    help="Cap covariance matrices analyzed per dataset (random subsample).")
     p.add_argument("--task", type=str, default="all_classes",
@@ -275,18 +366,22 @@ def main():
                    help="Diagonal floor added before analysis (training default is 0.0).")
     p.add_argument("--resample", type=float, default=128.0,
                    help="Target sampling rate (Hz) to analyze at; 0 keeps native. Never "
-                        "upsamples. Default 128 matches the training default so the spectrum "
-                        "(and epsilon) reflect what the model will actually see.")
+                        "upsamples. Default 128 matches the training default.")
     tn = p.add_mutually_exclusive_group()
     tn.add_argument("--trace-normalize", dest="trace_normalize", action="store_true",
-                    help="Calibrate on the trace-normalized spectrum (matches SPDNet "
-                         "trace_normalize=True; epsilon transferable across datasets).")
+                    help="Calibrate on the trace-normalized spectrum (matches SPDNet).")
     tn.add_argument("--no-trace-normalize", dest="trace_normalize", action="store_false",
                     help="Calibrate on the raw (un-normalized) spectrum instead.")
     p.set_defaults(trace_normalize=True)
     p.add_argument("--epsilon-clamp-percentile", type=float, default=15.0,
                    help="Target ReEig clamp fraction: epsilon = this percentile of the "
-                        "calibration spectrum (rectifies the bottom ~P%%). Try 10-25.")
+                        "calibration spectrum. Try 10-25.")
+    p.add_argument("--hidden-dim-block1", type=int, default=None,
+                   help="If set, also calibrate the SECOND ReEig: simulate BiMap "
+                        "(d -> this) with a random Stiefel W followed by ReEig at the "
+                        "recommended epsilon_1, and report epsilon_2. Required for a "
+                        "two-block SPDNet, where epsilon_2 must strictly exceed "
+                        "epsilon_1 or the second ReEig is the identity.")
     p.add_argument("--epsilon-candidates", type=float, nargs="+",
                    default=[1e-1, 1e-2, 1e-3, 1e-4, 1e-5, 1e-6],
                    help="Round epsilons to tabulate clamp fractions for.")
@@ -295,7 +390,9 @@ def main():
 
     print(f"Analyzing {len(args.datasets)} dataset(s): {args.datasets}  "
           f"(frame: {'trace-normalized' if args.trace_normalize else 'raw'}, "
-          f"epsilon clamp ~{args.epsilon_clamp_percentile:g}%)")
+          f"epsilon clamp ~{args.epsilon_clamp_percentile:g}%"
+          + (f", block-1 hidden dim {args.hidden_dim_block1}"
+             if args.hidden_dim_block1 else "") + ")")
     results = [r for r in (analyze_one(d, args) for d in args.datasets) if r is not None]
     if not results:
         print("No datasets analyzed successfully.")
@@ -304,6 +401,7 @@ def main():
             "regularization": args.regularization, "resample": args.resample,
             "max_subjects": args.max_subjects, "max_samples": args.max_samples,
             "trace_normalize": args.trace_normalize,
+            "hidden_dim_block1": args.hidden_dim_block1,
             "epsilon_clamp_percentile": args.epsilon_clamp_percentile}
     write_outputs(results, args.output_dir, meta)
 

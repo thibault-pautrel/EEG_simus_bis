@@ -204,18 +204,49 @@ class FLConfig(ExperimentConfig):
     local_fc_mode: str = "trained"
 
     # Post-training personalisation of the local head (local_fc_mode='frozen_init').
-    # With the trunk frozen the fit is convex, so the TRAINING loss has one optimum and
-    # running longer always reaches it -- but the test risk does not follow: the epoch
-    # count is itself a regulariser, and fitting to convergence over-fits the few hundred
-    # trials a client holds.  So the number of epochs is SELECTED, jointly with the weight
-    # decay, on the client's own VALIDATION split, and the head is restored to the best
-    # epoch (post-processing; selecting on test would not be).  `tol` is the minimum
-    # validation improvement that counts and `patience` the stale epochs that end a fit.
-    # Set max_epochs to 0 to disable the fit entirely.
-    local_fc_finetune_max_epochs: int = 500
-    local_fc_finetune_tol: float = 0.0
-    local_fc_finetune_patience: int = 20
-    local_fc_weight_decays: str = "0,1e-4,1e-3,1e-2,1e-1"
+    # The epoch count is a REGULARISER, so it is selected like one -- but from a short
+    # grid, not from every epoch.  Scoring every epoch on a forty-trial validation split
+    # returned pinned heads (418 of 4760 fits picked epoch 0); a single fixed budget
+    # cannot be neutral either, since 200 epochs over-fit a weak trunk (EEGNet under DP)
+    # and do not over-fit a strong one (SPDNet), which biases the comparison by up to 5
+    # points.  A four-value grid crossed with three weight decays gives twelve candidates
+    # per client -- the same order as the three of a weight-decay-only search.
+    # The grid costs nothing extra: the head is trained ONCE to max(grid) and snapshotted
+    # on the way, so the candidates are states already visited.
+    #   'fixed'          nothing selected: first weight decay, last epoch.
+    #   'wd_only'        weight decay selected, epochs pinned to the last of the grid.
+    #   'wd_and_epochs'  both selected per client, on validation LOSS.
+    # Set the grid to 0 to disable the fit entirely.
+    # Freeze the feature extractor at its (data-independent) initialisation and train
+    # ONLY the classifier head.  Turns any arm into its random-feature counterpart, which
+    # is the control that says how much the learned subspace is worth: for an SPD network
+    # the BiMap is a dimension reduction, and a random one may already be enough.
+    # Everything except the head parameters is pinned, on both the private and the
+    # non-private path.
+    fl_freeze_trunk: bool = False
+
+    # SPDNet depth.  Empty strings keep the historical single-block model, whose state
+    # dict is unchanged, so old checkpoints still load.  Given as comma-separated lists,
+    # e.g. "16,8" and "1e-4,1e-2".  The ReEig thresholds MUST strictly increase: with
+    # semi-orthogonal BiMap weights the spectrum after a block is contained in the
+    # spectrum before it (Poincare separation), so a threshold that does not exceed the
+    # previous one leaves that ReEig acting as the identity and the stack collapses to a
+    # single block -- depth then buys nothing (Oswald & Massart, arXiv:2606.02490).
+    spdnet_hidden_dims: str = ""
+    spdnet_epsilons: str = ""
+    spdnet_track_clipping: bool = False
+    # Accept a NON-increasing ReEig schedule.  Only for the collapse control: two blocks
+    # at equal thresholds are provably equivalent to one, and running that arm shows the
+    # collapse empirically instead of only citing it.  Never for a headline result.
+    spdnet_allow_flat_epsilons: bool = False
+
+    local_fc_epoch_grid: str = "25,50,100,200"
+    local_fc_selection: str = "wd_and_epochs"
+    # Three values, not five: every (weight decay, epoch) pair is a candidate scored on a
+    # validation split of a few dozen trials, so the number of candidates is itself a
+    # source of selection over-fitting.  The epoch count already regularises; the grid
+    # only has to span the range.
+    local_fc_weight_decays: str = "0,1e-3,1e-1"
 
     # ==================== Validation ====================
     def __post_init__(self):
@@ -294,13 +325,28 @@ class FLConfig(ExperimentConfig):
                 "local_fc_mode='dp_trained' requires fl_local_fc: it is what makes the "
                 "head local (kept out of the aggregation) while leaving it inside the DP "
                 "scope. Without fl_local_fc the head is federated anyway.")
-        if self.local_fc_finetune_max_epochs < 0:
-            raise ValueError("local_fc_finetune_max_epochs must be >= 0")
-        if self.local_fc_finetune_tol < 0:
-            raise ValueError("local_fc_finetune_tol must be >= 0 (it is the minimum "
-                             "validation-accuracy improvement that counts)")
-        if self.local_fc_finetune_patience < 1:
-            raise ValueError("local_fc_finetune_patience must be >= 1")
+        try:
+            _eg = [int(float(v)) for v in
+                   str(self.local_fc_epoch_grid).replace(";", ",").split(",") if v.strip()]
+        except ValueError:
+            raise ValueError("local_fc_epoch_grid must be a comma-separated list of "
+                             f"integers, got {self.local_fc_epoch_grid!r}")
+        if any(e < 0 for e in _eg):
+            raise ValueError("local_fc_epoch_grid must be non-negative")
+        if self.model_type.lower() == 'spdnet' and str(self.spdnet_hidden_dims).strip():
+            from models.spdnet import (parse_float_list, parse_int_list,
+                                       validate_epsilons)
+            _dims = parse_int_list(self.spdnet_hidden_dims, [])
+            _eps = parse_float_list(self.spdnet_epsilons, [])
+            if len(_eps) != len(_dims):
+                raise ValueError(
+                    f"spdnet_epsilons has {len(_eps)} entries for {len(_dims)} blocks: "
+                    "give one strictly increasing ReEig threshold per block.")
+            validate_epsilons(_eps, strict=not self.spdnet_allow_flat_epsilons)
+
+        if self.local_fc_selection not in ('fixed', 'wd_only', 'wd_and_epochs'):
+            raise ValueError("local_fc_selection must be 'fixed', 'wd_only' or "
+                             "'wd_and_epochs'")
         try:
             _wds = [float(v) for v in
                     str(self.local_fc_weight_decays).replace(";", ",").split(",")

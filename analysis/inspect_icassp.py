@@ -107,7 +107,8 @@ def main() -> None:
                 problems[key].append("head fit hit the epoch cap")
             for f in pm.get("personalized_fits", []):
                 if f.get("n_params"):
-                    caps.append(f["epochs"])
+                    # 'epoch' since the selected-epoch rewrite; 'epochs' in older files.
+                    caps.append(f.get("epoch", f.get("epochs")))
                     wds[f["weight_decay"]] += 1
 
         # The mechanism must match ACROSS HEAD SCOPES at a fixed (ds, arm, eps, SEED).

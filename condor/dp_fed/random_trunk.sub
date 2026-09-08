@@ -1,0 +1,47 @@
+# file: condor/dp_fed/random_trunk.sub
+#
+# RANDOM-TRUNK CONTROL -- one condor job per run, 90 in total, each a SINGLE round.
+#
+# WHAT IT ANSWERS. In the local-FC arms SPDNet barely moves across the whole budget range
+# and EEGNet is non-monotone (better at eps=1 than at eps=5). Both are explained if, at
+# tight budgets, the trunk stops learning and the linear probe is fitting a random
+# projection: random features classify reasonably well and cannot be degraded further by
+# noise. That would make the flatness a FLOOR rather than a privacy result.
+#
+# This control measures that floor directly: one round with an overwhelming sigma, so the
+# trunk stays at its initialisation, then the usual probe on top. Compare:
+#     randomtrunk vs eps1.0      is the tightest budget already at the floor?
+#     randomtrunk vs epsinf_dp0  what does federated training actually add?
+#
+# These runs are NOT private and claim no epsilon -- the tag 'randomtrunk' marks them as a
+# diagnostic. They must never enter a privacy-utility curve.
+#
+# TWO-STEP SUBMIT:
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed
+#     bash random_trunk.sh --list > combos_randomtrunk.txt      # 90 lines
+#     condor_submit random_trunk.sub
+#
+# SPDNet alone already answers the question (30 runs), if the pool is busy:
+#     ARMS="spdnet" bash random_trunk.sh --list > combos_randomtrunk.txt
+#
+# CHECK ONE RUN FIRST -- it is a single round, so it takes minutes:
+#     bash random_trunk.sh BNCI2014_001 spdnet 7
+#     python3 -c "
+#     import json; r=json.load(open('.../randomtrunk/projavg/seed7/fl_results.json'))
+#     print(r['personalized_metrics']['personalized_test_acc'])"
+universe              = vanilla
+executable            = /bin/bash
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/random_trunk.sh $(D) $(ARM) $(S)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+# One round plus a head probe: minutes per job. The dataset load through MOABB dominates.
+#+MaxRuntime           = 3600
+#environment = "FORCE=1"
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/rndtrunk_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/rndtrunk_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/rndtrunk_$(Cluster).log
+queue D, ARM, S from combos_randomtrunk.txt

@@ -304,411 +304,2442 @@
     "accounting": "record-level f-DP, substitution adjacency; per-step subsampled Gaussian C_q(G_mu0) with q = B/m_star and mu0 = 2C/(B*sigma), composed over n_steps = T * local_epochs * ceil(m_max/B) by a dominating PLD (FFT); certified upper bound. Where the model has BatchNorm, its running statistics are recomputed each round on a held-out split treated as PUBLIC and then frozen, and its affine is frozen at initialisation and never trained (see bn_source); the clip constant is either fixed a priori or measured on the same public split (see clip_source); the private phase otherwise touches only training records. Client participation is observable, so no client-subsampling amplification is claimed."
   },
   "personalized_metrics": {
-    "personalized_val_loss": 0.7020508905327365,
-    "personalized_val_acc": 0.629277566539924,
-    "personalized_val_f1": 0.6292655069090278,
-    "personalized_test_loss": 0.7059164274252564,
-    "personalized_test_acc": 0.5893536121673004,
-    "personalized_test_f1": 0.5890340928272755,
+    "personalized_val_loss": 4.082689482222945,
+    "personalized_val_acc": 0.6349809885931559,
+    "personalized_val_f1": 0.6342194856935892,
+    "personalized_test_loss": 5.0452331992022765,
+    "personalized_test_acc": 0.5361216730038023,
+    "personalized_test_f1": 0.5353573709929412,
     "personalized_lr": 0.003,
+    "personalized_epoch_grid": [
+      25,
+      50,
+      100,
+      200
+    ],
     "personalized_weight_decay_grid": [
       0.0,
-      0.0001,
       0.001,
-      0.01,
       0.1
     ],
-    "personalized_max_epochs": 200,
-    "personalized_tol": 0.0001,
+    "personalized_selection": "wd_and_epochs",
     "personalized_fits": [
       {
         "n_params": 2,
         "weight_decay": 0.0,
-        "epochs": 128,
-        "train_loss": 0.546029067882771,
-        "val_acc": 0.5757575757575758,
-        "converged": true,
+        "epochs": 25,
+        "val_loss": 4.113850116729736,
+        "val_acc": 0.6363636363636364,
+        "selection": "wd_and_epochs",
         "grid": [
           0.0,
-          0.0001,
           0.001,
-          0.01,
           0.1
+        ],
+        "epoch_grid": [
+          25,
+          50,
+          100,
+          200
+        ],
+        "trace": [
+          {
+            "weight_decay": 0.1,
+            "epochs": 25,
+            "val_loss": 10.269652366638184,
+            "val_acc": 0.45454545454545453
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 50,
+            "val_loss": 10.817667961120605,
+            "val_acc": 0.3939393939393939
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 100,
+            "val_loss": 8.008142471313477,
+            "val_acc": 0.3939393939393939
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 200,
+            "val_loss": 4.258362770080566,
+            "val_acc": 0.5151515151515151
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 25,
+            "val_loss": 4.016904354095459,
+            "val_acc": 0.5151515151515151
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 50,
+            "val_loss": 9.469428062438965,
+            "val_acc": 0.3939393939393939
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 100,
+            "val_loss": 5.861115455627441,
+            "val_acc": 0.6363636363636364
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 200,
+            "val_loss": 5.678867340087891,
+            "val_acc": 0.6060606060606061
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 25,
+            "val_loss": 4.113850116729736,
+            "val_acc": 0.6363636363636364
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 50,
+            "val_loss": 8.885078430175781,
+            "val_acc": 0.6060606060606061
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 100,
+            "val_loss": 12.257283210754395,
+            "val_acc": 0.42424242424242425
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 200,
+            "val_loss": 5.070429801940918,
+            "val_acc": 0.5151515151515151
+          }
         ]
       },
       {
         "n_params": 2,
-        "weight_decay": 0.01,
-        "epochs": 23,
-        "train_loss": 0.4855001909537527,
-        "val_acc": 0.7959183673469388,
-        "converged": true,
+        "weight_decay": 0.1,
+        "epochs": 100,
+        "val_loss": 2.650419235229492,
+        "val_acc": 0.7755102040816326,
+        "selection": "wd_and_epochs",
         "grid": [
           0.0,
-          0.0001,
           0.001,
-          0.01,
           0.1
+        ],
+        "epoch_grid": [
+          25,
+          50,
+          100,
+          200
+        ],
+        "trace": [
+          {
+            "weight_decay": 0.1,
+            "epochs": 25,
+            "val_loss": 4.475229740142822,
+            "val_acc": 0.673469387755102
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 50,
+            "val_loss": 4.329833984375,
+            "val_acc": 0.6938775510204082
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 100,
+            "val_loss": 2.650419235229492,
+            "val_acc": 0.7755102040816326
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 200,
+            "val_loss": 4.913372993469238,
+            "val_acc": 0.7142857142857143
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 25,
+            "val_loss": 5.985617637634277,
+            "val_acc": 0.5918367346938775
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 50,
+            "val_loss": 8.611604690551758,
+            "val_acc": 0.6326530612244898
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 100,
+            "val_loss": 3.4927120208740234,
+            "val_acc": 0.7142857142857143
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 200,
+            "val_loss": 7.867344856262207,
+            "val_acc": 0.6530612244897959
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 25,
+            "val_loss": 3.8755393028259277,
+            "val_acc": 0.6122448979591837
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 50,
+            "val_loss": 7.065686225891113,
+            "val_acc": 0.5918367346938775
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 100,
+            "val_loss": 3.5061562061309814,
+            "val_acc": 0.673469387755102
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 200,
+            "val_loss": 4.607721328735352,
+            "val_acc": 0.7142857142857143
+          }
         ]
       },
       {
         "n_params": 2,
         "weight_decay": 0.001,
-        "epochs": 31,
-        "train_loss": 0.5862780728307712,
-        "val_acc": 0.6585365853658537,
-        "converged": true,
+        "epochs": 100,
+        "val_loss": 3.1822662353515625,
+        "val_acc": 0.7317073170731707,
+        "selection": "wd_and_epochs",
         "grid": [
           0.0,
-          0.0001,
           0.001,
-          0.01,
           0.1
+        ],
+        "epoch_grid": [
+          25,
+          50,
+          100,
+          200
+        ],
+        "trace": [
+          {
+            "weight_decay": 0.1,
+            "epochs": 25,
+            "val_loss": 10.030502319335938,
+            "val_acc": 0.3902439024390244
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 50,
+            "val_loss": 4.671050071716309,
+            "val_acc": 0.4634146341463415
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 100,
+            "val_loss": 2.82759952545166,
+            "val_acc": 0.4634146341463415
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 200,
+            "val_loss": 6.674500465393066,
+            "val_acc": 0.5609756097560976
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 25,
+            "val_loss": 3.840635061264038,
+            "val_acc": 0.6341463414634146
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 50,
+            "val_loss": 5.065086364746094,
+            "val_acc": 0.6341463414634146
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 100,
+            "val_loss": 3.1822662353515625,
+            "val_acc": 0.7317073170731707
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 200,
+            "val_loss": 3.9164421558380127,
+            "val_acc": 0.4878048780487805
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 25,
+            "val_loss": 14.147562026977539,
+            "val_acc": 0.5121951219512195
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 50,
+            "val_loss": 2.666818380355835,
+            "val_acc": 0.7073170731707317
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 100,
+            "val_loss": 5.327922821044922,
+            "val_acc": 0.7073170731707317
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 200,
+            "val_loss": 3.430717945098877,
+            "val_acc": 0.5853658536585366
+          }
         ]
       },
       {
         "n_params": 2,
-        "weight_decay": 0.0001,
-        "epochs": 48,
-        "train_loss": 0.6446149543107275,
+        "weight_decay": 0.0,
+        "epochs": 100,
+        "val_loss": 3.7871742248535156,
         "val_acc": 0.675,
-        "converged": true,
+        "selection": "wd_and_epochs",
         "grid": [
           0.0,
-          0.0001,
           0.001,
-          0.01,
           0.1
+        ],
+        "epoch_grid": [
+          25,
+          50,
+          100,
+          200
+        ],
+        "trace": [
+          {
+            "weight_decay": 0.1,
+            "epochs": 25,
+            "val_loss": 4.483453750610352,
+            "val_acc": 0.55
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 50,
+            "val_loss": 5.311043739318848,
+            "val_acc": 0.425
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 100,
+            "val_loss": 10.127431869506836,
+            "val_acc": 0.525
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 200,
+            "val_loss": 3.6610608100891113,
+            "val_acc": 0.575
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 25,
+            "val_loss": 3.4558911323547363,
+            "val_acc": 0.45
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 50,
+            "val_loss": 2.5921709537506104,
+            "val_acc": 0.475
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 100,
+            "val_loss": 2.6839346885681152,
+            "val_acc": 0.45
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 200,
+            "val_loss": 10.391424179077148,
+            "val_acc": 0.525
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 25,
+            "val_loss": 2.453394889831543,
+            "val_acc": 0.5
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 50,
+            "val_loss": 2.490551710128784,
+            "val_acc": 0.55
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 100,
+            "val_loss": 3.7871742248535156,
+            "val_acc": 0.675
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 200,
+            "val_loss": 3.133763551712036,
+            "val_acc": 0.625
+          }
         ]
       },
       {
         "n_params": 2,
-        "weight_decay": 0.1,
-        "epochs": 20,
-        "train_loss": 0.6282684685206343,
-        "val_acc": 0.58,
-        "converged": true,
+        "weight_decay": 0.001,
+        "epochs": 50,
+        "val_loss": 6.848869800567627,
+        "val_acc": 0.52,
+        "selection": "wd_and_epochs",
         "grid": [
           0.0,
-          0.0001,
           0.001,
-          0.01,
           0.1
+        ],
+        "epoch_grid": [
+          25,
+          50,
+          100,
+          200
+        ],
+        "trace": [
+          {
+            "weight_decay": 0.1,
+            "epochs": 25,
+            "val_loss": 6.389188289642334,
+            "val_acc": 0.44
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 50,
+            "val_loss": 5.451234340667725,
+            "val_acc": 0.5
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 100,
+            "val_loss": 5.959033966064453,
+            "val_acc": 0.44
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 200,
+            "val_loss": 5.5237321853637695,
+            "val_acc": 0.5
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 25,
+            "val_loss": 9.447608947753906,
+            "val_acc": 0.46
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 50,
+            "val_loss": 6.848869800567627,
+            "val_acc": 0.52
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 100,
+            "val_loss": 6.929631233215332,
+            "val_acc": 0.44
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 200,
+            "val_loss": 5.4471755027771,
+            "val_acc": 0.5
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 25,
+            "val_loss": 7.31216287612915,
+            "val_acc": 0.5
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 50,
+            "val_loss": 4.415400981903076,
+            "val_acc": 0.48
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 100,
+            "val_loss": 5.0612406730651855,
+            "val_acc": 0.44
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 200,
+            "val_loss": 4.8950066566467285,
+            "val_acc": 0.5
+          }
         ]
       },
       {
         "n_params": 2,
-        "weight_decay": 0.0001,
-        "epochs": 48,
-        "train_loss": 0.6096203909545649,
+        "weight_decay": 0.001,
+        "epochs": 200,
+        "val_loss": 3.488882541656494,
         "val_acc": 0.55,
-        "converged": true,
+        "selection": "wd_and_epochs",
         "grid": [
           0.0,
-          0.0001,
           0.001,
-          0.01,
           0.1
+        ],
+        "epoch_grid": [
+          25,
+          50,
+          100,
+          200
+        ],
+        "trace": [
+          {
+            "weight_decay": 0.1,
+            "epochs": 25,
+            "val_loss": 10.273445129394531,
+            "val_acc": 0.55
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 50,
+            "val_loss": 3.4322509765625,
+            "val_acc": 0.45
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 100,
+            "val_loss": 9.297318458557129,
+            "val_acc": 0.4
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 200,
+            "val_loss": 4.252846717834473,
+            "val_acc": 0.525
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 25,
+            "val_loss": 5.818598747253418,
+            "val_acc": 0.45
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 50,
+            "val_loss": 5.788486480712891,
+            "val_acc": 0.55
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 100,
+            "val_loss": 4.433597564697266,
+            "val_acc": 0.5
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 200,
+            "val_loss": 3.488882541656494,
+            "val_acc": 0.55
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 25,
+            "val_loss": 3.399383544921875,
+            "val_acc": 0.45
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 50,
+            "val_loss": 6.4886322021484375,
+            "val_acc": 0.525
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 100,
+            "val_loss": 9.184091567993164,
+            "val_acc": 0.55
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 200,
+            "val_loss": 4.011172294616699,
+            "val_acc": 0.55
+          }
         ]
       },
       {
         "n_params": 2,
         "weight_decay": 0.0,
-        "epochs": 92,
-        "train_loss": 0.36650593408516474,
-        "val_acc": 0.75,
-        "converged": true,
-        "grid": [
-          0.0,
-          0.0001,
-          0.001,
-          0.01,
-          0.1
-        ]
-      },
-      {
-        "n_params": 2,
-        "weight_decay": 0.01,
-        "epochs": 29,
-        "train_loss": 0.6420426084284196,
-        "val_acc": 0.5319148936170213,
-        "converged": true,
-        "grid": [
-          0.0,
-          0.0001,
-          0.001,
-          0.01,
-          0.1
-        ]
-      },
-      {
-        "n_params": 2,
-        "weight_decay": 0.0,
-        "epochs": 26,
-        "train_loss": 0.6341575172144113,
-        "val_acc": 0.5869565217391305,
-        "converged": true,
-        "grid": [
-          0.0,
-          0.0001,
-          0.001,
-          0.01,
-          0.1
-        ]
-      },
-      {
-        "n_params": 2,
-        "weight_decay": 0.0001,
-        "epochs": 56,
-        "train_loss": 0.5889539788869094,
-        "val_acc": 0.5714285714285714,
-        "converged": true,
-        "grid": [
-          0.0,
-          0.0001,
-          0.001,
-          0.01,
-          0.1
-        ]
-      },
-      {
-        "n_params": 2,
-        "weight_decay": 0.0001,
-        "epochs": 30,
-        "train_loss": 0.6221632468895834,
-        "val_acc": 0.631578947368421,
-        "converged": true,
-        "grid": [
-          0.0,
-          0.0001,
-          0.001,
-          0.01,
-          0.1
-        ]
-      },
-      {
-        "n_params": 2,
-        "weight_decay": 0.1,
-        "epochs": 118,
-        "train_loss": 0.6293541981069833,
-        "val_acc": 0.6976744186046512,
-        "converged": true,
-        "grid": [
-          0.0,
-          0.0001,
-          0.001,
-          0.01,
-          0.1
-        ]
-      },
-      {
-        "n_params": 2,
-        "weight_decay": 0.0001,
-        "epochs": 32,
-        "train_loss": 0.5552861787177421,
-        "val_acc": 0.55,
-        "converged": true,
-        "grid": [
-          0.0,
-          0.0001,
-          0.001,
-          0.01,
-          0.1
-        ]
-      },
-      {
-        "n_params": 2,
-        "weight_decay": 0.0001,
-        "epochs": 6,
-        "train_loss": 0.6872992134811886,
-        "val_acc": 0.5813953488372093,
-        "converged": true,
-        "grid": [
-          0.0,
-          0.0001,
-          0.001,
-          0.01,
-          0.1
-        ]
-      },
-      {
-        "n_params": 2,
-        "weight_decay": 0.0001,
-        "epochs": 80,
-        "train_loss": 0.5853518837788066,
-        "val_acc": 0.6111111111111112,
-        "converged": true,
-        "grid": [
-          0.0,
-          0.0001,
-          0.001,
-          0.01,
-          0.1
-        ]
-      },
-      {
-        "n_params": 2,
-        "weight_decay": 0.0001,
-        "epochs": 150,
-        "train_loss": 0.5582039272746356,
+        "epochs": 25,
+        "val_loss": 3.2897651195526123,
         "val_acc": 0.6666666666666666,
-        "converged": true,
+        "selection": "wd_and_epochs",
         "grid": [
           0.0,
-          0.0001,
           0.001,
-          0.01,
           0.1
+        ],
+        "epoch_grid": [
+          25,
+          50,
+          100,
+          200
+        ],
+        "trace": [
+          {
+            "weight_decay": 0.1,
+            "epochs": 25,
+            "val_loss": 3.148730516433716,
+            "val_acc": 0.6041666666666666
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 50,
+            "val_loss": 6.390648365020752,
+            "val_acc": 0.6041666666666666
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 100,
+            "val_loss": 4.5608906745910645,
+            "val_acc": 0.6041666666666666
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 200,
+            "val_loss": 5.200008869171143,
+            "val_acc": 0.625
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 25,
+            "val_loss": 4.5456366539001465,
+            "val_acc": 0.6041666666666666
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 50,
+            "val_loss": 8.863205909729004,
+            "val_acc": 0.6041666666666666
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 100,
+            "val_loss": 3.8467636108398438,
+            "val_acc": 0.625
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 200,
+            "val_loss": 6.76072883605957,
+            "val_acc": 0.6458333333333334
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 25,
+            "val_loss": 3.2897651195526123,
+            "val_acc": 0.6666666666666666
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 50,
+            "val_loss": 3.742048978805542,
+            "val_acc": 0.6041666666666666
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 100,
+            "val_loss": 5.796070575714111,
+            "val_acc": 0.625
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 200,
+            "val_loss": 10.276015281677246,
+            "val_acc": 0.625
+          }
         ]
       },
       {
         "n_params": 2,
         "weight_decay": 0.001,
-        "epochs": 72,
-        "train_loss": 0.543054223461986,
-        "val_acc": 0.6590909090909091,
-        "converged": true,
+        "epochs": 100,
+        "val_loss": 3.439992666244507,
+        "val_acc": 0.574468085106383,
+        "selection": "wd_and_epochs",
         "grid": [
           0.0,
-          0.0001,
           0.001,
-          0.01,
           0.1
-        ]
-      },
-      {
-        "n_params": 2,
-        "weight_decay": 0.01,
-        "epochs": 8,
-        "train_loss": 0.6246790834095167,
-        "val_acc": 0.5853658536585366,
-        "converged": true,
-        "grid": [
-          0.0,
-          0.0001,
-          0.001,
-          0.01,
-          0.1
-        ]
-      },
-      {
-        "n_params": 2,
-        "weight_decay": 0.01,
-        "epochs": 24,
-        "train_loss": 0.6618637474272339,
-        "val_acc": 0.5833333333333334,
-        "converged": true,
-        "grid": [
-          0.0,
-          0.0001,
-          0.001,
-          0.01,
-          0.1
+        ],
+        "epoch_grid": [
+          25,
+          50,
+          100,
+          200
+        ],
+        "trace": [
+          {
+            "weight_decay": 0.1,
+            "epochs": 25,
+            "val_loss": 5.229168891906738,
+            "val_acc": 0.44680851063829785
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 50,
+            "val_loss": 4.7326340675354,
+            "val_acc": 0.574468085106383
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 100,
+            "val_loss": 4.676682472229004,
+            "val_acc": 0.46808510638297873
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 200,
+            "val_loss": 8.36307144165039,
+            "val_acc": 0.48936170212765956
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 25,
+            "val_loss": 5.382859706878662,
+            "val_acc": 0.425531914893617
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 50,
+            "val_loss": 4.418084144592285,
+            "val_acc": 0.48936170212765956
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 100,
+            "val_loss": 3.439992666244507,
+            "val_acc": 0.574468085106383
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 200,
+            "val_loss": 3.9151339530944824,
+            "val_acc": 0.48936170212765956
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 25,
+            "val_loss": 4.714438438415527,
+            "val_acc": 0.44680851063829785
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 50,
+            "val_loss": 6.133728504180908,
+            "val_acc": 0.5106382978723404
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 100,
+            "val_loss": 15.864534378051758,
+            "val_acc": 0.48936170212765956
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 200,
+            "val_loss": 4.468051433563232,
+            "val_acc": 0.5106382978723404
+          }
         ]
       },
       {
         "n_params": 2,
         "weight_decay": 0.0,
-        "epochs": 55,
-        "train_loss": 0.5606972024990962,
-        "val_acc": 0.7142857142857143,
-        "converged": true,
+        "epochs": 25,
+        "val_loss": 4.597808837890625,
+        "val_acc": 0.6086956521739131,
+        "selection": "wd_and_epochs",
         "grid": [
           0.0,
-          0.0001,
           0.001,
-          0.01,
           0.1
-        ]
-      },
-      {
-        "n_params": 2,
-        "weight_decay": 0.0001,
-        "epochs": 88,
-        "train_loss": 0.5534362187951704,
-        "val_acc": 0.7352941176470589,
-        "converged": true,
-        "grid": [
-          0.0,
-          0.0001,
-          0.001,
-          0.01,
-          0.1
+        ],
+        "epoch_grid": [
+          25,
+          50,
+          100,
+          200
+        ],
+        "trace": [
+          {
+            "weight_decay": 0.1,
+            "epochs": 25,
+            "val_loss": 3.829591751098633,
+            "val_acc": 0.5
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 50,
+            "val_loss": 6.26179313659668,
+            "val_acc": 0.5652173913043478
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 100,
+            "val_loss": 5.148993015289307,
+            "val_acc": 0.5652173913043478
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 200,
+            "val_loss": 4.526272773742676,
+            "val_acc": 0.4782608695652174
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 25,
+            "val_loss": 7.310394287109375,
+            "val_acc": 0.5217391304347826
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 50,
+            "val_loss": 5.388340950012207,
+            "val_acc": 0.5
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 100,
+            "val_loss": 10.401347160339355,
+            "val_acc": 0.5434782608695652
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 200,
+            "val_loss": 3.843980312347412,
+            "val_acc": 0.5434782608695652
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 25,
+            "val_loss": 4.597808837890625,
+            "val_acc": 0.6086956521739131
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 50,
+            "val_loss": 4.665644645690918,
+            "val_acc": 0.5434782608695652
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 100,
+            "val_loss": 7.6056437492370605,
+            "val_acc": 0.45652173913043476
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 200,
+            "val_loss": 5.9943742752075195,
+            "val_acc": 0.5217391304347826
+          }
         ]
       },
       {
         "n_params": 2,
         "weight_decay": 0.001,
-        "epochs": 83,
-        "train_loss": 0.47169534171041255,
-        "val_acc": 0.6571428571428571,
-        "converged": true,
+        "epochs": 200,
+        "val_loss": 3.4089181423187256,
+        "val_acc": 0.6857142857142857,
+        "selection": "wd_and_epochs",
         "grid": [
           0.0,
-          0.0001,
           0.001,
-          0.01,
           0.1
+        ],
+        "epoch_grid": [
+          25,
+          50,
+          100,
+          200
+        ],
+        "trace": [
+          {
+            "weight_decay": 0.1,
+            "epochs": 25,
+            "val_loss": 2.373403787612915,
+            "val_acc": 0.6571428571428571
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 50,
+            "val_loss": 5.4725141525268555,
+            "val_acc": 0.45714285714285713
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 100,
+            "val_loss": 3.3608744144439697,
+            "val_acc": 0.5714285714285714
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 200,
+            "val_loss": 3.7272377014160156,
+            "val_acc": 0.6
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 25,
+            "val_loss": 5.276211738586426,
+            "val_acc": 0.5142857142857142
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 50,
+            "val_loss": 5.050107002258301,
+            "val_acc": 0.6
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 100,
+            "val_loss": 5.245565891265869,
+            "val_acc": 0.5142857142857142
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 200,
+            "val_loss": 3.4089181423187256,
+            "val_acc": 0.6857142857142857
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 25,
+            "val_loss": 6.43084716796875,
+            "val_acc": 0.5714285714285714
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 50,
+            "val_loss": 2.8319931030273438,
+            "val_acc": 0.6
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 100,
+            "val_loss": 2.941347122192383,
+            "val_acc": 0.4857142857142857
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 200,
+            "val_loss": 3.9820456504821777,
+            "val_acc": 0.6285714285714286
+          }
         ]
       },
       {
         "n_params": 2,
         "weight_decay": 0.0,
-        "epochs": 83,
-        "train_loss": 0.546224456291657,
-        "val_acc": 0.5641025641025641,
-        "converged": true,
+        "epochs": 100,
+        "val_loss": 4.734462738037109,
+        "val_acc": 0.6578947368421053,
+        "selection": "wd_and_epochs",
         "grid": [
           0.0,
-          0.0001,
           0.001,
-          0.01,
           0.1
+        ],
+        "epoch_grid": [
+          25,
+          50,
+          100,
+          200
+        ],
+        "trace": [
+          {
+            "weight_decay": 0.1,
+            "epochs": 25,
+            "val_loss": 9.434786796569824,
+            "val_acc": 0.47368421052631576
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 50,
+            "val_loss": 4.374669551849365,
+            "val_acc": 0.5263157894736842
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 100,
+            "val_loss": 4.346334934234619,
+            "val_acc": 0.5789473684210527
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 200,
+            "val_loss": 5.827098846435547,
+            "val_acc": 0.5789473684210527
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 25,
+            "val_loss": 5.671411514282227,
+            "val_acc": 0.5263157894736842
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 50,
+            "val_loss": 3.7074832916259766,
+            "val_acc": 0.5789473684210527
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 100,
+            "val_loss": 10.334802627563477,
+            "val_acc": 0.5263157894736842
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 200,
+            "val_loss": 6.6139397621154785,
+            "val_acc": 0.5526315789473685
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 25,
+            "val_loss": 4.266498565673828,
+            "val_acc": 0.5263157894736842
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 50,
+            "val_loss": 9.108685493469238,
+            "val_acc": 0.5526315789473685
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 100,
+            "val_loss": 4.734462738037109,
+            "val_acc": 0.6578947368421053
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 200,
+            "val_loss": 8.86373233795166,
+            "val_acc": 0.5263157894736842
+          }
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.1,
+        "epochs": 200,
+        "val_loss": 4.316291809082031,
+        "val_acc": 0.6976744186046512,
+        "selection": "wd_and_epochs",
+        "grid": [
+          0.0,
+          0.001,
+          0.1
+        ],
+        "epoch_grid": [
+          25,
+          50,
+          100,
+          200
+        ],
+        "trace": [
+          {
+            "weight_decay": 0.1,
+            "epochs": 25,
+            "val_loss": 4.145732402801514,
+            "val_acc": 0.6511627906976745
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 50,
+            "val_loss": 5.591574668884277,
+            "val_acc": 0.5813953488372093
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 100,
+            "val_loss": 3.086209774017334,
+            "val_acc": 0.6744186046511628
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 200,
+            "val_loss": 4.316291809082031,
+            "val_acc": 0.6976744186046512
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 25,
+            "val_loss": 6.584274768829346,
+            "val_acc": 0.6046511627906976
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 50,
+            "val_loss": 10.241589546203613,
+            "val_acc": 0.5348837209302325
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 100,
+            "val_loss": 3.3545382022857666,
+            "val_acc": 0.6511627906976745
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 200,
+            "val_loss": 5.1000776290893555,
+            "val_acc": 0.5348837209302325
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 25,
+            "val_loss": 23.889759063720703,
+            "val_acc": 0.4883720930232558
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 50,
+            "val_loss": 7.961781978607178,
+            "val_acc": 0.5581395348837209
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 100,
+            "val_loss": 3.8623316287994385,
+            "val_acc": 0.6511627906976745
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 200,
+            "val_loss": 13.895662307739258,
+            "val_acc": 0.5813953488372093
+          }
         ]
       },
       {
         "n_params": 2,
         "weight_decay": 0.0,
-        "epochs": 71,
-        "train_loss": 0.5158548929933774,
-        "val_acc": 0.5714285714285714,
-        "converged": true,
+        "epochs": 25,
+        "val_loss": 3.9100990295410156,
+        "val_acc": 0.625,
+        "selection": "wd_and_epochs",
         "grid": [
           0.0,
-          0.0001,
           0.001,
-          0.01,
           0.1
+        ],
+        "epoch_grid": [
+          25,
+          50,
+          100,
+          200
+        ],
+        "trace": [
+          {
+            "weight_decay": 0.1,
+            "epochs": 25,
+            "val_loss": 2.0475006103515625,
+            "val_acc": 0.575
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 50,
+            "val_loss": 3.7918617725372314,
+            "val_acc": 0.525
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 100,
+            "val_loss": 4.497365474700928,
+            "val_acc": 0.45
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 200,
+            "val_loss": 3.210200786590576,
+            "val_acc": 0.6
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 25,
+            "val_loss": 3.441899061203003,
+            "val_acc": 0.45
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 50,
+            "val_loss": 2.3070833683013916,
+            "val_acc": 0.575
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 100,
+            "val_loss": 6.307633876800537,
+            "val_acc": 0.45
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 200,
+            "val_loss": 4.245365619659424,
+            "val_acc": 0.375
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 25,
+            "val_loss": 3.9100990295410156,
+            "val_acc": 0.625
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 50,
+            "val_loss": 4.444745063781738,
+            "val_acc": 0.45
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 100,
+            "val_loss": 3.546919345855713,
+            "val_acc": 0.45
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 200,
+            "val_loss": 5.806485652923584,
+            "val_acc": 0.425
+          }
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.0,
+        "epochs": 25,
+        "val_loss": 3.2741763591766357,
+        "val_acc": 0.627906976744186,
+        "selection": "wd_and_epochs",
+        "grid": [
+          0.0,
+          0.001,
+          0.1
+        ],
+        "epoch_grid": [
+          25,
+          50,
+          100,
+          200
+        ],
+        "trace": [
+          {
+            "weight_decay": 0.1,
+            "epochs": 25,
+            "val_loss": 7.743172645568848,
+            "val_acc": 0.3488372093023256
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 50,
+            "val_loss": 6.500309944152832,
+            "val_acc": 0.3953488372093023
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 100,
+            "val_loss": 3.483041763305664,
+            "val_acc": 0.627906976744186
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 200,
+            "val_loss": 8.476887702941895,
+            "val_acc": 0.3953488372093023
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 25,
+            "val_loss": 5.655618190765381,
+            "val_acc": 0.5581395348837209
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 50,
+            "val_loss": 9.809341430664062,
+            "val_acc": 0.6046511627906976
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 100,
+            "val_loss": 4.330868244171143,
+            "val_acc": 0.5813953488372093
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 200,
+            "val_loss": 3.5288825035095215,
+            "val_acc": 0.6046511627906976
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 25,
+            "val_loss": 3.2741763591766357,
+            "val_acc": 0.627906976744186
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 50,
+            "val_loss": 3.9391427040100098,
+            "val_acc": 0.4883720930232558
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 100,
+            "val_loss": 8.174731254577637,
+            "val_acc": 0.3953488372093023
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 200,
+            "val_loss": 4.839961051940918,
+            "val_acc": 0.5116279069767442
+          }
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.1,
+        "epochs": 25,
+        "val_loss": 2.025080919265747,
+        "val_acc": 0.6666666666666666,
+        "selection": "wd_and_epochs",
+        "grid": [
+          0.0,
+          0.001,
+          0.1
+        ],
+        "epoch_grid": [
+          25,
+          50,
+          100,
+          200
+        ],
+        "trace": [
+          {
+            "weight_decay": 0.1,
+            "epochs": 25,
+            "val_loss": 2.025080919265747,
+            "val_acc": 0.6666666666666666
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 50,
+            "val_loss": 1.0007736682891846,
+            "val_acc": 0.5833333333333334
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 100,
+            "val_loss": 6.38270902633667,
+            "val_acc": 0.4444444444444444
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 200,
+            "val_loss": 4.328830718994141,
+            "val_acc": 0.5277777777777778
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 25,
+            "val_loss": 2.704982042312622,
+            "val_acc": 0.6388888888888888
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 50,
+            "val_loss": 1.4738714694976807,
+            "val_acc": 0.6388888888888888
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 100,
+            "val_loss": 3.0441737174987793,
+            "val_acc": 0.6666666666666666
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 200,
+            "val_loss": 4.679906845092773,
+            "val_acc": 0.6111111111111112
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 25,
+            "val_loss": 4.473923683166504,
+            "val_acc": 0.5833333333333334
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 50,
+            "val_loss": 2.690136671066284,
+            "val_acc": 0.6666666666666666
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 100,
+            "val_loss": 2.924729585647583,
+            "val_acc": 0.5
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 200,
+            "val_loss": 3.1103146076202393,
+            "val_acc": 0.5833333333333334
+          }
         ]
       },
       {
         "n_params": 2,
         "weight_decay": 0.001,
-        "epochs": 31,
-        "train_loss": 0.5808635531085553,
-        "val_acc": 0.6829268292682927,
-        "converged": true,
+        "epochs": 25,
+        "val_loss": 8.261772155761719,
+        "val_acc": 0.5757575757575758,
+        "selection": "wd_and_epochs",
         "grid": [
           0.0,
-          0.0001,
           0.001,
-          0.01,
           0.1
+        ],
+        "epoch_grid": [
+          25,
+          50,
+          100,
+          200
+        ],
+        "trace": [
+          {
+            "weight_decay": 0.1,
+            "epochs": 25,
+            "val_loss": 3.7367212772369385,
+            "val_acc": 0.45454545454545453
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 50,
+            "val_loss": 2.7672626972198486,
+            "val_acc": 0.36363636363636365
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 100,
+            "val_loss": 8.536378860473633,
+            "val_acc": 0.48484848484848486
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 200,
+            "val_loss": 4.617525577545166,
+            "val_acc": 0.5151515151515151
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 25,
+            "val_loss": 8.261772155761719,
+            "val_acc": 0.5757575757575758
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 50,
+            "val_loss": 3.2083284854888916,
+            "val_acc": 0.45454545454545453
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 100,
+            "val_loss": 8.116665840148926,
+            "val_acc": 0.5151515151515151
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 200,
+            "val_loss": 3.4928441047668457,
+            "val_acc": 0.5151515151515151
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 25,
+            "val_loss": 6.400698184967041,
+            "val_acc": 0.42424242424242425
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 50,
+            "val_loss": 2.2532436847686768,
+            "val_acc": 0.5151515151515151
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 100,
+            "val_loss": 10.254465103149414,
+            "val_acc": 0.42424242424242425
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 200,
+            "val_loss": 3.453925371170044,
+            "val_acc": 0.5151515151515151
+          }
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.1,
+        "epochs": 25,
+        "val_loss": 3.787261724472046,
+        "val_acc": 0.5,
+        "selection": "wd_and_epochs",
+        "grid": [
+          0.0,
+          0.001,
+          0.1
+        ],
+        "epoch_grid": [
+          25,
+          50,
+          100,
+          200
+        ],
+        "trace": [
+          {
+            "weight_decay": 0.1,
+            "epochs": 25,
+            "val_loss": 3.787261724472046,
+            "val_acc": 0.5
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 50,
+            "val_loss": 3.8506827354431152,
+            "val_acc": 0.45454545454545453
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 100,
+            "val_loss": 5.939387798309326,
+            "val_acc": 0.4318181818181818
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 200,
+            "val_loss": 5.832596302032471,
+            "val_acc": 0.5
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 25,
+            "val_loss": 8.52767562866211,
+            "val_acc": 0.4772727272727273
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 50,
+            "val_loss": 5.082010269165039,
+            "val_acc": 0.4318181818181818
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 100,
+            "val_loss": 6.091433525085449,
+            "val_acc": 0.36363636363636365
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 200,
+            "val_loss": 5.6923604011535645,
+            "val_acc": 0.45454545454545453
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 25,
+            "val_loss": 5.358955383300781,
+            "val_acc": 0.4772727272727273
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 50,
+            "val_loss": 4.693385601043701,
+            "val_acc": 0.4772727272727273
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 100,
+            "val_loss": 4.502222061157227,
+            "val_acc": 0.45454545454545453
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 200,
+            "val_loss": 6.439289569854736,
+            "val_acc": 0.4318181818181818
+          }
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.0,
+        "epochs": 25,
+        "val_loss": 2.1402270793914795,
+        "val_acc": 0.6585365853658537,
+        "selection": "wd_and_epochs",
+        "grid": [
+          0.0,
+          0.001,
+          0.1
+        ],
+        "epoch_grid": [
+          25,
+          50,
+          100,
+          200
+        ],
+        "trace": [
+          {
+            "weight_decay": 0.1,
+            "epochs": 25,
+            "val_loss": 17.57231903076172,
+            "val_acc": 0.4146341463414634
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 50,
+            "val_loss": 3.1706385612487793,
+            "val_acc": 0.5853658536585366
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 100,
+            "val_loss": 4.252964496612549,
+            "val_acc": 0.5853658536585366
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 200,
+            "val_loss": 12.200193405151367,
+            "val_acc": 0.43902439024390244
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 25,
+            "val_loss": 3.574856996536255,
+            "val_acc": 0.5609756097560976
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 50,
+            "val_loss": 3.2818119525909424,
+            "val_acc": 0.6341463414634146
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 100,
+            "val_loss": 4.006979465484619,
+            "val_acc": 0.5853658536585366
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 200,
+            "val_loss": 4.467624664306641,
+            "val_acc": 0.5609756097560976
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 25,
+            "val_loss": 2.1402270793914795,
+            "val_acc": 0.6585365853658537
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 50,
+            "val_loss": 11.68722152709961,
+            "val_acc": 0.3902439024390244
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 100,
+            "val_loss": 5.31235933303833,
+            "val_acc": 0.4878048780487805
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 200,
+            "val_loss": 4.8988237380981445,
+            "val_acc": 0.5609756097560976
+          }
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.1,
+        "epochs": 200,
+        "val_loss": 3.208475112915039,
+        "val_acc": 0.6666666666666666,
+        "selection": "wd_and_epochs",
+        "grid": [
+          0.0,
+          0.001,
+          0.1
+        ],
+        "epoch_grid": [
+          25,
+          50,
+          100,
+          200
+        ],
+        "trace": [
+          {
+            "weight_decay": 0.1,
+            "epochs": 25,
+            "val_loss": 3.9431092739105225,
+            "val_acc": 0.5
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 50,
+            "val_loss": 1.939894199371338,
+            "val_acc": 0.5833333333333334
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 100,
+            "val_loss": 3.714287281036377,
+            "val_acc": 0.6388888888888888
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 200,
+            "val_loss": 3.208475112915039,
+            "val_acc": 0.6666666666666666
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 25,
+            "val_loss": 5.89989709854126,
+            "val_acc": 0.5
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 50,
+            "val_loss": 6.040136814117432,
+            "val_acc": 0.5
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 100,
+            "val_loss": 2.7765262126922607,
+            "val_acc": 0.5
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 200,
+            "val_loss": 5.154327869415283,
+            "val_acc": 0.5555555555555556
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 25,
+            "val_loss": 6.952886581420898,
+            "val_acc": 0.5555555555555556
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 50,
+            "val_loss": 2.3151562213897705,
+            "val_acc": 0.5555555555555556
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 100,
+            "val_loss": 3.1631247997283936,
+            "val_acc": 0.5
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 200,
+            "val_loss": 2.18576717376709,
+            "val_acc": 0.5
+          }
         ]
       },
       {
         "n_params": 2,
         "weight_decay": 0.001,
-        "epochs": 19,
-        "train_loss": 0.6209959480096194,
-        "val_acc": 0.5833333333333334,
-        "converged": true,
+        "epochs": 25,
+        "val_loss": 4.14838171005249,
+        "val_acc": 0.6857142857142857,
+        "selection": "wd_and_epochs",
         "grid": [
           0.0,
-          0.0001,
           0.001,
-          0.01,
           0.1
+        ],
+        "epoch_grid": [
+          25,
+          50,
+          100,
+          200
+        ],
+        "trace": [
+          {
+            "weight_decay": 0.1,
+            "epochs": 25,
+            "val_loss": 4.610866546630859,
+            "val_acc": 0.5428571428571428
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 50,
+            "val_loss": 3.2414984703063965,
+            "val_acc": 0.6
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 100,
+            "val_loss": 11.945718765258789,
+            "val_acc": 0.4857142857142857
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 200,
+            "val_loss": 6.408055782318115,
+            "val_acc": 0.6857142857142857
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 25,
+            "val_loss": 4.14838171005249,
+            "val_acc": 0.6857142857142857
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 50,
+            "val_loss": 4.685464859008789,
+            "val_acc": 0.5428571428571428
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 100,
+            "val_loss": 6.69844913482666,
+            "val_acc": 0.6
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 200,
+            "val_loss": 3.247981071472168,
+            "val_acc": 0.6571428571428571
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 25,
+            "val_loss": 5.235141754150391,
+            "val_acc": 0.5714285714285714
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 50,
+            "val_loss": 3.9994044303894043,
+            "val_acc": 0.5428571428571428
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 100,
+            "val_loss": 9.980668067932129,
+            "val_acc": 0.5428571428571428
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 200,
+            "val_loss": 4.192101001739502,
+            "val_acc": 0.6285714285714286
+          }
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.0,
+        "epochs": 50,
+        "val_loss": 2.8523333072662354,
+        "val_acc": 0.7058823529411765,
+        "selection": "wd_and_epochs",
+        "grid": [
+          0.0,
+          0.001,
+          0.1
+        ],
+        "epoch_grid": [
+          25,
+          50,
+          100,
+          200
+        ],
+        "trace": [
+          {
+            "weight_decay": 0.1,
+            "epochs": 25,
+            "val_loss": 3.1080667972564697,
+            "val_acc": 0.6764705882352942
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 50,
+            "val_loss": 6.32147216796875,
+            "val_acc": 0.6470588235294118
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 100,
+            "val_loss": 5.370500564575195,
+            "val_acc": 0.5588235294117647
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 200,
+            "val_loss": 9.686767578125,
+            "val_acc": 0.5588235294117647
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 25,
+            "val_loss": 2.942808151245117,
+            "val_acc": 0.6470588235294118
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 50,
+            "val_loss": 3.815150022506714,
+            "val_acc": 0.6470588235294118
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 100,
+            "val_loss": 2.581428289413452,
+            "val_acc": 0.5882352941176471
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 200,
+            "val_loss": 9.087754249572754,
+            "val_acc": 0.47058823529411764
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 25,
+            "val_loss": 3.875591516494751,
+            "val_acc": 0.5588235294117647
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 50,
+            "val_loss": 2.8523333072662354,
+            "val_acc": 0.7058823529411765
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 100,
+            "val_loss": 3.6633381843566895,
+            "val_acc": 0.6470588235294118
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 200,
+            "val_loss": 8.635390281677246,
+            "val_acc": 0.5882352941176471
+          }
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.0,
+        "epochs": 50,
+        "val_loss": 3.005688190460205,
+        "val_acc": 0.6,
+        "selection": "wd_and_epochs",
+        "grid": [
+          0.0,
+          0.001,
+          0.1
+        ],
+        "epoch_grid": [
+          25,
+          50,
+          100,
+          200
+        ],
+        "trace": [
+          {
+            "weight_decay": 0.1,
+            "epochs": 25,
+            "val_loss": 13.03852653503418,
+            "val_acc": 0.45714285714285713
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 50,
+            "val_loss": 5.941996097564697,
+            "val_acc": 0.4
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 100,
+            "val_loss": 7.924228191375732,
+            "val_acc": 0.4
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 200,
+            "val_loss": 3.6914379596710205,
+            "val_acc": 0.4857142857142857
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 25,
+            "val_loss": 4.174872875213623,
+            "val_acc": 0.5428571428571428
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 50,
+            "val_loss": 3.687142848968506,
+            "val_acc": 0.4857142857142857
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 100,
+            "val_loss": 4.097398281097412,
+            "val_acc": 0.5428571428571428
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 200,
+            "val_loss": 6.754830360412598,
+            "val_acc": 0.5428571428571428
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 25,
+            "val_loss": 5.774784564971924,
+            "val_acc": 0.42857142857142855
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 50,
+            "val_loss": 3.005688190460205,
+            "val_acc": 0.6
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 100,
+            "val_loss": 7.020627498626709,
+            "val_acc": 0.4
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 200,
+            "val_loss": 5.504813194274902,
+            "val_acc": 0.4857142857142857
+          }
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.001,
+        "epochs": 200,
+        "val_loss": 6.335777282714844,
+        "val_acc": 0.5897435897435898,
+        "selection": "wd_and_epochs",
+        "grid": [
+          0.0,
+          0.001,
+          0.1
+        ],
+        "epoch_grid": [
+          25,
+          50,
+          100,
+          200
+        ],
+        "trace": [
+          {
+            "weight_decay": 0.1,
+            "epochs": 25,
+            "val_loss": 6.101630687713623,
+            "val_acc": 0.4358974358974359
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 50,
+            "val_loss": 10.321030616760254,
+            "val_acc": 0.46153846153846156
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 100,
+            "val_loss": 5.414444446563721,
+            "val_acc": 0.46153846153846156
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 200,
+            "val_loss": 3.3214378356933594,
+            "val_acc": 0.41025641025641024
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 25,
+            "val_loss": 14.912805557250977,
+            "val_acc": 0.46153846153846156
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 50,
+            "val_loss": 19.873687744140625,
+            "val_acc": 0.46153846153846156
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 100,
+            "val_loss": 6.003848552703857,
+            "val_acc": 0.5128205128205128
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 200,
+            "val_loss": 6.335777282714844,
+            "val_acc": 0.5897435897435898
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 25,
+            "val_loss": 2.9052250385284424,
+            "val_acc": 0.5641025641025641
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 50,
+            "val_loss": 6.720682144165039,
+            "val_acc": 0.5128205128205128
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 100,
+            "val_loss": 3.1628730297088623,
+            "val_acc": 0.5128205128205128
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 200,
+            "val_loss": 7.407084941864014,
+            "val_acc": 0.5641025641025641
+          }
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.1,
+        "epochs": 25,
+        "val_loss": 4.836557865142822,
+        "val_acc": 0.5918367346938775,
+        "selection": "wd_and_epochs",
+        "grid": [
+          0.0,
+          0.001,
+          0.1
+        ],
+        "epoch_grid": [
+          25,
+          50,
+          100,
+          200
+        ],
+        "trace": [
+          {
+            "weight_decay": 0.1,
+            "epochs": 25,
+            "val_loss": 4.836557865142822,
+            "val_acc": 0.5918367346938775
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 50,
+            "val_loss": 8.566319465637207,
+            "val_acc": 0.46938775510204084
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 100,
+            "val_loss": 8.961069107055664,
+            "val_acc": 0.5102040816326531
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 200,
+            "val_loss": 7.367061614990234,
+            "val_acc": 0.5306122448979592
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 25,
+            "val_loss": 17.437971115112305,
+            "val_acc": 0.5510204081632653
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 50,
+            "val_loss": 7.454482078552246,
+            "val_acc": 0.5510204081632653
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 100,
+            "val_loss": 12.67004108428955,
+            "val_acc": 0.5714285714285714
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 200,
+            "val_loss": 12.27956485748291,
+            "val_acc": 0.5102040816326531
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 25,
+            "val_loss": 5.055442810058594,
+            "val_acc": 0.5510204081632653
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 50,
+            "val_loss": 9.522785186767578,
+            "val_acc": 0.5102040816326531
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 100,
+            "val_loss": 8.013717651367188,
+            "val_acc": 0.5306122448979592
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 200,
+            "val_loss": 14.907721519470215,
+            "val_acc": 0.5306122448979592
+          }
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.001,
+        "epochs": 200,
+        "val_loss": 3.0769941806793213,
+        "val_acc": 0.6585365853658537,
+        "selection": "wd_and_epochs",
+        "grid": [
+          0.0,
+          0.001,
+          0.1
+        ],
+        "epoch_grid": [
+          25,
+          50,
+          100,
+          200
+        ],
+        "trace": [
+          {
+            "weight_decay": 0.1,
+            "epochs": 25,
+            "val_loss": 5.120843887329102,
+            "val_acc": 0.5609756097560976
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 50,
+            "val_loss": 4.326162338256836,
+            "val_acc": 0.5121951219512195
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 100,
+            "val_loss": 5.2539448738098145,
+            "val_acc": 0.6097560975609756
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 200,
+            "val_loss": 2.6983752250671387,
+            "val_acc": 0.5853658536585366
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 25,
+            "val_loss": 2.4872071743011475,
+            "val_acc": 0.6097560975609756
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 50,
+            "val_loss": 12.861953735351562,
+            "val_acc": 0.4634146341463415
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 100,
+            "val_loss": 2.8441061973571777,
+            "val_acc": 0.6097560975609756
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 200,
+            "val_loss": 3.0769941806793213,
+            "val_acc": 0.6585365853658537
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 25,
+            "val_loss": 3.6732497215270996,
+            "val_acc": 0.6585365853658537
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 50,
+            "val_loss": 5.739226818084717,
+            "val_acc": 0.5853658536585366
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 100,
+            "val_loss": 3.9104042053222656,
+            "val_acc": 0.6585365853658537
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 200,
+            "val_loss": 3.49372935295105,
+            "val_acc": 0.5853658536585366
+          }
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.1,
+        "epochs": 25,
+        "val_loss": 7.75692081451416,
+        "val_acc": 0.6111111111111112,
+        "selection": "wd_and_epochs",
+        "grid": [
+          0.0,
+          0.001,
+          0.1
+        ],
+        "epoch_grid": [
+          25,
+          50,
+          100,
+          200
+        ],
+        "trace": [
+          {
+            "weight_decay": 0.1,
+            "epochs": 25,
+            "val_loss": 7.75692081451416,
+            "val_acc": 0.6111111111111112
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 50,
+            "val_loss": 4.73097038269043,
+            "val_acc": 0.4444444444444444
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 100,
+            "val_loss": 5.195281028747559,
+            "val_acc": 0.4166666666666667
+          },
+          {
+            "weight_decay": 0.1,
+            "epochs": 200,
+            "val_loss": 11.587030410766602,
+            "val_acc": 0.4444444444444444
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 25,
+            "val_loss": 3.2695608139038086,
+            "val_acc": 0.5277777777777778
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 50,
+            "val_loss": 9.811837196350098,
+            "val_acc": 0.4444444444444444
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 100,
+            "val_loss": 5.75202751159668,
+            "val_acc": 0.5
+          },
+          {
+            "weight_decay": 0.001,
+            "epochs": 200,
+            "val_loss": 9.179573059082031,
+            "val_acc": 0.4444444444444444
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 25,
+            "val_loss": 6.522548198699951,
+            "val_acc": 0.5277777777777778
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 50,
+            "val_loss": 5.538463115692139,
+            "val_acc": 0.5555555555555556
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 100,
+            "val_loss": 6.224325180053711,
+            "val_acc": 0.4166666666666667
+          },
+          {
+            "weight_decay": 0.0,
+            "epochs": 200,
+            "val_loss": 9.614880561828613,
+            "val_acc": 0.4722222222222222
+          }
         ]
       }
     ],
@@ -16367,5 +18398,416 @@
     "proj_defect": [],
     "client_disp": [],
     "head_norm": []
+  },
+  "personalized_metrics_prev": {
+    "personalized_val_loss": 0.7020508905327365,
+    "personalized_val_acc": 0.629277566539924,
+    "personalized_val_f1": 0.6292655069090278,
+    "personalized_test_loss": 0.7059164274252564,
+    "personalized_test_acc": 0.5893536121673004,
+    "personalized_test_f1": 0.5890340928272755,
+    "personalized_lr": 0.003,
+    "personalized_weight_decay_grid": [
+      0.0,
+      0.0001,
+      0.001,
+      0.01,
+      0.1
+    ],
+    "personalized_max_epochs": 200,
+    "personalized_tol": 0.0001,
+    "personalized_fits": [
+      {
+        "n_params": 2,
+        "weight_decay": 0.0,
+        "epochs": 128,
+        "train_loss": 0.546029067882771,
+        "val_acc": 0.5757575757575758,
+        "converged": true,
+        "grid": [
+          0.0,
+          0.0001,
+          0.001,
+          0.01,
+          0.1
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.01,
+        "epochs": 23,
+        "train_loss": 0.4855001909537527,
+        "val_acc": 0.7959183673469388,
+        "converged": true,
+        "grid": [
+          0.0,
+          0.0001,
+          0.001,
+          0.01,
+          0.1
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.001,
+        "epochs": 31,
+        "train_loss": 0.5862780728307712,
+        "val_acc": 0.6585365853658537,
+        "converged": true,
+        "grid": [
+          0.0,
+          0.0001,
+          0.001,
+          0.01,
+          0.1
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.0001,
+        "epochs": 48,
+        "train_loss": 0.6446149543107275,
+        "val_acc": 0.675,
+        "converged": true,
+        "grid": [
+          0.0,
+          0.0001,
+          0.001,
+          0.01,
+          0.1
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.1,
+        "epochs": 20,
+        "train_loss": 0.6282684685206343,
+        "val_acc": 0.58,
+        "converged": true,
+        "grid": [
+          0.0,
+          0.0001,
+          0.001,
+          0.01,
+          0.1
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.0001,
+        "epochs": 48,
+        "train_loss": 0.6096203909545649,
+        "val_acc": 0.55,
+        "converged": true,
+        "grid": [
+          0.0,
+          0.0001,
+          0.001,
+          0.01,
+          0.1
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.0,
+        "epochs": 92,
+        "train_loss": 0.36650593408516474,
+        "val_acc": 0.75,
+        "converged": true,
+        "grid": [
+          0.0,
+          0.0001,
+          0.001,
+          0.01,
+          0.1
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.01,
+        "epochs": 29,
+        "train_loss": 0.6420426084284196,
+        "val_acc": 0.5319148936170213,
+        "converged": true,
+        "grid": [
+          0.0,
+          0.0001,
+          0.001,
+          0.01,
+          0.1
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.0,
+        "epochs": 26,
+        "train_loss": 0.6341575172144113,
+        "val_acc": 0.5869565217391305,
+        "converged": true,
+        "grid": [
+          0.0,
+          0.0001,
+          0.001,
+          0.01,
+          0.1
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.0001,
+        "epochs": 56,
+        "train_loss": 0.5889539788869094,
+        "val_acc": 0.5714285714285714,
+        "converged": true,
+        "grid": [
+          0.0,
+          0.0001,
+          0.001,
+          0.01,
+          0.1
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.0001,
+        "epochs": 30,
+        "train_loss": 0.6221632468895834,
+        "val_acc": 0.631578947368421,
+        "converged": true,
+        "grid": [
+          0.0,
+          0.0001,
+          0.001,
+          0.01,
+          0.1
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.1,
+        "epochs": 118,
+        "train_loss": 0.6293541981069833,
+        "val_acc": 0.6976744186046512,
+        "converged": true,
+        "grid": [
+          0.0,
+          0.0001,
+          0.001,
+          0.01,
+          0.1
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.0001,
+        "epochs": 32,
+        "train_loss": 0.5552861787177421,
+        "val_acc": 0.55,
+        "converged": true,
+        "grid": [
+          0.0,
+          0.0001,
+          0.001,
+          0.01,
+          0.1
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.0001,
+        "epochs": 6,
+        "train_loss": 0.6872992134811886,
+        "val_acc": 0.5813953488372093,
+        "converged": true,
+        "grid": [
+          0.0,
+          0.0001,
+          0.001,
+          0.01,
+          0.1
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.0001,
+        "epochs": 80,
+        "train_loss": 0.5853518837788066,
+        "val_acc": 0.6111111111111112,
+        "converged": true,
+        "grid": [
+          0.0,
+          0.0001,
+          0.001,
+          0.01,
+          0.1
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.0001,
+        "epochs": 150,
+        "train_loss": 0.5582039272746356,
+        "val_acc": 0.6666666666666666,
+        "converged": true,
+        "grid": [
+          0.0,
+          0.0001,
+          0.001,
+          0.01,
+          0.1
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.001,
+        "epochs": 72,
+        "train_loss": 0.543054223461986,
+        "val_acc": 0.6590909090909091,
+        "converged": true,
+        "grid": [
+          0.0,
+          0.0001,
+          0.001,
+          0.01,
+          0.1
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.01,
+        "epochs": 8,
+        "train_loss": 0.6246790834095167,
+        "val_acc": 0.5853658536585366,
+        "converged": true,
+        "grid": [
+          0.0,
+          0.0001,
+          0.001,
+          0.01,
+          0.1
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.01,
+        "epochs": 24,
+        "train_loss": 0.6618637474272339,
+        "val_acc": 0.5833333333333334,
+        "converged": true,
+        "grid": [
+          0.0,
+          0.0001,
+          0.001,
+          0.01,
+          0.1
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.0,
+        "epochs": 55,
+        "train_loss": 0.5606972024990962,
+        "val_acc": 0.7142857142857143,
+        "converged": true,
+        "grid": [
+          0.0,
+          0.0001,
+          0.001,
+          0.01,
+          0.1
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.0001,
+        "epochs": 88,
+        "train_loss": 0.5534362187951704,
+        "val_acc": 0.7352941176470589,
+        "converged": true,
+        "grid": [
+          0.0,
+          0.0001,
+          0.001,
+          0.01,
+          0.1
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.001,
+        "epochs": 83,
+        "train_loss": 0.47169534171041255,
+        "val_acc": 0.6571428571428571,
+        "converged": true,
+        "grid": [
+          0.0,
+          0.0001,
+          0.001,
+          0.01,
+          0.1
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.0,
+        "epochs": 83,
+        "train_loss": 0.546224456291657,
+        "val_acc": 0.5641025641025641,
+        "converged": true,
+        "grid": [
+          0.0,
+          0.0001,
+          0.001,
+          0.01,
+          0.1
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.0,
+        "epochs": 71,
+        "train_loss": 0.5158548929933774,
+        "val_acc": 0.5714285714285714,
+        "converged": true,
+        "grid": [
+          0.0,
+          0.0001,
+          0.001,
+          0.01,
+          0.1
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.001,
+        "epochs": 31,
+        "train_loss": 0.5808635531085553,
+        "val_acc": 0.6829268292682927,
+        "converged": true,
+        "grid": [
+          0.0,
+          0.0001,
+          0.001,
+          0.01,
+          0.1
+        ]
+      },
+      {
+        "n_params": 2,
+        "weight_decay": 0.001,
+        "epochs": 19,
+        "train_loss": 0.6209959480096194,
+        "val_acc": 0.5833333333333334,
+        "converged": true,
+        "grid": [
+          0.0,
+          0.0001,
+          0.001,
+          0.01,
+          0.1
+        ]
+      }
+    ],
+    "personalized_all_converged": true
   }
 }

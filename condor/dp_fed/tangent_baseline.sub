@@ -1,0 +1,40 @@
+# file: condor/dp_fed/tangent_baseline.sub
+#
+# TANGENT-SPACE BASELINE -- one condor job per (dataset, seed), 30 in total.
+#
+# Computes SPDNet with its only learned layer removed: trace-normalised covariances,
+# matrix logarithm, half-vectorisation, logistic regression -- personalised (one
+# classifier per client) and pooled (one classifier on everyone's data). It is the number
+# that decides how the paper reads: if a random BiMap plus a personalised probe matches
+# the trained federated network, a reader immediately asks whether the network contributes
+# anything at all, and this answers it.
+#
+# Each job writes its own fl_final/<dataset>/tangent/seed<S>/tangent.json -- the file is
+# rewritten whole, so jobs must never share a path.
+#
+# TWO-STEP SUBMIT:
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed
+#     bash tangent_baseline.sh --list > combos_tangent.txt      # 30 lines
+#     condor_submit tangent_baseline.sub
+#
+# AGGREGATE when they finish:
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis
+#     python3 analysis/tangent_baseline.py --summary 'fl_final/*/tangent/seed*/tangent.json'
+#
+# Minutes per job: the MOABB dataset load dominates, the fit is a logistic regression on a
+# few hundred features. No GPU.
+universe              = vanilla
+executable            = /bin/bash
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/tangent_baseline.sh $(D) $(S)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+#+MaxRuntime           = 3600
+#environment = "FORCE=1"
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/tangent_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/tangent_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/tangent_$(Cluster).log
+queue D, S from combos_tangent.txt

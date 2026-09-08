@@ -32,15 +32,14 @@
 # COST.  Minutes per run: the trunk is frozen and in eval(), the heads are a few hundred
 # parameters, and the only slow step is reloading the dataset through MOABB.
 #
-# AFTER IT FINISHES, re-run the inspector.  `head fit hit the epoch cap` now means that a
-# SELECTED epoch sat at the cap, i.e. validation accuracy was still improving when the
-# search stopped; that is the only case where raising MAX_EPOCHS helps.
+# AFTER IT FINISHES, re-run the inspector.  No epoch is selected any more, so the cap
+# warning can no longer fire; what to check instead is that the per-client diagnostics
+# report the epoch budget you asked for and a spread of weight decays.
 set -uo pipefail
 
-MAX_EPOCHS=${MAX_EPOCHS:-500}
-TOL=${TOL:-0.0}
-PATIENCE=${PATIENCE:-20}
-WDS=${WDS:-"0,1e-4,1e-3,1e-2,1e-1"}
+EPOCH_GRID=${EPOCH_GRID:-"25,50,100,200"}
+SELECTION=${SELECTION:-wd_and_epochs}
+WDS=${WDS:-"0,1e-3,1e-1"}
 
 BASE=/uds_data/listic/thibaultp/EEG_simus_bis
 ROOT="$BASE/fl_final"
@@ -87,10 +86,10 @@ export PYTHONUNBUFFERED=1
 run_one() {
   local RUN_DIR="$1"
   [ -f "$RUN_DIR/fl_results.json" ] || { echo "FATAL: no fl_results.json in $RUN_DIR"; return 1; }
-  echo "REFIT $RUN_DIR  max_epochs=$MAX_EPOCHS  $(date -Is)"
+  echo "REFIT $RUN_DIR  epoch_grid=$EPOCH_GRID selection=$SELECTION  $(date -Is)"
   python3 analysis/refit_heads.py \
     --run "$RUN_DIR" \
-    --max-epochs "$MAX_EPOCHS" --tol "$TOL" --patience "$PATIENCE" \
+    --epoch-grid "$EPOCH_GRID" --selection "$SELECTION" \
     --weight-decays "$WDS" --verbose >> "$RUN_DIR/refit.log" 2>&1
   local rc=$?
   echo "      done rc=$rc  $(date -Is)"
@@ -106,7 +105,7 @@ fi
 # no args -> sequential loop over the same list (interactive only)
 mapfile -t DIRS < <(ALL="${ALL:-}" bash "$0" --list)
 echo "=========================================================================="
-echo " head re-fit: ${#DIRS[@]} run(s), max_epochs=${MAX_EPOCHS}   $(date -Is)"
+echo " head re-fit: ${#DIRS[@]} run(s), epoch_grid=${EPOCH_GRID} selection=${SELECTION}   $(date -Is)"
 echo "=========================================================================="
 rc=0; i=0
 for d in "${DIRS[@]}"; do

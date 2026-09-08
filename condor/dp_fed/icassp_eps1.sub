@@ -1,0 +1,92 @@
+# file: condor/dp_fed/icassp_localfc.sub
+#
+# ICASSP local-FC CAMPAIGN -- ONE condor job PER experiment (480 jobs with the default
+# grid), NOT one job for the whole script. Same reasoning as the other .sub files: each
+# run gets its own wall, so a preemption costs one run instead of the batch.
+#
+# WHAT THESE RUNS ARE. The design behind the paper: architecture (SPDNet/projavg vs
+# EEGNet/fedavg, the latter under both BatchNorm treatments) crossed with the scope of
+# the classifier head, at each privacy budget. Three head scopes:
+#   fullfc       federated, inside the DP scope -- the control.
+#   localfc      client-local, PINNED at its data-independent initialisation during the
+#                rounds and re-fitted on each client's own records after the last
+#                release. Pinning is what keeps Delta = 2C/B valid; the re-fit is
+#                post-processing and free in the budget.
+#   localfc_dpt  client-local but INSIDE the DP scope: trained during the rounds from the
+#                clipped and noised gradient (FedPer under DP). Sound, but the head is
+#                back in the jointly clipped vector, so the sensitivity benefit is given
+#                up. localfc vs localfc_dpt is what separates reduced sensitivity from
+#                personalisation as the explanation of the effect.
+# Output goes to fl_final/<dataset>/<armdir>/<tag>/<agg>/seed<S>/ -- the layout
+# analysis/make_results.py already globs, with the head scope encoded in the arm
+# directory (spdnet_localfc, eegnet_localfc, ...). The fullfc directories ARE the previous
+# campaign's, so those cells are skipped as already computed; never set FORCE=1 on a
+# listing that contains fullfc.
+#
+# TWO-STEP SUBMIT (the combo list must exist before condor reads it):
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed
+#     bash icassp_localfc.sh --list > combos_eps1.txt      # 480 lines
+#     condor_submit icassp_localfc.sub
+#
+# THE DISCRIMINATING PASS, once the localfc arm is in (180 jobs):
+#     FCMODES="localfc_dpt" MODES="dp0 20.0" bash icassp_localfc.sh --list > combos_eps1.txt
+#
+# LEANER FIRST PASS that already answers the question at eps=20 (240 jobs):
+#     MODES="inf dp0 20.0" bash icassp_localfc.sh --list > combos_eps1.txt
+
+# ONE ARM ONLY, to validate the pipeline end to end before committing the pool:
+#     ARMS="spdnet" MODES="dp0" bash icassp_localfc.sh --list > combos_eps1.txt   # 30
+# ADD THE CONTROL TREE under the same root (the previous campaign already has it under
+# fl_final/<ds>/<model>/, so this is only for a single-tree analysis):
+#     FCMODES="fullfc localfc" bash icassp_localfc.sh --list > combos_eps1.txt
+#
+# icassp_localfc.sh in single-run mode (5 args) runs exactly one experiment and skips it
+# if its fl_results.json already exists, so re-submitting after a partial run only fills
+# gaps and refills evicted stragglers. Set FORCE=1 below to overwrite existing results.
+#
+# CHECK ONE localfc DP RUN BEFORE QUEUEING 480. In its fl_results.json:
+#     config.fl_local_fc          == true
+#     config.local_fc_mode        == "frozen_init"   (localfc) / "dp_trained" (localfc_dpt)
+#     personalized_metrics        != null       <- localfc only; null is CORRECT for
+#                                                  localfc_dpt, where the head trained
+#                                                  during the rounds
+#     dp_budget.federate_classifier == false (localfc) / true (localfc_dpt) -- this is the
+#                                    scope of the CLIPPED vector, not of the aggregation:
+#                                    the head is never uploaded in either case
+#     dp_budget.C == 1.0 and dp_budget.n_steps / q / tau IDENTICAL to the matching
+#     fullfc run at the same (dataset, arm, eps): only the SCOPE of the clipped vector
+#     changes, never the mechanism's shape.
+# If the run aborts with "the local head is still trainable in the private phase", the
+# guard did its job: the head was left trainable and the budget would not have held.
+# For the dp0 combos, 'certify' and 'prirfed' are legitimately ABSENT (mu0 = inf).
+#
+# WHICH NUMBER TO REPORT. In localfc DP cells final_metrics measures the model BEFORE the
+# heads are fitted, i.e. with a random classifier; the headline is personalized_metrics.
+# In fullfc cells, and in localfc at MODE=inf, final_metrics is the number.
+universe              = vanilla
+executable            = /bin/bash
+# $(D) $(ARM) $(FC) $(M) $(S) are bound per-job from combos_eps1.txt by the queue
+# statement, in that order.
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/icassp_localfc.sh $(D) $(ARM) $(FC) $(M) $(S)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+# EEGNet runs are the slow ones (~2h at T = 202-236); SPDNet dp0 and eps* cost about what
+# an eps20 SPDNet run costs at the same T (the DP path is microbatched either way).
+# The post-training head personalisation adds a few minutes at most: it touches only the
+# classifier, with the trunk frozen and the model in eval().
+# Adjust the knob name to your pool if +MaxRuntime is not honoured.
+#+MaxRuntime           = 43200
+# GPU not needed: one DP local step is ~25 ms on 4 CPU threads.
+#request_gpus          = 1
+# Uncomment to overwrite existing fl_results.json instead of skipping.
+#environment = "FORCE=1"
+# Per-job logs, keyed by process so the jobs don't overwrite each other.
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/icassp_eps1_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/icassp_eps1_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/icassp_eps1_$(Cluster).log
+# One job per line of the combo file; whitespace splits into D ARM FC M S.
+queue D, ARM, FC, M, S from combos_eps1.txt

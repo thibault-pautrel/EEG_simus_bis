@@ -38,7 +38,9 @@ import torch.nn as nn
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from federated.fl_config import FLConfig
-from federated.personalization import parse_weight_decays, personalize_and_evaluate
+from federated.personalization import (
+    parse_epoch_grid, parse_weight_decays, personalize_and_evaluate,
+)
 from federated.server import create_fl_clients
 from utils.reproducibility import set_seed
 
@@ -52,7 +54,7 @@ def _config_from(results: Dict[str, Any]) -> FLConfig:
     return FLConfig(**{k: v for k, v in results["config"].items() if k in known})
 
 
-def refit_one(run_dir: str, *, max_epochs: int, tol: float, patience: int,
+def refit_one(run_dir: str, *, epoch_grid, selection: str,
               weight_decays, dry_run: bool, verbose: bool) -> str:
     rpath = os.path.join(run_dir, "fl_results.json")
     ckpt_path = os.path.join(run_dir, "global_model_final.pt")
@@ -68,8 +70,7 @@ def refit_one(run_dir: str, *, max_epochs: int, tol: float, patience: int,
 
     if dry_run:
         pm = results.get("personalized_metrics") or {}
-        return (f"would refit (was converged={pm.get('personalized_all_converged')}, "
-                f"acc={pm.get('personalized_test_acc')})")
+        return f"would refit (current acc={pm.get('personalized_test_acc')})"
 
     config = _config_from(results)
     dataset_name = results.get("dataset") or cfg_raw.get("dataset")
@@ -93,8 +94,7 @@ def refit_one(run_dir: str, *, max_epochs: int, tol: float, patience: int,
     new = personalize_and_evaluate(
         clients, state, criterion, device,
         lr=float(config.learning_rate),
-        weight_decays=weight_decays,
-        max_epochs=max_epochs, tol=tol, patience=patience,
+        epoch_grid=epoch_grid, weight_decays=weight_decays, selection=selection,
         verbose=verbose)
 
     old = results.get("personalized_metrics")
@@ -114,10 +114,10 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--root", default="fl_final")
     ap.add_argument("--run", default=None, help="a single run directory")
-    ap.add_argument("--max-epochs", type=int, default=2000)
-    ap.add_argument("--tol", type=float, default=1e-4)
-    ap.add_argument("--patience", type=int, default=3)
-    ap.add_argument("--weight-decays", default="0,1e-4,1e-3,1e-2,1e-1")
+    ap.add_argument("--epoch-grid", default="25,50,100,200")
+    ap.add_argument("--selection", default="wd_and_epochs",
+                    choices=["fixed", "wd_only", "wd_and_epochs"])
+    ap.add_argument("--weight-decays", default="0,1e-3,1e-1")
     ap.add_argument("--only-capped", action="store_true",
                     help="only runs whose stored fit hit the cap")
     ap.add_argument("--dry-run", action="store_true")
@@ -146,8 +146,8 @@ def main() -> None:
     print(f"{len(dirs)} run(s) selected")
     for i, d in enumerate(dirs, 1):
         try:
-            msg = refit_one(d, max_epochs=args.max_epochs, tol=args.tol,
-                            patience=args.patience,
+            msg = refit_one(d, epoch_grid=parse_epoch_grid(args.epoch_grid),
+                            selection=args.selection,
                             weight_decays=parse_weight_decays(args.weight_decays),
                             dry_run=args.dry_run, verbose=args.verbose)
         except Exception as e:

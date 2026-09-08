@@ -80,17 +80,24 @@ def _build_global_model(config: FLConfig, data_info: Dict[str, Any],
                         n_classes: int, device: torch.device,
                         verbose: bool = True) -> nn.Module:
     if config.model_type.lower() == "spdnet":
+        # hidden_dims / epsilons OVERRIDE the scalar hidden_dim / epsilon that
+        # get_model_params() supplies; empty means the historical single block.
         model = create_spdnet(
             n_classes=n_classes,
             n_channels=data_info["n_channels"],
             seed=config.seed,
+            hidden_dims=getattr(config, "spdnet_hidden_dims", "") or None,
+            epsilons=getattr(config, "spdnet_epsilons", "") or None,
+            track_clipping=bool(getattr(config, "spdnet_track_clipping", False)),
+            strict_epsilons=not bool(getattr(config, "spdnet_allow_flat_epsilons", False)),
             **config.get_model_params(),
         )
         model.to(device)
         fix_batch_norm_dtype(model, device)          # SPD batch-norm dtype, if enabled
         if verbose:
-            print(f"[SPDNet] single BiMap block: {data_info['n_channels']} -> "
-                  f"{model.hidden_dim}")
+            chain = " -> ".join(str(d) for d in [data_info["n_channels"]] + model.hidden_dims)
+            print(f"[SPDNet] {model.depth} BiMap block(s): {chain}   "
+                  f"ReEig eps = {model.epsilons}")
     else:
         model = create_eegnet(
             n_classes=n_classes,
@@ -204,23 +211,23 @@ def run_federated_experiment(
     # Run for the non-private local-FC arm too: the head must get the same treatment on
     # both sides of the privacy axis, or the measured cost of privacy absorbs the
     # difference between a pinned head and a trained one.
+    from federated.personalization import (
+        parse_epoch_grid, parse_weight_decays, personalize_and_evaluate,
+    )
     personalized_metrics = None
     _fc_mode = str(getattr(config, "local_fc_mode", "trained"))
     _needs_personalisation = (bool(getattr(config, "fl_local_fc", False))
                               and _fc_mode == "frozen_init")
-    if _needs_personalisation and int(getattr(config, "local_fc_finetune_max_epochs", 0)) > 0:
-        from federated.personalization import (
-            parse_weight_decays, personalize_and_evaluate,
-        )
+    if _needs_personalisation and max(
+            parse_epoch_grid(getattr(config, "local_fc_epoch_grid", "200")) or (0,)) > 0:
         # Same learning rate and batch size as the run itself; only the weight decay is
         # tuned, on each client's own validation split.
         personalized_metrics = personalize_and_evaluate(
             clients, server.global_state_dict, criterion, device,
             lr=float(config.learning_rate),
+            epoch_grid=parse_epoch_grid(config.local_fc_epoch_grid),
             weight_decays=parse_weight_decays(config.local_fc_weight_decays),
-            max_epochs=int(config.local_fc_finetune_max_epochs),
-            tol=float(config.local_fc_finetune_tol),
-            patience=int(config.local_fc_finetune_patience),
+            selection=str(config.local_fc_selection),
             verbose=verbose)
 
     # ---- results -------------------------------------------------------------
@@ -418,20 +425,45 @@ def _build_arg_parser():
                         "the DP scope, so the sensitivity benefit of holding it out is "
                         "given up. 'public': DP only, personalised each round on the "
                         "client's public split, then frozen.")
-    p.add_argument("--local-fc-finetune-max-epochs", type=int, default=500,
-                   help="Cap on the post-training head fit. The epoch count is SELECTED "
-                        "on the client's validation split, not run out, so this is a "
-                        "ceiling rather than a target. 0 disables the fit. Applies "
-                        "wherever --local-fc-mode is 'frozen_init'.")
-    p.add_argument("--local-fc-finetune-tol", type=float, default=0.0,
-                   help="Minimum validation-accuracy improvement that counts as progress "
-                        "during the head fit.")
-    p.add_argument("--local-fc-finetune-patience", type=int, default=20,
-                   help="Stale epochs (no validation improvement) that end the head fit.")
-    p.add_argument("--local-fc-weight-decays", type=str, default="0,1e-4,1e-3,1e-2,1e-1",
+    p.add_argument("--hidden-dims", type=str, default="",
+                   help="SPDNet depth: comma-separated BiMap output dimensions, e.g. "
+                        "'16,8'. Overrides --hidden-dim. Empty keeps the single block.")
+    p.add_argument("--epsilons", type=str, default="",
+                   help="One ReEig threshold per block, STRICTLY INCREASING, e.g. "
+                        "'1e-4,1e-2'. Required with --hidden-dims: with semi-orthogonal "
+                        "weights a non-increasing threshold leaves the later ReEig layers "
+                        "acting as the identity, and depth buys nothing.")
+    p.add_argument("--allow-flat-epsilons", dest="allow_flat_epsilons",
+                   action="store_true",
+                   help="Accept a non-increasing ReEig schedule. ONLY for the collapse "
+                        "control: two blocks at equal thresholds are provably equivalent "
+                        "to one, so this arm demonstrates the collapse rather than "
+                        "assuming it. Never for a headline result.")
+    p.add_argument("--track-clipping", dest="track_clipping", action="store_true",
+                   help="Record how much each ReEig actually changes its input, to check "
+                        "whether the nonlinearity does anything on this data.")
+    p.add_argument("--freeze-trunk", dest="freeze_trunk", action="store_true",
+                   help="Pin the feature extractor at its initialisation and train only "
+                        "the classifier head. The random-feature control: it measures how "
+                        "much the LEARNED subspace is worth, against a random one.")
+    p.add_argument("--local-fc-epoch-grid", type=str, default="25,50,100,200",
+                   help="Ascending comma-separated epoch budgets for the post-training "
+                        "head fit. The head is trained ONCE to the largest and "
+                        "snapshotted at each, so the grid costs nothing extra. '0' "
+                        "disables the fit. Applies wherever --local-fc-mode is "
+                        "'frozen_init'.")
+    p.add_argument("--local-fc-selection", type=str, default="wd_and_epochs",
+                   choices=["fixed", "wd_only", "wd_and_epochs"],
+                   help="What the head fit selects on each client's own validation split, "
+                        "by validation loss. 'fixed': nothing. 'wd_only': the weight "
+                        "decay, at the last epoch of the grid. 'wd_and_epochs': both, "
+                        "per client.")
+    p.add_argument("--local-fc-weight-decays", type=str, default="0,1e-3,1e-1",
                    help="Ascending comma-separated weight-decay grid for the head fit, "
-                        "selected on each client's own VALIDATION split. The learning "
-                        "rate and batch size are those of the run.")
+                        "selected on each client's own VALIDATION split jointly with the "
+                        "epoch count. Kept short on purpose: every (weight decay, epoch) "
+                        "pair is scored on a small split. The learning rate and batch "
+                        "size are those of the run.")
     p.add_argument("--dp-bn-mode", type=str, default="public_frozen",
                    choices=["public_frozen", "public_trainable", "init_frozen"],
                    help="How BatchNorm is handled under DP. The running statistics are "
@@ -522,9 +554,13 @@ def main():
         dp_warmup_source=args.dp_warmup_source,
         dp_bn_mode=args.dp_bn_mode,
         local_fc_mode=args.local_fc_mode,
-        local_fc_finetune_max_epochs=args.local_fc_finetune_max_epochs,
-        local_fc_finetune_tol=args.local_fc_finetune_tol,
-        local_fc_finetune_patience=args.local_fc_finetune_patience,
+        fl_freeze_trunk=args.freeze_trunk,
+        spdnet_hidden_dims=args.hidden_dims,
+        spdnet_epsilons=args.epsilons,
+        spdnet_track_clipping=args.track_clipping,
+        spdnet_allow_flat_epsilons=args.allow_flat_epsilons,
+        local_fc_epoch_grid=args.local_fc_epoch_grid,
+        local_fc_selection=args.local_fc_selection,
         local_fc_weight_decays=args.local_fc_weight_decays,
         eegnet_norm_type=args.eegnet_norm_type,
         eegnet_norm_scope=args.eegnet_norm_scope,

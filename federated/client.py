@@ -241,7 +241,24 @@ class FLClient:
                 if name in self._local_fc_param_names:
                     p.requires_grad_(False)
 
-        model.train()                    # BN: batch statistics, running stats updated
+        # Random-feature control: pin everything EXCEPT the classifier head, so the
+        # feature extractor stays at its data-independent initialisation for the whole
+        # run.  Aggregating an unchanged trunk is a no-op, so the trunk is identical on
+        # every client and in every round.
+        if bool(getattr(self.config, "fl_freeze_trunk", False)):
+            from federated.param_groups import identify_classifier_param_names
+            head = identify_classifier_param_names(model)
+            for name, p in model.named_parameters():
+                if name not in head:
+                    p.requires_grad_(False)
+
+        # With --freeze-trunk AND a pinned local head, NO leaf requires grad: backward()
+        # would raise ("element 0 of tensors does not require grad"), and BatchNorm would
+        # still move its running statistics under train(), so the representation would not
+        # be the fixed random one this arm is meant to measure.  eval() plus a no-op round
+        # keeps the whole model exactly at its initialisation until the probe.
+        trainable = any(p.requires_grad for p in model.parameters())
+        model.train() if trainable else model.eval()
 
         optimizer = torch.optim.Adam(
             model.parameters(), lr=learning_rate,
@@ -262,10 +279,17 @@ class FLClient:
                 labels = labels.to(self.device, non_blocking=True)
 
                 optimizer.zero_grad(set_to_none=True)
-                outputs = model(inputs)
-                loss = criterion(outputs, labels)
-                loss.backward()
-                optimizer.step()
+                if trainable:
+                    outputs = model(inputs)
+                    loss = criterion(outputs, labels)
+                    loss.backward()
+                    optimizer.step()
+                else:
+                    # Genuine no-op round: forward only, so the reported training metrics
+                    # stay comparable with every other cell.
+                    with torch.no_grad():
+                        outputs = model(inputs)
+                        loss = criterion(outputs, labels)
 
                 if apply_constraints and hasattr(model, 'apply_constraints'):
                     model.apply_constraints()

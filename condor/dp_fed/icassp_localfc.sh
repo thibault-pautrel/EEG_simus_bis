@@ -98,9 +98,12 @@
 #     config.fl_local_fc == true
 #     config.local_fc_mode == "frozen_init"
 #     personalized_metrics != null            <- the head was actually re-fitted
-#     personalized_metrics.personalized_all_converged == true
-#         false means the epoch cap was hit on some client and the head is under-fitted;
-#         raise FT_MAX_EPOCHS rather than reporting it.
+#     personalized_metrics.personalized_epoch_grid == FT_EPOCH_GRID
+#         the head probe selects (weight decay, epochs) per client from a dozen
+#         candidates, on validation LOSS. The epoch count is a regulariser, so it has to
+#         be chosen -- but from a short grid: scoring every epoch on a forty-trial split
+#         returns pinned heads, and one fixed budget favours whichever arm it happens
+#         to suit.
 # and in run.log, one line per client reading  norm freeze: ...  followed by the
 # personalisation line.  If personalized_metrics is null the heads were never fitted and
 # the reported accuracy is that of a RANDOM classifier.
@@ -137,10 +140,9 @@ CLIP_C=1.0
 # convergence -- with the trunk frozen it is convex, and it costs nothing in the budget --
 # under the cap below.  The learning rate and batch size are the run's own; only the
 # weight decay is tuned, on each client's own validation split.
-FT_MAX_EPOCHS=${FT_MAX_EPOCHS:-200}
-FT_TOL=${FT_TOL:-1e-4}
-FT_PATIENCE=${FT_PATIENCE:-3}
-FT_WDS=${FT_WDS:-"0,1e-4,1e-3,1e-2,1e-1"}
+FT_EPOCH_GRID=${FT_EPOCH_GRID:-"25,50,100,200"}
+FT_SELECTION=${FT_SELECTION:-wd_and_epochs}
+FT_WDS=${FT_WDS:-"0,1e-3,1e-1"}
 
 # per-dataset SPDNet config -- MUST match the previous campaign exactly.
 #   dataset : spc  B   lr    hidden reeig  T
@@ -289,20 +291,19 @@ run_one() {
       FC_ARGS=(--local-fc --local-fc-mode "$HEAD_MODE")
       [ "$MODEL" = spdnet ] && FC_ARGS+=(--spdnet-federation-mode bimap_only)
       if [ "$HEAD_MODE" = frozen_init ]; then
-        FC_ARGS+=(--local-fc-finetune-max-epochs "$FT_MAX_EPOCHS"
-                  --local-fc-finetune-tol "$FT_TOL"
-                  --local-fc-finetune-patience "$FT_PATIENCE"
+        FC_ARGS+=(--local-fc-epoch-grid "$FT_EPOCH_GRID"
+                  --local-fc-selection "$FT_SELECTION"
                   --local-fc-weight-decays "$FT_WDS")
       else
         # The head already trained during the rounds; no post-hoc fit, or the two would
         # compound and the cell would stop being the FedPer comparison it is meant to be.
-        FC_ARGS+=(--local-fc-finetune-max-epochs 0)
+        FC_ARGS+=(--local-fc-epoch-grid 0)
       fi
       ;;
     localfc_dpt)
       # Head local and never uploaded, but inside the DP scope: trained during the rounds
       # from the clipped and noised gradient.  No post-hoc fit, for the same reason.
-      FC_ARGS=(--local-fc --local-fc-mode dp_trained --local-fc-finetune-max-epochs 0)
+      FC_ARGS=(--local-fc --local-fc-mode dp_trained --local-fc-epoch-grid 0)
       [ "$MODEL" = spdnet ] && FC_ARGS+=(--spdnet-federation-mode bimap_only)
       ;;
     fullfc) ;;

@@ -1,0 +1,54 @@
+# file: condor/dp_fed/factorial_nonprivate.sub
+#
+# NON-PRIVATE FACTORIAL, random-trunk row -- one condor job per run, 180 in total.
+#
+# THE QUESTION. Where does the accuracy of a federated SPD network come from: the learned
+# subspace, or the classifier? A BiMap left at its random initialisation, followed by
+# ReEig, LogEig, Vech and a per-subject linear probe, scores 58.03 on BNCI2014_001 -- above
+# the same network trained centrally (55.4) and above the federated run with a shared head
+# (52.79). An EEGNet with a random trunk collapses to 34.83, so this is specific to the SPD
+# pipeline, not a general statement about untrained networks.
+#
+# This row pins the feature extractor (--freeze-trunk) and crosses it with the three head
+# scopes; the learned-trunk row is already on disk. Together they make a 2x3 factorial on
+# two architectures, three datasets and ten seeds.
+#
+#   trunk\head    fed                 fedper                             probe
+#   learned  <arm>/epsinf        <arm>_localfc/epsinf_headtrained   <arm>_localfc/epsinf
+#   random   <arm>/rndtrunk      <arm>_localfc/rndtrunk_headtrained <arm>_localfc/rndtrunk
+#
+# NOTHING HERE IS PRIVATE: no clipping, no noise, no DP path. These runs must never be read
+# as a privacy-utility trade-off, and they do not touch the DP campaign's directories.
+#
+# TWO-STEP SUBMIT:
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed
+#     bash factorial_nonprivate.sh --list > combos_factorial.txt      # 180 lines
+#     condor_submit factorial_nonprivate.sub
+#
+# THE CELL THAT DECIDES THE READING FIRST (60 runs): does the random trunk hold up with a
+# SHARED head, or was the local head compensating for it?
+#     HEADS="fed" bash factorial_nonprivate.sh --list > combos_factorial.txt
+#
+# CHECK ONE RUN BEFORE QUEUEING. In fl_results.json:
+#     config.fl_freeze_trunk == true
+#     dp_budget is absent or null      (these runs are not private)
+# and confirm the head is the only thing that moved: in the run log, the per-client
+# local-FC line should be the only parameter group reported as trainable.
+universe              = vanilla
+executable            = /bin/bash
+# $(D) $(ARM) $(H) $(S) are bound per-job from combos_factorial.txt, in that order.
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/factorial_nonprivate.sh $(D) $(ARM) $(H) $(S)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+# The probe+random cells run a SINGLE round (nothing moves during training) and finish in
+# minutes; the fed and fedper cells run the full T and cost what an ordinary run costs.
+#+MaxRuntime           = 43200
+#environment = "FORCE=1"
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/factorial_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/factorial_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/factorial_$(Cluster).log
+queue D, ARM, H, S from combos_factorial.txt
