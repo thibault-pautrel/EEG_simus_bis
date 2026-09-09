@@ -42,6 +42,12 @@
 #   bash calibration_size.sh                               loop all (interactive ONLY)
 #
 # DEFAULT RUN COUNT: 2 caps x 3 arms x 3 datasets x 10 seeds = 180.
+#
+# RUN THEM TO CONVERGENCE, as every other arm now is:
+#     MULT=5 bash calibration_size.sh --list > combos_cap_long.txt
+# The federated arms then go under `cap<CAP>_long`; the tangent reference keeps its
+# un-suffixed path and is skipped, since it has no rounds to extend.
+#
 # The cheapest pass that answers the question (60 runs):
 #     CAPS="50" ARMS="shared fedper tangent" bash calibration_size.sh --list
 set -uo pipefail
@@ -50,6 +56,23 @@ DATASETS=(BNCI2014_001 Cho2017 Weibo2014)
 SEEDS=(7 42 123 400 800 1200 1600 2000 2400 2800)
 CAPS=${CAPS:-"50 100"}
 ARMS=${ARMS:-"shared fedper tangent"}
+# Round budget multiplier.  MULT>1 writes the federated arms under a `_long` tag and
+# leaves the first pass alone.  It is not optional here: capping a client at 50 trials
+# also caps the batch at 12, so a round performs four optimisation steps instead of
+# fourteen and the federated arms receive roughly three times fewer steps than in the
+# full-data runs -- while the local reference is a convex fit run to convergence.  Without
+# it the comparison is biased AGAINST federation, which is the opposite of the error we
+# are trying to avoid.  The measured tail slopes at MULT=1 reach 3.17 points per ten
+# rounds, so 3 is a floor and 5 is safer.
+MULT=${MULT:-1}
+# The suffix encodes the multiplier, so successive budgets live side by side:
+# MULT=3 -> _long, MULT=9 -> _x9, and so on.  That is what turns the convergence question
+# into something finite: rather than chase an absolute slope that halves every time the
+# budget triples, we show that tripling the budget twice leaves every conclusion
+# unchanged.  A reviewer can check that claim; an arbitrary tolerance they cannot.
+SUFFIX=""
+[ "$MULT" -eq 3 ] && SUFFIX="_long"
+[ "$MULT" -gt 1 ] && [ "$MULT" -ne 3 ] && SUFFIX="_x${MULT}"
 
 SCHED=cosine
 LR_MIN=1e-4
@@ -110,6 +133,10 @@ run_one() {
   local B=$(( CAP / 4 )); [ "$B" -lt 8 ] && B=8
 
   # ---- the local reference: no network, no communication -------------------
+  # No SUFFIX here on purpose: the tangent fit has no notion of a round, so extending the
+  # budget cannot change it.  It keeps writing to the un-suffixed path, which means a
+  # MULT>1 pass finds it already there and skips it instead of recomputing the same
+  # numbers into a second directory.
   if [ "$ARM" = tangent ]; then
     local OUT="$RESULTS_ROOT/${DATASET}/tangent_raw/cap${CAP}/seed${SEED}"
     mkdir -p "$OUT"
@@ -150,26 +177,28 @@ run_one() {
        return 1 ;;
   esac
 
-  local OUT="$RESULTS_ROOT/${DATASET}/${ARMDIR}/cap${CAP}/projavg/seed${SEED}"
+  local TL=$(( T * MULT ))
+  local OUT="$RESULTS_ROOT/${DATASET}/${ARMDIR}/cap${CAP}${SUFFIX}/projavg/seed${SEED}"
   mkdir -p "$OUT"
   if [ -z "${FORCE:-}" ] && [ -f "$OUT/fl_results.json" ]; then
-    echo "SKIP  ${DATASET} ${ARMDIR} cap=${CAP} seed=${SEED}"; return 0
+    echo "SKIP  ${DATASET} ${ARMDIR} cap=${CAP}${SUFFIX} seed=${SEED}"; return 0
   fi
-  echo "RUN   ${DATASET} ${ARMDIR} cap=${CAP} seed=${SEED}  B=${B} T=${T}  $(date -Is)"
+  echo "RUN   ${DATASET} ${ARMDIR} cap=${CAP}${SUFFIX} seed=${SEED}  B=${B} "
+  echo "      T=${TL} (=${MULT}x${T})  $(date -Is)"
 
   # No DP flags: this is the non-private scarce-calibration study.
   python experiments/run_federated_experiment.py \
     --dataset "$DATASET" --task all_classes \
     --model spdnet --aggregation projavg \
     --subjects-per-client "$SPC" \
-    --rounds "$T" --local-epochs 1 --client-fraction 1.0 \
+    --rounds "$TL" --local-epochs 1 --client-fraction 1.0 \
     --resample 128 --seed "$SEED" \
     --batch-size "$B" --learning-rate "$LR" \
     --hidden-dim "$H" --epsilon "$REEIG" \
     --lr-schedule "$SCHED" --lr-min "$LR_MIN" \
     --max-train-per-client "$CAP" \
     "${TRUNK_ARGS[@]}" "${HEAD_ARGS[@]}" \
-    --experiment-name "cap${CAP}_${DATASET}" \
+    --experiment-name "cap${CAP}${SUFFIX}_${DATASET}" \
     --save-dir "$OUT" > "$OUT/run.log" 2>&1
   local rc=$?
   echo "      done rc=$rc  $(date -Is)"
@@ -194,6 +223,7 @@ while read -r D CAP ARM S; do
 done < <(emit_combos)
 echo "=========================================================================="
 echo " DONE rc=$rc  $(date -Is)"
+echo " check the slopes first:  python3 analysis/check_convergence.py --cap"
 echo " compare, per dataset and cap: shared / fedper against tangent."
 echo " if the federated arms overtake tangent as the cap shrinks, federation is"
 echo " vindicated in the regime it was designed for."

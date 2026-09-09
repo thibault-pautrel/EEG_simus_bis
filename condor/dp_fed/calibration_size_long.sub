@@ -1,0 +1,48 @@
+# file: condor/dp_fed/calibration_size_long.sub
+#
+# SCARCE-CALIBRATION STUDY, RUN TO CONVERGENCE -- one condor job per run.
+#
+# WHY A SECOND PASS. The first pass inherited $T$ from the full-data runs, but capping a
+# client at 50 trials also caps the batch at 12, so a round performs four optimisation
+# steps instead of fourteen: the federated arms received roughly three times fewer steps
+# than in the full-data campaign. Their competitor, the tangent reference, is a convex fit
+# run to convergence. The measured tail slopes confirm it -- every cell was still
+# climbing, up to 3.17 points per ten rounds on Cho2017 -- so the first pass understates
+# federation, which is the one direction this study cannot afford to be wrong in.
+#
+# MULT=5 rather than 3: 3 would leave the Cho2017 cells short. These runs are cheap --
+# a fiftieth of the training data -- so the extra budget costs little.
+#
+# The tangent reference has no rounds and is NOT recomputed: it keeps its un-suffixed
+# path and the script skips it.
+#
+# TWO-STEP SUBMIT:
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed
+#     MULT=5 bash calibration_size.sh --list > combos_cap_long.txt
+#     condor_submit calibration_size_long.sub
+#
+# MULT MUST BE SET IN BOTH PLACES -- when generating the list and in the job environment
+# below. The combo lines carry no multiplier; the environment variable is what selects the
+# `_long` tag and the round count. Set it in only one place and the jobs write to the
+# short tags, find the files already there, and skip everything: a silent no-op.
+#
+# CHECK ONE RUN FIRST:
+#     MULT=5 bash calibration_size.sh BNCI2014_001 50 shared 7
+#     ls .../spdnet/cap50_long/projavg/seed7/
+# THEN:
+#     python3 analysis/check_convergence.py --cap --suffix _long
+universe              = vanilla
+executable            = /bin/bash
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/calibration_size.sh $(D) $(CAP) $(ARM) $(S)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+#+MaxRuntime           = 43200
+environment = "MULT=5"
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/caplong_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/caplong_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/caplong_$(Cluster).log
+queue D, CAP, ARM, S from combos_cap_long.txt

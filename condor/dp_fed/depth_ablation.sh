@@ -63,6 +63,14 @@
 #   bash depth_ablation.sh                                 loop all (interactive ONLY)
 #
 # 4 depths x 2 heads x 3 datasets x 10 seeds = 240 runs.
+#
+# RUN THEM TO CONVERGENCE, as every other arm now is:
+#     MULT=3 bash depth_ablation.sh --list > combos_depth_long.txt
+# which writes under `epsinf_<depth>_long` and leaves the original runs untouched, so the
+# truncated and converged versions can be compared -- the difference is itself an appendix
+# line about how much the round budget was deciding.
+# The pass that answers the depth question alone (120 runs):
+#     MULT=3 HEADS="fed" bash depth_ablation.sh --list
 # If the first three depths are already running, the missing control alone is 60 runs:
 #     DEPTHS="d1narrow" bash depth_ablation.sh --list
 # The cheapest self-contained pass (90 runs):
@@ -73,6 +81,21 @@ DATASETS=(BNCI2014_001 Cho2017 Weibo2014)
 SEEDS=(7 42 123 400 800 1200 1600 2000 2400 2800)
 DEPTHS=${DEPTHS:-"d1recal d1narrow d2 d2flat"}
 HEADS=${HEADS:-"fed probe"}
+# Round budget multiplier.  MULT>1 writes under a `_long` tag and leaves the original runs
+# alone.  It exists because the depth cells inherited $T$ from the centralised convergence
+# epoch, like every other arm, and the convergence check shows the SPDNet cells were still
+# improving when they stopped.  Reporting a truncated deep model would invite the one
+# objection that matters here -- that two blocks bought nothing only because they were not
+# trained long enough, deeper models being slower to converge.
+MULT=${MULT:-1}
+# The suffix encodes the multiplier, so successive budgets live side by side:
+# MULT=3 -> _long, MULT=9 -> _x9, and so on.  That is what turns the convergence question
+# into something finite: rather than chase an absolute slope that halves every time the
+# budget triples, we show that tripling the budget twice leaves every conclusion
+# unchanged.  A reviewer can check that claim; an arbitrary tolerance they cannot.
+SUFFIX=""
+[ "$MULT" -eq 3 ] && SUFFIX="_long"
+[ "$MULT" -gt 1 ] && [ "$MULT" -ne 3 ] && SUFFIX="_x${MULT}"
 
 SCHED=cosine
 LR_MIN=1e-4
@@ -176,15 +199,15 @@ run_one() {
   local ARMDIR TAG HEAD_ARGS=()
   case "$HEAD" in
     fed)
-      ARMDIR=spdnet; TAG="epsinf_${DEPTH_TAG}"
+      ARMDIR=spdnet; TAG="epsinf_${DEPTH_TAG}${SUFFIX}"
       ;;
     fedper)
-      ARMDIR=spdnet_localfc; TAG="epsinf_${DEPTH_TAG}_headtrained"
+      ARMDIR=spdnet_localfc; TAG="epsinf_${DEPTH_TAG}_headtrained${SUFFIX}"
       HEAD_ARGS=(--local-fc --local-fc-mode trained --local-fc-epoch-grid 0
                  --spdnet-federation-mode bimap_only)
       ;;
     probe)
-      ARMDIR=spdnet_localfc; TAG="epsinf_${DEPTH_TAG}"
+      ARMDIR=spdnet_localfc; TAG="epsinf_${DEPTH_TAG}${SUFFIX}"
       HEAD_ARGS=(--local-fc --local-fc-mode frozen_init
                  --local-fc-epoch-grid "$FT_EPOCH_GRID"
                  --local-fc-selection "$FT_SELECTION"
@@ -200,8 +223,9 @@ run_one() {
     echo "SKIP  ${DATASET} ${ARMDIR}/${TAG} seed=${SEED}"
     return 0
   fi
+  local TL=$(( T * MULT ))
   echo "RUN   ${DATASET} ${ARMDIR}/${TAG} (head=${HEAD}) seed=${SEED}  "
-  echo "      dims=${DIMS}  eps=${EPS_ARGS[1]}  T=${T}  $(date -Is)"
+  echo "      dims=${DIMS}  eps=${EPS_ARGS[1]}  T=${TL} (=${MULT}x${T})  $(date -Is)"
 
   # NO DP flags: this is the non-private depth ablation.  --track-clipping records how
   # much each ReEig actually changes its input, so an inert nonlinearity is visible in
@@ -210,7 +234,7 @@ run_one() {
     --dataset "$DATASET" --task all_classes \
     --model spdnet --aggregation projavg \
     --subjects-per-client "$SPC" \
-    --rounds "$T" --local-epochs 1 --client-fraction 1.0 \
+    --rounds "$TL" --local-epochs 1 --client-fraction 1.0 \
     --resample 128 --seed "$SEED" \
     --batch-size "$B" --learning-rate "$LR" \
     --lr-schedule "$SCHED" --lr-min "$LR_MIN" \

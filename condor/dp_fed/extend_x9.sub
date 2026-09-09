@@ -1,0 +1,59 @@
+# file: condor/dp_fed/extend_rounds.sub
+#
+# RUN THE FEDERATED ARMS TO CONVERGENCE -- one condor job per run, 180 by default, no DP.
+#
+# WHY. $T$ was taken from the CENTRALISED convergence epoch, which does not transfer: one
+# round with one local epoch is not one centralised epoch. At the end of training EEGNet
+# gains 0.01--0.15 accuracy points per ten rounds while SPDNet gains 0.19--2.40, so the
+# SPDNet cells stopped while still improving. Worse for the claim, the learned trunk climbs
+# faster than the random one at the end, so the very gap the paper measures is still
+# opening. Reporting truncated runs would hand a reviewer the objection that sinks the
+# result. The centralised references are run to convergence; the federated arms must be.
+#
+# Results go under a `_long` tag, so the existing campaign is untouched and the two can be
+# compared directly -- the difference between them is itself worth an appendix line.
+#
+# REQUIRES the patched experiments/run_federated_experiment.py (--freeze-trunk,
+# --local-fc-mode) and federated/fl_config.py.
+#
+# TWO-STEP SUBMIT:
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed
+#     bash extend_rounds.sh --list > combos_x9.txt      # 360 lines
+#     condor_submit extend_rounds.sub
+#
+# THE PASS THAT DECIDES THE CLAIM (120 jobs) -- learned against random trunk, shared head:
+#     ARMS="shared shared_rnd" bash extend_rounds.sh --list > combos_x9.txt
+#
+# BOTH ARCHITECTURES ARE INCLUDED. EEGNet is flat on BNCI and Cho but still climbing on
+# Weibo2014, and a uniform protocol -- every arm trained until its tail slope falls below
+# the tolerance -- is far easier to state and defend than a per-cell budget. It is also
+# the rule the centralised references already follow.
+#
+# THE REPORTING RULE IS NOT AT ISSUE. Across the current campaign, the last round and the
+# validation-selected round differ by at most 1.2 points, usually under 0.5, with no
+# systematic sign. Reporting the accuracy at the end of the T rounds is therefore sound;
+# check_convergence.py prints that gap so the claim can be made with a number behind it.
+#
+# CHECK ONE RUN FIRST, then check the whole campaign:
+#     bash extend_rounds.sh BNCI2014_001 spdnet shared 7
+#     grep -i "rounds" .../run.log
+#     python3 analysis/check_convergence.py --suffix _long
+# Every cell must fall under the tolerance. If SPDNet still climbs, raise MULT and rerun;
+# the skip logic means only the missing cells are recomputed.
+universe              = vanilla
+executable            = /bin/bash
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/extend_rounds.sh $(D) $(M) $(ARM) $(S)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+# Three times the rounds of the original campaign, so budget accordingly.
+#+MaxRuntime           = 86400
+# ARCH selects the architecture; MULT the round multiplier.
+environment = "MULT=9"
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/x9_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/x9_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/x9_$(Cluster).log
+queue D, M, ARM, S from combos_x9.txt

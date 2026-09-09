@@ -130,8 +130,10 @@ def esc(s: str) -> str:
 
 
 def figure(root: str, ds: str, arch: str, stride: int, show_band: bool,
-           include_probe: bool) -> Optional[str]:
-    arms = list(ARMS[arch]) + (PROBE_ARMS[arch] if include_probe else [])
+           include_probe: bool, suffix: str = "") -> Optional[str]:
+    arms = [(l, a, t + suffix, g, st_)
+            for l, a, t, g, st_ in
+            list(ARMS[arch]) + (PROBE_ARMS[arch] if include_probe else [])]
     lines, legend, last_n = [], [], 0
     for label, arm, tag, agg, style in arms:
         c = mean_curve(seed_files(root, ds, arm, tag, agg))
@@ -178,7 +180,7 @@ def figure(root: str, ds: str, arch: str, stride: int, show_band: bool,
 # --------------------------------------------------------------------------- #
 #  Inspection
 # --------------------------------------------------------------------------- #
-def inspect(root: str) -> int:
+def inspect(root: str, a_suffix: str = "") -> int:
     hits = sorted(glob.glob(f"{root}/*/*/*/*/seed*/fl_results.json"))
     if not hits:
         print(f"No fl_results.json under {root}/")
@@ -199,7 +201,7 @@ def inspect(root: str) -> int:
     for ds in sorted(CHANCE):
         for arch, arms in ARMS.items():
             for label, arm, tag, agg, _ in arms:
-                n = len(seed_files(root, ds, arm, tag, agg))
+                n = len(seed_files(root, ds, arm, tag + a_suffix, agg))
                 flag = "" if n >= 2 else "   <-- too few for a curve"
                 print(f"   {ds:<14} {arch:<7} {label:<28} {n:>3} seeds{flag}")
     return 0
@@ -221,11 +223,13 @@ def main() -> int:
     p.add_argument("--include-probe", action="store_true",
                    help="also draw the probe arms -- MISLEADING: their per-round "
                         "accuracy is measured through a random head")
+    p.add_argument("--suffix", default="",
+                   help="append to every tag: _long for the MULT=3 runs, _x9 for MULT=9")
     p.add_argument("--inspect", action="store_true")
     a = p.parse_args()
 
     if a.inspect:
-        return inspect(a.root)
+        return inspect(a.root, a.suffix)
     if a.include_probe:
         print("WARNING: probe curves are measured through a random classifier until the "
               "last round; do not put them next to shared and FedPer in the paper.")
@@ -234,11 +238,12 @@ def main() -> int:
     written = []
     for ds in a.datasets:
         for arch in a.arch:
-            tex = figure(a.root, ds, arch, a.stride, a.band, a.include_probe)
+            tex = figure(a.root, ds, arch, a.stride, a.band, a.include_probe,
+                         a.suffix)
             if tex is None:
                 print(f"   (skipped {ds}/{arch}: no curve had two seeds)")
                 continue
-            name = f"curve_{ds}_{arch}.tex"
+            name = f"curve_{ds}_{arch}{a.suffix}.tex"
             open(os.path.join(a.out, name), "w").write(tex + "\n")
             written.append(name)
 
