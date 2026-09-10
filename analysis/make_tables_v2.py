@@ -36,13 +36,18 @@ from typing import Dict, List, Optional, Tuple
 DATASETS = ("BNCI2014_001", "Cho2017", "Weibo2014")
 CHANCE = {"BNCI2014_001": 25.0, "Cho2017": 50.0, "Weibo2014": 14.3}
 
+# The fully aggregated arm is named after its aggregation rule rather than called
+# "shared": ProjAvg on the Stiefel weights of SPDNet, FedAvg on the Euclidean parameters
+# of EEGNet.  One label covers both columns because the row is the same protocol; naming
+# it this way puts the standard mechanism in mirror of FedPer instead of leaving the
+# baseline unnamed.
 FACT_ROWS: List[Tuple[str, str, str]] = [
-    ("shared",      "{m}",         "epsinf"),
-    ("FedPer",      "{m}_localfc", "epsinf_headtrained"),
-    ("shared, rnd", "{m}",         "rndtrunk"),
-    ("FedPer, rnd", "{m}_localfc", "rndtrunk_headtrained"),
-    ("local",       "{m}",         "localonly"),
-    ("local, rnd",  "{m}",         "localonly_rndtrunk"),
+    ("ProjAvg / FedAvg",      "{m}",         "epsinf"),
+    ("FedPer",                "{m}_localfc", "epsinf_headtrained"),
+    ("ProjAvg / FedAvg, rnd", "{m}",         "rndtrunk"),
+    ("FedPer, rnd",           "{m}_localfc", "rndtrunk_headtrained"),
+    ("local",                 "{m}",         "localonly"),
+    ("local, rnd",            "{m}",         "localonly_rndtrunk"),
 ]
 
 DEPTH_ROWS: List[Tuple[str, str, str]] = [
@@ -249,8 +254,8 @@ def sweep(a) -> int:
     """
     for ds in DATASETS:
         print(f"\n=== {ds}   (chance {CHANCE[ds]}) ===")
-        print(f"{'cap':>6}{'shared':>9}{'FedPer':>9}{'local':>9}{'tangent':>9}"
-              f"{'sh-rnd':>9}{'fp-rnd':>9}   {'learn':>7}{'pers':>7}{'fed-loc':>9}")
+        print(f"{'cap':>6}{'avg':>9}{'FedPer':>9}{'local':>9}{'tangent':>9}"
+              f"{'avg-rnd':>9}{'fp-rnd':>9}   {'learn':>7}{'pers':>7}{'fed-loc':>9}")
         for m, agg in (("spdnet", "projavg"), ("eegnet", "fedavg")):
             print(f"  [{m}]")
             for cap in a.caps:
@@ -270,8 +275,9 @@ def sweep(a) -> int:
                 tn = st.mean(tan) if tan else float("nan")
                 print(f"{cap or 'full':>6}{sh:9.1f}{fp:9.1f}{lo:9.1f}{tn:9.1f}"
                       f"{shr:9.1f}{fpr:9.1f}   {sh-shr:7.1f}{fp-sh:7.1f}{fp-lo:9.1f}")
-    print("\nlearn = shared minus shared-random: what learning the shared representation "
-          "adds.\npers  = FedPer minus shared: what personalising the head adds."
+    print("\nlearn = aggregated minus aggregated-random: what learning the shared "
+          "representation adds.\npers  = FedPer minus aggregated (ProjAvg on SPDNet, "
+          "FedAvg on EEGNet): what personalising the head adds."
           "\nfed-loc = FedPer minus purely local: what federation adds once the head is "
           "personal.\n  If fed-loc turns positive as the cap shrinks, the shared "
           "representation earns its keep\n  in the data-poor regime and the conclusion "
@@ -314,10 +320,10 @@ def main() -> int:
     for ds in DATASETS:
         print(f"=== {ds}   (chance {CHANCE[ds]}) ===")
         head = "".join(f"{m.upper():>16}" for m, _ in models)
-        print(f"{'arm':<18}{head}")
+        print(f"{'arm':<22}{head}")
         vals: Dict[Tuple[str, str], float] = {}
         for lbl, arm, tag in rows:
-            line = f"{lbl:<18}"
+            line = f"{lbl:<22}"
             for m, agg in models:
                 mu, sd, n = cell(a.root, ds, arm.format(m=m), tag, agg, a.rule)
                 vals[(lbl, m)] = mu
@@ -326,17 +332,18 @@ def main() -> int:
 
         if not a.depth:
             pers, pool = tangent(a.root, ds, a.cap)
-            print(f"{'tangent, pooled':<18}{pool[0]:11.1f}±{pool[1]:<4.1f}"
+            print(f"{'tangent, pooled':<22}{pool[0]:11.1f}±{pool[1]:<4.1f}"
                   f"{'(no network)':>16}")
-            print(f"{'tangent, per client':<18}{pers[0]:11.1f}±{pers[1]:<4.1f}")
+            print(f"{'tangent, per client':<22}{pers[0]:11.1f}±{pers[1]:<4.1f}")
             print()
             for m, _ in models:
                 def g(x, y):
                     d = vals.get((x, m), float("nan")) - vals.get((y, m), float("nan"))
                     return d
                 # "trunk", not "BiMap": EEGNet has no BiMap, its trunk is convolutional.
-                print(f"  {m}:  learned-random (shared) {g('shared','shared, rnd'):+5.1f}"
-                      f"   personalisation {g('FedPer','shared'):+5.1f}"
+                print(f"  {m}:  learned-random (agg) "
+                      f"{g('ProjAvg / FedAvg','ProjAvg / FedAvg, rnd'):+5.1f}"
+                      f"   personalisation {g('FedPer','ProjAvg / FedAvg'):+5.1f}"
                       f"   federation over local {g('FedPer','local'):+5.1f}"
                       f"   learned trunk, locally {g('local','local, rnd'):+5.1f}")
         print()

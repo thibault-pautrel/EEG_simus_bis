@@ -3,27 +3,19 @@
 """
 Learning curves: test accuracy against communication round.
 
-ONE FIGURE PER DATASET, EIGHT CURVES.  Three factors are crossed, so three visual channels
-carry them and no two factors share a channel:
+ONE FIGURE PER DATASET, EIGHT CURVES, THREE VISUAL CHANNELS.  Colour is the architecture,
+blue for SPDNet and orange for EEGNet.  The line style is the trunk, solid when learned and
+dashed when frozen at a random initialisation.  Markers are the head scope: none for the
+fully aggregated baseline -- ProjAvg on the Stiefel weights, FedAvg on the Euclidean ones
+-- and small dots for FedPer, whose head stays on its client.  Both effects are then
+readable on one picture: the two blue solid/dashed pairs nearly coincide while the orange
+ones do not, and the marked curves sit above the unmarked ones for SPDNet but not for
+EEGNet.
 
-    warm/cool  architecture      cool = SPDNet             warm = EEGNet
-    hue+mark   head scope        blue/orange, circle       green/purple, square
-    dash       trunk state       solid = learned trunk     dashed = random init
-
-Temperature does the coarse split, so the eye separates the two architectures before it
-reads anything else; the hue inside each family then names the head scope.  Four clearly
-different colours beat four shades of two, which read as one colour printed twice.
-
-That layout keeps the paper's contrast legible even at eight curves: the blue and green
-curves stay bunched whatever the head scope, while each orange and purple solid/dashed
-pair splits apart.
-
-ON COLOUR VISION: every factor keeps a cue that survives a greyscale printer or a
-colour-blind reader.  The trunk state has the dash, the head scope has the marker shape,
-and the architecture has the cool/warm split, the one colour contrast that holds under
-every common form of colour blindness.  The palette is Okabe-Ito for the same reason (see
-PALETTE below).  --mark-encodes trunk moves the markers onto the trunk state instead, at
-the cost of leaving the head scope on colour alone; --mark-encodes none drops them.
+WHY CURVES END AT DIFFERENT ROUNDS.  Training uses the centralised schedule: the rate is
+halved after 20 rounds without a new best pooled validation accuracy, and the run stops
+after 75 such rounds, with a budget of 500.  Each curve is also truncated to the shortest
+of its ten seeds, so every plotted point is an average over the same ten runs.
 
 THE PURELY LOCAL ARMS ARE NOT DRAWN, ON PURPOSE.  They are not federated -- a "round"
 there is a local epoch with no broadcast and no aggregation -- so putting them on a
@@ -35,9 +27,7 @@ fl_results.json files.
 
     python3 analysis/make_curves.py --root fl_final_v2 --inspect
     python3 analysis/make_curves.py --root fl_final_v2 --band --out paper_figs
-    python3 analysis/make_curves.py --root fl_final_v2 --band --band-heads shared
 """
-
 from __future__ import annotations
 
 import argparse
@@ -45,66 +35,41 @@ import glob
 import json
 import os
 import statistics as st
-from typing import Dict, List, NamedTuple, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 # Per-round pooled test accuracy: the key is not identical across runner versions.
 ROUND_ACC_KEYS = ("global_test_acc", "test_acc", "global_test_accuracy", "avg_test_acc")
 
 CHANCE = {"BNCI2014_001": 25.0, "Cho2017": 50.0, "Weibo2014": 14.286}
 
-# Okabe-Ito, the palette built to stay separable under deuteranopia, protanopia and
-# tritanopia; seaborn ships nearly the same set as its "colorblind" theme, so the figures
-# still look like the rest of the seaborn-styled paper.  Two cool tones for SPDNet, two
-# warm ones for EEGNet.  Reddish purple replaces the dark red: vermillion is the one
-# Okabe-Ito pair that sits close to orange for a red-blind reader, purple never does.
-# Luminance also rises across the four, so the greyscale print keeps them apart.
-PALETTE = {
-    "spdblue": "0072B2",    # Okabe-Ito blue           -- SPDNet, shared head
-    "spdgreen": "009E73",   # Okabe-Ito bluish green   -- SPDNet, fedper head
-    "eegorange": "E69F00",  # Okabe-Ito orange         -- EEGNet, shared head
-    "eegpurple": "CC79A7",  # Okabe-Ito reddish purple -- EEGNet, fedper head
+# head scope -> (tag with a learned trunk, tag with a frozen random trunk)
+HEADS = {
+    "shared": ("epsinf", "rndtrunk"),
+    "fedper": ("epsinf_headtrained", "rndtrunk_headtrained"),
 }
 
-
-class Arch(NamedTuple):
-    label: str
-    model: str
-    agg: str
-    colours: Dict[str, str]  # head scope -> palette key
-
-
-class Scope(NamedTuple):
-    label: str
-    arm_suffix: str            # appended to the model name to form the directory arm
-    tags: Tuple[str, str]      # (learned trunk, frozen random trunk)
-    mark: str                  # used when the marker encodes the head scope
+# The fully aggregated baseline is named after its aggregation rule rather than called
+# "shared": ProjAvg for the Stiefel weights of SPDNet, FedAvg for the Euclidean parameters
+# of EEGNet.  Those are the standard mechanisms the paper is measuring against, and naming
+# them mirrors FedPer on the other side.
+AGG_NAME = {"spdnet": "ProjAvg", "eegnet": "FedAvg"}
+COLOUR = {"spdnet": "blue!70!black", "eegnet": "orange!85!black"}
+MARK = {"shared": "", "fedper": ", mark=*, mark size=0.9pt, mark repeat=6, "
+                                "mark phase=3"}
 
 
-class Trunk(NamedTuple):
-    label: str
-    which: int                 # index into Scope.tags
-    dash: str
-    mark: str                  # used when the marker encodes the trunk state
-
-
-ARCHS = [
-    Arch("SPDNet", "spdnet", "projavg", {"shared": "spdblue", "fedper": "spdgreen"}),
-    Arch("EEGNet", "eegnet", "fedavg", {"shared": "eegorange", "fedper": "eegpurple"}),
-]
-
-SCOPES = {
-    "shared": Scope("shared", "", ("epsinf", "rndtrunk"), "*"),
-    "fedper": Scope("fedper", "_localfc",
-                    ("epsinf_headtrained", "rndtrunk_headtrained"), "square*"),
-}
-
-TRUNKS = [
-    Trunk("learned trunk", 0, "solid", "*"),
-    Trunk("random trunk", 1, "densely dashed", "triangle*"),
-]
-
-BAND_OPACITY = 0.12  # eight curves means bands overlap; keep them fainter than before
-MARK_REPEAT = 4      # one marker every N plotted points, so marks annotate without crowding
+def curve_specs(head: str) -> List[Tuple[str, str, str, int, str]]:
+    """(label, arm directory, aggregation, 0 learned / 1 random, tikz style)."""
+    loc = "" if head == "shared" else "_localfc"
+    out = []
+    for model, agg in (("spdnet", "projavg"), ("eegnet", "fedavg")):
+        name = AGG_NAME[model] if head == "shared" else "FedPer"
+        for which, trunk, dash in ((0, "learned", ""), (1, "random", ", densely dashed")):
+            out.append((f"{model.upper()[:3]}Net, {name}, {trunk}".replace(
+                            "SPDNet", "SPDNet").replace("EEGNet", "EEGNet"),
+                        model + loc, agg, which,
+                        f"{COLOUR[model]}, thick{dash}{MARK[head]}"))
+    return out
 
 
 def seed_files(root: str, ds: str, arm: str, tag: str, agg: str) -> List[str]:
@@ -156,86 +121,47 @@ def esc(s: str) -> str:
     return s.replace("_", r"\_")
 
 
-def line_style(colour: str, dash: str, mark: Optional[str]) -> str:
-    """Colour names the architecture and head scope, dash the trunk, mark whatever is
-    doubling up as the non-colour cue."""
-    style = f"{colour}, thick, {dash}"
-    if mark:
-        # mark options={solid} keeps the marker from inheriting the dash pattern.
-        style += (f", mark={mark}, mark size=1.3, mark repeat={MARK_REPEAT}"
-                  ", mark phase=1, mark options={solid}")
-    return style
-
-
-def band_style(colour: str, opacity: float) -> str:
-    """Same colour as its curve, no outline, opacity low enough to read through."""
-    return f"fill={colour}, fill opacity={opacity:g}, draw=none, forget plot"
-
-
 def figure(root: str, ds: str, heads: Sequence[str], stride: int, show_band: bool,
-           band_heads: Sequence[str], suffix: str, mark_encodes: Optional[str],
-           band_opacity: float = BAND_OPACITY) -> Optional[str]:
-    bands: List[str] = []
-    curves: List[str] = []
+           suffix: str = "") -> Optional[str]:
+    lines: List[str] = []
     last_n = 0
-
-    # Scope is the outer loop so the legend reads as two blocks of four.  Later addplots
-    # sit on top, so the fedper curves overlay the shared ones; pass --heads in the other
-    # order to flip both the stacking and the legend.
-    for head in heads:
-        scope = SCOPES[head]
-        for arch in ARCHS:
-            for trunk in TRUNKS:
-                arm = arch.model + scope.arm_suffix
-                tag = scope.tags[trunk.which] + suffix
-                c = mean_curve(seed_files(root, ds, arm, tag, arch.agg))
-                if not c:
-                    continue
-                mu, sd = c
-                xs = list(range(1, len(mu) + 1))
-                last_n = max(last_n, len(mu))
-                colour = arch.colours[head]
-                if show_band and head in band_heads:
-                    bands.append(f"    \\addplot[{band_style(colour, band_opacity)}] "
-                                 "coordinates {" + band(xs, mu, sd, stride)
-                                 + "} \\closedcycle;")
-                mark = {"scope": scope.mark, "trunk": trunk.mark}.get(mark_encodes)
-                curves.append(f"    \\addplot[{line_style(colour, trunk.dash, mark)}] "
-                              "coordinates {" + coords(xs, mu, stride) + "};")
-                label = f"{arch.label} {scope.label}, {trunk.label}"
-                curves.append("    \\addlegendentry{" + esc(label) + "}")
-
-    if not curves:
+    specs = [(h, sp) for h in heads for sp in curve_specs(h)]
+    for head, (label, arm, agg, which, style) in specs:
+        tag = HEADS[head][which] + suffix
+        c = mean_curve(seed_files(root, ds, arm, tag, agg))
+        if not c:
+            continue
+        mu, sd = c
+        xs = list(range(1, len(mu) + 1))
+        last_n = max(last_n, len(mu))
+        if show_band:
+            lines.append("    \\addplot[fill=black, fill opacity=0.06, draw=none, "
+                         "forget plot] coordinates {" + band(xs, mu, sd, stride)
+                         + "} \\closedcycle;")
+        lines.append(f"    \\addplot[{style}] coordinates {{"
+                     + coords(xs, mu, stride) + "};")
+        lines.append("    \\addlegendentry{" + esc(label) + "}")
+    if not lines:
         return None
-
-    # Every band goes down before any line, otherwise a late band veils an early curve.
-    body = bands + curves
 
     ch = CHANCE.get(ds)
     if ch and last_n:
-        body.append("    \\addplot[black!45, dotted, forget plot] coordinates "
-                    f"{{(1,{ch:.2f}) ({last_n},{ch:.2f})}};")
+        lines.append("    \\addplot[black!45, dotted, forget plot] coordinates "
+                     f"{{(1,{ch:.2f}) ({last_n},{ch:.2f})}};")
 
     head_lines = [
-        f"% learning curves for {ds} -- generated by analysis/make_curves.py",
-        "% needs pgfplots and xcolor",
-        "% cool = SPDNet, warm = EEGNet; hue+marker within a family = head scope",
-        "% dash = trunk state; s.d. bands take their curve's colour",
-        "% Okabe-Ito palette: separable in greyscale and under colour blindness",
+        "% learning curves -- generated by analysis/make_curves.py",
+        "% needs pgfplots and xcolor; colour = architecture, dash = trunk state",
         "\\begin{tikzpicture}",
-    ]
-    head_lines += [f"  \\definecolor{{{name}}}{{HTML}}{{{hexcode}}}"
-                   for name, hexcode in PALETTE.items()]
-    head_lines += [
-        "  \\begin{axis}[width=\\linewidth, height=6cm,",
+        "  \\begin{axis}[width=\\linewidth, height=5.6cm,",
         "    xlabel={communication round}, ylabel={test accuracy (\\%)},",
-        "    legend style={font=\\scriptsize, at={(0.5,-0.28)}, anchor=north,",
+        "    legend style={font=\\scriptsize, at={(0.5,-0.30)}, anchor=north,",
         "                  legend columns=2, draw=none, fill=none, column sep=1.4ex},",
         "    legend cell align=left, tick label style={font=\\scriptsize},",
         "    label style={font=\\scriptsize}, grid=major,",
         "    grid style={black!12, very thin}]",
     ]
-    return "\n".join(head_lines + body + ["  \\end{axis}", "\\end{tikzpicture}"])
+    return "\n".join(head_lines + lines + ["  \\end{axis}", "\\end{tikzpicture}"])
 
 
 def inspect(root: str, suffix: str = "") -> int:
@@ -252,14 +178,11 @@ def inspect(root: str, suffix: str = "") -> int:
               "ROUND_ACC_KEYS at the top of this script.")
     print("\ncells found (a curve needs at least two seeds):")
     for ds in sorted(CHANCE):
-        for head, scope in SCOPES.items():
-            for arch in ARCHS:
-                for trunk in TRUNKS:
-                    n = len(seed_files(root, ds, arch.model + scope.arm_suffix,
-                                       scope.tags[trunk.which] + suffix, arch.agg))
-                    flag = "" if n >= 2 else "   <-- too few for a curve"
-                    name = f"{arch.label} {trunk.label}"
-                    print(f"   {ds:<14} {head:<7} {name:<24} {n:>3} seeds{flag}")
+        for head in HEADS:
+            for label, arm, agg, which, _ in curve_specs(head):
+                n = len(seed_files(root, ds, arm, HEADS[head][which] + suffix, agg))
+                flag = "" if n >= 2 else "   <-- too few for a curve"
+                print(f"   {ds:<14} {label:<28} {n:>3} seeds{flag}")
     return 0
 
 
@@ -269,26 +192,12 @@ def main() -> int:
     p.add_argument("--out", default="paper_figs")
     p.add_argument("--datasets", nargs="+", default=sorted(CHANCE))
     p.add_argument("--heads", nargs="+", default=["shared", "fedper"],
-                   choices=["shared", "fedper"],
-                   help="head scopes drawn in each figure; both by default, so one "
-                        "figure per dataset carries all eight curves")
+                   choices=["shared", "fedper"])
     p.add_argument("--stride", type=int, default=2,
                    help="keep one round in N; keeps the .tex small without changing "
                         "what the curve shows")
     p.add_argument("--band", action="store_true",
-                   help="shade mean +/- s.d. across seeds, in the curve's own colour")
-    p.add_argument("--band-heads", nargs="+", default=["shared", "fedper"],
-                   choices=["shared", "fedper"],
-                   help="restrict the bands to one head scope; eight bands at once can "
-                        "muddy the plot, four usually reads better")
-    p.add_argument("--band-opacity", type=float, default=BAND_OPACITY,
-                   help=f"fill opacity of the s.d. bands (default {BAND_OPACITY})")
-    p.add_argument("--mark-encodes", default="scope",
-                   choices=["scope", "trunk", "none"],
-                   help="what the circle/square/triangle markers stand for. 'scope' "
-                        "(default) gives the head scope a cue that survives colour-blind "
-                        "vision and greyscale; 'trunk' doubles up the dash pattern "
-                        "instead; 'none' drops the markers")
+                   help="shade mean +/- s.d. across seeds")
     p.add_argument("--suffix", default="",
                    help="append to every tag, e.g. _cap50 for a scarce-data regime")
     p.add_argument("--inspect", action="store_true")
@@ -300,14 +209,14 @@ def main() -> int:
     os.makedirs(a.out, exist_ok=True)
     written = []
     for ds in a.datasets:
-        tex = figure(a.root, ds, a.heads, a.stride, a.band, a.band_heads,
-                     a.suffix, a.mark_encodes, a.band_opacity)
+        tex = figure(a.root, ds, a.heads, a.stride, a.band, a.suffix)
         if tex is None:
             print(f"   (skipped {ds}: no curve had two seeds)")
             continue
         name = f"curve_{ds}{a.suffix}.tex"
         open(os.path.join(a.out, name), "w").write(tex + "\n")
         written.append(name)
+
     if not written:
         print("nothing written -- run --inspect to see which cells are missing")
         return 1
