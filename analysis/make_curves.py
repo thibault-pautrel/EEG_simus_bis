@@ -42,6 +42,24 @@ ROUND_ACC_KEYS = ("global_test_acc", "test_acc", "global_test_accuracy", "avg_te
 
 CHANCE = {"BNCI2014_001": 25.0, "Cho2017": 50.0, "Weibo2014": 14.286}
 
+# Purely local arms, drawn only with --with-local.  They are not federated -- one model
+# per client, trained alone -- so putting them beside the federated curves unasked would
+# read as another federated arm.
+LOCAL_ARMS: Dict[str, List[Tuple[str, str, str, str, str]]] = {
+    "spdnet": [
+        ("local, learned trunk", "spdnet", "localonly",
+         "projavg", "black!70, thick, dash dot"),
+        ("local, random trunk",  "spdnet", "localonly_rndtrunk",
+         "projavg", "black!30, thick, dash dot"),
+    ],
+    "eegnet": [
+        ("local, learned trunk", "eegnet", "localonly",
+         "fedavg", "black!70, thick, dash dot"),
+        ("local, random trunk",  "eegnet", "localonly_rndtrunk",
+         "fedavg", "black!30, thick, dash dot"),
+    ],
+}
+
 # (label, arm directory, tag, aggregation, tikz style)
 ARMS: Dict[str, List[Tuple[str, str, str, str, str]]] = {
     "spdnet": [
@@ -130,10 +148,14 @@ def esc(s: str) -> str:
 
 
 def figure(root: str, ds: str, arch: str, stride: int, show_band: bool,
-           include_probe: bool, suffix: str = "") -> Optional[str]:
-    arms = [(l, a, t + suffix, g, st_)
-            for l, a, t, g, st_ in
-            list(ARMS[arch]) + (PROBE_ARMS[arch] if include_probe else [])]
+           include_probe: bool, suffix: str = "",
+           with_local: bool = False) -> Optional[str]:
+    base = list(ARMS[arch])
+    if with_local:
+        base += LOCAL_ARMS[arch]
+    if include_probe:
+        base += PROBE_ARMS[arch]
+    arms = [(l, a, t + suffix, g, st_) for l, a, t, g, st_ in base]
     lines, legend, last_n = [], [], 0
     for label, arm, tag, agg, style in arms:
         c = mean_curve(seed_files(root, ds, arm, tag, agg))
@@ -223,6 +245,8 @@ def main() -> int:
     p.add_argument("--include-probe", action="store_true",
                    help="also draw the probe arms -- MISLEADING: their per-round "
                         "accuracy is measured through a random head")
+    p.add_argument("--with-local", action="store_true",
+                   help="also draw the purely local arms (no broadcast, no aggregation)")
     p.add_argument("--suffix", default="",
                    help="append to every tag: _long for the MULT=3 runs, _x9 for MULT=9")
     p.add_argument("--inspect", action="store_true")
@@ -239,11 +263,12 @@ def main() -> int:
     for ds in a.datasets:
         for arch in a.arch:
             tex = figure(a.root, ds, arch, a.stride, a.band, a.include_probe,
-                         a.suffix)
+                         a.suffix, a.with_local)
             if tex is None:
                 print(f"   (skipped {ds}/{arch}: no curve had two seeds)")
                 continue
-            name = f"curve_{ds}_{arch}{a.suffix}.tex"
+            tail = "_local" if a.with_local else ""
+            name = f"curve_{ds}_{arch}{a.suffix}{tail}.tex"
             open(os.path.join(a.out, name), "w").write(tex + "\n")
             written.append(name)
 

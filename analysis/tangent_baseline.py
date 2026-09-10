@@ -53,9 +53,9 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 DATASETS = {
     # dataset      : (subjects_per_client, batch_size)
-    "BNCI2014_001": (3, 96),
-    "Cho2017":      (2, 32),
-    "Weibo2014":    (2, 96),
+    "BNCI2014_001": (1, 96),
+    "Cho2017":      (1, 32),
+    "Weibo2014":    (1, 96),
 }
 SEEDS = (7, 42, 123, 400, 800, 1200, 1600, 2000, 2400, 2800)
 
@@ -126,10 +126,14 @@ def _fit_predict(xtr, ytr, xte, C: float, standardize: bool = True) -> np.ndarra
     return clf.predict(xte)
 
 
-# Reaching well below 1: the tangent features are d(d+1)/2 wide -- 253 on BNCI but 2080
-# on Cho and 1830 on Weibo -- against a few hundred trials per client, so the useful
-# regularisation sits at the strong end and a grid starting at 0.01 would clip it.
-_C_GRID = (1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0)
+# Twelve decades, and every one of them is needed.  The tangent features are d(d+1)/2 wide
+# -- 253 on BNCI but 2080 on Cho and 1830 on Weibo -- against as few as ten trials per
+# client in the scarce-data regime, so the useful penalty sits far into the strong end.  At
+# the other extreme, subjects whose classes separate cleanly select the weakest penalty on
+# offer.  A narrower grid clips one side or the other, and a selection sitting at an edge
+# is not a selection: pick_lr-style edge warnings do not exist here, so the grid is made
+# wide enough that the optimum is interior on every dataset and every regime.
+_C_GRID = (1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0, 1e2, 1e3, 1e4, 1e5)
 
 
 def run_one(dataset: str, seed: int, *, device=None,

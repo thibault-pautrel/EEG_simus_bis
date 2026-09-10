@@ -60,6 +60,13 @@ CELLS: List[Tuple[str, str, str, str]] = [
     ("EEGNet random,  shared", "eegnet",         "rndtrunk",            "fedavg"),
     ("EEGNet random,  FedPer", "eegnet_localfc", "rndtrunk_headtrained","fedavg"),
     ("EEGNet random,  probe",  "eegnet_localfc", "rndtrunk",            "fedavg"),
+    # Purely local arms: no broadcast, no aggregation.  Each client stops on its own
+    # validation split, so a run ends when they all have; a long run here means some
+    # client never plateaued, not that the pooled budget was short.
+    ("SPDNet local",           "spdnet",         "localonly",           "projavg"),
+    ("SPDNet local,   random", "spdnet",         "localonly_rndtrunk",  "projavg"),
+    ("EEGNet local",           "eegnet",         "localonly",           "fedavg"),
+    ("EEGNet local,   random", "eegnet",         "localonly_rndtrunk",  "fedavg"),
 ]
 
 # The scarce-calibration arms.  They are the worst case for the round budget: capping a
