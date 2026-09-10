@@ -35,7 +35,7 @@
 # 3 jobs, minutes each (no training; it loads covariances and takes eigenvalues).
 set -uo pipefail
 
-DATASETS=(BNCI2014_001 Cho2017 Weibo2014)
+DATASETS=(Schirrmeister2017 BNCI2014_001 Cho2017 Weibo2014)
 PCT=${PCT:-15}
 MAX_SUBJECTS=${MAX_SUBJECTS:-5}
 MAX_SAMPLES=${MAX_SAMPLES:-2000}
@@ -46,6 +46,7 @@ h1_of() {
     BNCI2014_001) echo 16 ;;
     Cho2017)      echo 16 ;;
     Weibo2014)    echo 20 ;;
+    Schirrmeister2017) echo 16 ;;
     *) echo "" ;;
   esac
 }

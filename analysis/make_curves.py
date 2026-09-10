@@ -40,7 +40,8 @@ from typing import List, Optional, Sequence, Tuple
 # Per-round pooled test accuracy: the key is not identical across runner versions.
 ROUND_ACC_KEYS = ("global_test_acc", "test_acc", "global_test_accuracy", "avg_test_acc")
 
-CHANCE = {"BNCI2014_001": 25.0, "Cho2017": 50.0, "Weibo2014": 14.286}
+CHANCE = {"Schirrmeister2017": 25.0, "BNCI2014_001": 25.0, "Cho2017": 50.0,
+          "Weibo2014": 14.286}
 
 # head scope -> (tag with a learned trunk, tag with a frozen random trunk)
 HEADS = {

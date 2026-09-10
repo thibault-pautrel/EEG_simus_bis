@@ -33,8 +33,9 @@ import json
 import statistics as st
 from typing import Dict, List, Optional, Tuple
 
-DATASETS = ("BNCI2014_001", "Cho2017", "Weibo2014")
-CHANCE = {"BNCI2014_001": 25.0, "Cho2017": 50.0, "Weibo2014": 14.3}
+DATASETS = ("Schirrmeister2017", "BNCI2014_001", "Cho2017", "Weibo2014")
+CHANCE = {"Schirrmeister2017": 25.0, "BNCI2014_001": 25.0, "Cho2017": 50.0,
+          "Weibo2014": 14.3}
 
 # The fully aggregated arm is named after its aggregation rule rather than called
 # "shared": ProjAvg on the Stiefel weights of SPDNet, FedAvg on the Euclidean parameters

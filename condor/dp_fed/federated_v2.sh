@@ -44,7 +44,7 @@
 #          GROUP=depth      1 model  x 8 arms x 3 datasets x 10 seeds = 240
 set -uo pipefail
 
-DATASETS=(BNCI2014_001 Cho2017 Weibo2014)
+DATASETS=(Schirrmeister2017 BNCI2014_001 Cho2017 Weibo2014)
 SEEDS=(7 42 123 400 800 1200 1600 2000 2400 2800)
 GROUP=${GROUP:-factorial}
 
@@ -94,6 +94,7 @@ cfg() {
     BNCI2014_001) echo "24 16 8e-5 154 64 236" ;;
     Cho2017)      echo "32 16 6e-5 106 32 207" ;;
     Weibo2014)    echo "16 20 2e-5 172 64 202" ;;
+    Schirrmeister2017) echo "32 16 4e-6 154 64 236" ;;
     *) echo "" ;;
   esac
 }
@@ -108,6 +109,8 @@ lr_of() {
     # BNCI2014_001/spdnet was at the LOWER EDGE of the grid and every rate scored within
     # two points of every other, so it was re-swept downwards; fill it from that second
     # sweep before running anything.
+    Schirrmeister2017/spdnet) echo "" ;;
+    Schirrmeister2017/eegnet) echo "" ;;
     BNCI2014_001/spdnet) echo "0.003" ;;
     Cho2017/spdnet)      echo "0.06" ;;
     Weibo2014/spdnet)    echo "0.03" ;;
@@ -124,10 +127,12 @@ lr_of() {
 # paper's conclusion would turn on an artefact.
 lr_local_of() {
   case "$1/$2" in
-    BNCI2014_001/spdnet) echo "0.01" ;;
+    Schirrmeister2017/spdnet) echo "" ;;
+    Schirrmeister2017/eegnet) echo "" ;;
+    BNCI2014_001/spdnet) echo "0.01"  ;;
     Cho2017/spdnet)      echo "0.003" ;;
     Weibo2014/spdnet)    echo "0.003" ;;
-    BNCI2014_001/eegnet) echo "0.01" ;;
+    BNCI2014_001/eegnet) echo "0.01"  ;;
     Cho2017/eegnet)      echo "0.003" ;;
     Weibo2014/eegnet)    echo "0.003" ;;
     *) echo "" ;;

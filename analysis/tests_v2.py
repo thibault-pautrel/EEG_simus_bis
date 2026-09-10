@@ -34,7 +34,7 @@ import json
 import statistics as st
 from typing import Dict, List, Optional, Tuple
 
-DATASETS = ("BNCI2014_001", "Cho2017", "Weibo2014")
+DATASETS = ("Schirrmeister2017", "BNCI2014_001", "Cho2017", "Weibo2014")
 MODELS = (("spdnet", "projavg"), ("eegnet", "fedavg"))
 
 CONTRASTS: List[Tuple[str, str, str, str, str]] = [

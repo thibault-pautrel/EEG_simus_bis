@@ -34,7 +34,7 @@
 # 5 or 4 rates x 2 models x 3 datasets x 3 seeds = 81 runs.
 set -uo pipefail
 
-DATASETS=(BNCI2014_001 Cho2017 Weibo2014)
+DATASETS=(Schirrmeister2017 BNCI2014_001 Cho2017 Weibo2014)
 SEEDS=(7 42 123)
 MODELS=${MODELS:-"spdnet eegnet"}
 # SPDNet needs a much larger rate than centralised; EEGNet less so.  Both grids bracket
@@ -59,6 +59,10 @@ case "$SWEEP_ARM" in
 esac
 
 SPC=1                      # one subject per client, for the whole v2 campaign
+# Restrict the sweep to a subset of subjects.  Selecting a rate is a ranking problem, not
+# a measurement, so half a cohort is enough and halves the compute -- but these runs must
+# then never be reported: their clients are not the campaign's.
+SUBJECTS=${SUBJECTS:-}
 # Plateau halving plus early stopping, mirroring the centralised protocol: the rate is
 # halved after PATIENCE rounds without a new best validation accuracy, and the run stops
 # after STOP such rounds.  T = 500 is a BUDGET, not a guarantee -- a run that reaches it
@@ -79,6 +83,7 @@ cfg() {
     BNCI2014_001) echo "24 16 8e-5 154 64 236" ;;
     Cho2017)      echo "32 16 6e-5 106 32 207" ;;
     Weibo2014)    echo "16 20 2e-5 172 64 202" ;;
+    Schirrmeister2017) echo "32 16 4e-6 154 64 236" ;;
     *) echo "" ;;
   esac
 }
@@ -133,8 +138,15 @@ run_one() {
   fi
   echo "RUN   ${DATASET} ${MODEL} ${SWEEP_ARM} lr=${LR} seed=${SEED}  B=${B} T=${T}  $(date -Is)"
 
+  # Commas or spaces both work.  HTCondor's `environment` separates variables on
+  # spaces, so a space-separated list has to be quoted as SUBJECTS='1 2 3'; commas
+  # avoid the quoting question entirely and are what the .sub below uses.
+  local SUBJ_ARG=()
+  [ -n "$SUBJECTS" ] && SUBJ_ARG=(--subjects ${SUBJECTS//,/ })
+
   python experiments/run_federated_experiment.py \
     --dataset "$DATASET" --task all_classes \
+    "${SUBJ_ARG[@]}" \
     --subjects-per-client "$SPC" \
     --rounds "$T" --local-epochs 1 --client-fraction 1.0 \
     --resample 128 --seed "$SEED" \

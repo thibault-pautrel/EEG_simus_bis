@@ -43,7 +43,7 @@
 # 3 datasets x 10 seeds = 30 runs, minutes each: the MOABB load dominates.
 set -uo pipefail
 
-DATASETS=(BNCI2014_001 Cho2017 Weibo2014)
+DATASETS=(Schirrmeister2017 BNCI2014_001 Cho2017 Weibo2014)
 SEEDS=(7 42 123 400 800 1200 1600 2000 2400 2800)
 SPC=${SPC:-1}          # subjects per client; MUST match the federated campaign
 STD=${STD:-0}          # 0 = raw features (reported), 1 = standardised (appendix)

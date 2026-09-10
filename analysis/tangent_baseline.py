@@ -53,9 +53,10 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 DATASETS = {
     # dataset      : (subjects_per_client, batch_size)
-    "BNCI2014_001": (1, 96),
-    "Cho2017":      (1, 32),
-    "Weibo2014":    (1, 96),
+    "BNCI2014_001": (3, 96),
+    "Cho2017":      (2, 32),
+    "Weibo2014":    (2, 96),
+    "Schirrmeister2017": (1, 32),
 }
 SEEDS = (7, 42, 123, 400, 800, 1200, 1600, 2000, 2400, 2800)
 

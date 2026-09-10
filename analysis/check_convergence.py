@@ -95,7 +95,7 @@ DEPTH_CELLS: List[Tuple[str, str, str, str]] = [
     ("depth d2flat,   probe",   "spdnet_localfc", "epsinf_d2flat",    "projavg"),
 ]
 
-DATASETS = ("BNCI2014_001", "Cho2017", "Weibo2014")
+DATASETS = ("Schirrmeister2017", "BNCI2014_001", "Cho2017", "Weibo2014")
 
 
 def round_series(path: str) -> Optional[List[float]]:
