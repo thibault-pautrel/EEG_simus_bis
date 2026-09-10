@@ -6,15 +6,24 @@ Learning curves: test accuracy against communication round.
 ONE FIGURE PER DATASET, EIGHT CURVES.  Three factors are crossed, so three visual channels
 carry them and no two factors share a channel:
 
-    hue        architecture      blue = SPDNet          orange = EEGNet
-    shade      head scope        dark = shared head     light = fedper (local head)
-    dash+mark  trunk state       solid/circle = learned dashed/triangle = random init
+    warm/cool  architecture      cool = SPDNet             warm = EEGNet
+    hue+mark   head scope        blue/orange, circle       green/purple, square
+    dash       trunk state       solid = learned trunk     dashed = random init
 
-The mark is redundant with the shade on purpose: dark-vs-light is the weakest of the three
-distinctions on a projector or in greyscale, so the marker gives a second way to read it.
+Temperature does the coarse split, so the eye separates the two architectures before it
+reads anything else; the hue inside each family then names the head scope.  Four clearly
+different colours beat four shades of two, which read as one colour printed twice.
 
-That layout keeps the paper's contrast legible even at eight curves: the blue family stays
-bunched whatever the head scope, while each orange solid/dashed pair splits apart.
+That layout keeps the paper's contrast legible even at eight curves: the blue and green
+curves stay bunched whatever the head scope, while each orange and purple solid/dashed
+pair splits apart.
+
+ON COLOUR VISION: every factor keeps a cue that survives a greyscale printer or a
+colour-blind reader.  The trunk state has the dash, the head scope has the marker shape,
+and the architecture has the cool/warm split, the one colour contrast that holds under
+every common form of colour blindness.  The palette is Okabe-Ito for the same reason (see
+PALETTE below).  --mark-encodes trunk moves the markers onto the trunk state instead, at
+the cost of leaving the head scope on colour alone; --mark-encodes none drops them.
 
 THE PURELY LOCAL ARMS ARE NOT DRAWN, ON PURPOSE.  They are not federated -- a "round"
 there is a local epoch with no broadcast and no aggregation -- so putting them on a
@@ -43,15 +52,17 @@ ROUND_ACC_KEYS = ("global_test_acc", "test_acc", "global_test_accuracy", "avg_te
 
 CHANCE = {"BNCI2014_001": 25.0, "Cho2017": 50.0, "Weibo2014": 14.286}
 
-# Seaborn-flavoured palette, emitted as \definecolor inside every fragment so each .tex
-# stays self-contained.  Dark tones are seaborn "deep"; the light tones sit between "deep"
-# and "pastel" -- true pastel (blue A1C9F4, orange FFB482) washes out in print, but if you
-# want a wider shade gap those two hexes drop straight in here.
+# Okabe-Ito, the palette built to stay separable under deuteranopia, protanopia and
+# tritanopia; seaborn ships nearly the same set as its "colorblind" theme, so the figures
+# still look like the rest of the seaborn-styled paper.  Two cool tones for SPDNet, two
+# warm ones for EEGNet.  Reddish purple replaces the dark red: vermillion is the one
+# Okabe-Ito pair that sits close to orange for a red-blind reader, purple never does.
+# Luminance also rises across the four, so the greyscale print keeps them apart.
 PALETTE = {
-    "spdshared": "4C72B0",  # seaborn deep blue
-    "spdfedper": "7FADDC",  # same hue, lightened
-    "eegshared": "DD8452",  # seaborn deep orange
-    "eegfedper": "F0A56B",  # same hue, lightened
+    "spdblue": "0072B2",    # Okabe-Ito blue           -- SPDNet, shared head
+    "spdgreen": "009E73",   # Okabe-Ito bluish green   -- SPDNet, fedper head
+    "eegorange": "E69F00",  # Okabe-Ito orange         -- EEGNet, shared head
+    "eegpurple": "CC79A7",  # Okabe-Ito reddish purple -- EEGNet, fedper head
 }
 
 
@@ -66,23 +77,25 @@ class Scope(NamedTuple):
     label: str
     arm_suffix: str            # appended to the model name to form the directory arm
     tags: Tuple[str, str]      # (learned trunk, frozen random trunk)
+    mark: str                  # used when the marker encodes the head scope
 
 
 class Trunk(NamedTuple):
     label: str
     which: int                 # index into Scope.tags
     dash: str
-    mark: str
+    mark: str                  # used when the marker encodes the trunk state
 
 
 ARCHS = [
-    Arch("SPDNet", "spdnet", "projavg", {"shared": "spdshared", "fedper": "spdfedper"}),
-    Arch("EEGNet", "eegnet", "fedavg", {"shared": "eegshared", "fedper": "eegfedper"}),
+    Arch("SPDNet", "spdnet", "projavg", {"shared": "spdblue", "fedper": "spdgreen"}),
+    Arch("EEGNet", "eegnet", "fedavg", {"shared": "eegorange", "fedper": "eegpurple"}),
 ]
 
 SCOPES = {
-    "shared": Scope("shared", "", ("epsinf", "rndtrunk")),
-    "fedper": Scope("fedper", "_localfc", ("epsinf_headtrained", "rndtrunk_headtrained")),
+    "shared": Scope("shared", "", ("epsinf", "rndtrunk"), "*"),
+    "fedper": Scope("fedper", "_localfc",
+                    ("epsinf_headtrained", "rndtrunk_headtrained"), "square*"),
 }
 
 TRUNKS = [
@@ -143,12 +156,13 @@ def esc(s: str) -> str:
     return s.replace("_", r"\_")
 
 
-def line_style(colour: str, trunk: Trunk, marks: bool) -> str:
-    """Hue+shade from the palette, dash and marker from the trunk state."""
-    style = f"{colour}, thick, {trunk.dash}"
-    if marks:
+def line_style(colour: str, dash: str, mark: Optional[str]) -> str:
+    """Colour names the architecture and head scope, dash the trunk, mark whatever is
+    doubling up as the non-colour cue."""
+    style = f"{colour}, thick, {dash}"
+    if mark:
         # mark options={solid} keeps the marker from inheriting the dash pattern.
-        style += (f", mark={trunk.mark}, mark size=1.3, mark repeat={MARK_REPEAT}"
+        style += (f", mark={mark}, mark size=1.3, mark repeat={MARK_REPEAT}"
                   ", mark phase=1, mark options={solid}")
     return style
 
@@ -159,7 +173,7 @@ def band_style(colour: str, opacity: float) -> str:
 
 
 def figure(root: str, ds: str, heads: Sequence[str], stride: int, show_band: bool,
-           band_heads: Sequence[str], suffix: str, marks: bool,
+           band_heads: Sequence[str], suffix: str, mark_encodes: Optional[str],
            band_opacity: float = BAND_OPACITY) -> Optional[str]:
     bands: List[str] = []
     curves: List[str] = []
@@ -185,7 +199,8 @@ def figure(root: str, ds: str, heads: Sequence[str], stride: int, show_band: boo
                     bands.append(f"    \\addplot[{band_style(colour, band_opacity)}] "
                                  "coordinates {" + band(xs, mu, sd, stride)
                                  + "} \\closedcycle;")
-                curves.append(f"    \\addplot[{line_style(colour, trunk, marks)}] "
+                mark = {"scope": scope.mark, "trunk": trunk.mark}.get(mark_encodes)
+                curves.append(f"    \\addplot[{line_style(colour, trunk.dash, mark)}] "
                               "coordinates {" + coords(xs, mu, stride) + "};")
                 label = f"{arch.label} {scope.label}, {trunk.label}"
                 curves.append("    \\addlegendentry{" + esc(label) + "}")
@@ -204,8 +219,9 @@ def figure(root: str, ds: str, heads: Sequence[str], stride: int, show_band: boo
     head_lines = [
         f"% learning curves for {ds} -- generated by analysis/make_curves.py",
         "% needs pgfplots and xcolor",
-        "% hue = architecture, shade = head scope, dash+mark = trunk state",
-        "% s.d. bands take the colour of the curve they belong to",
+        "% cool = SPDNet, warm = EEGNet; hue+marker within a family = head scope",
+        "% dash = trunk state; s.d. bands take their curve's colour",
+        "% Okabe-Ito palette: separable in greyscale and under colour blindness",
         "\\begin{tikzpicture}",
     ]
     head_lines += [f"  \\definecolor{{{name}}}{{HTML}}{{{hexcode}}}"
@@ -267,9 +283,12 @@ def main() -> int:
                         "muddy the plot, four usually reads better")
     p.add_argument("--band-opacity", type=float, default=BAND_OPACITY,
                    help=f"fill opacity of the s.d. bands (default {BAND_OPACITY})")
-    p.add_argument("--no-marks", action="store_true",
-                   help="drop the circle/triangle markers and let the dash pattern alone "
-                        "carry the trunk state")
+    p.add_argument("--mark-encodes", default="scope",
+                   choices=["scope", "trunk", "none"],
+                   help="what the circle/square/triangle markers stand for. 'scope' "
+                        "(default) gives the head scope a cue that survives colour-blind "
+                        "vision and greyscale; 'trunk' doubles up the dash pattern "
+                        "instead; 'none' drops the markers")
     p.add_argument("--suffix", default="",
                    help="append to every tag, e.g. _cap50 for a scarce-data regime")
     p.add_argument("--inspect", action="store_true")
@@ -282,7 +301,7 @@ def main() -> int:
     written = []
     for ds in a.datasets:
         tex = figure(a.root, ds, a.heads, a.stride, a.band, a.band_heads,
-                     a.suffix, not a.no_marks, a.band_opacity)
+                     a.suffix, a.mark_encodes, a.band_opacity)
         if tex is None:
             print(f"   (skipped {ds}: no curve had two seeds)")
             continue
