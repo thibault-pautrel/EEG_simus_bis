@@ -3,11 +3,14 @@
 """
 Learning curves: test accuracy against communication round.
 
-ONE FIGURE PER (dataset, head scope), FOUR CURVES.  Colour carries the architecture, blue
-for SPDNet and orange for EEGNet; the line style carries the trunk state, solid when it is
-learned and dashed when it is frozen at a random initialisation.  That is the paper's
-contrast in a single picture: the two blue curves nearly coincide while the two orange
-ones are far apart.
+ONE FIGURE PER (dataset, head scope), FOUR CURVES.  Colour carries the architecture, a
+seaborn-style blue for SPDNet and a seaborn-style orange for EEGNet; the line style carries
+the trunk state, solid when it is learned and dashed when it is frozen at a random
+initialisation.  That is the paper's contrast in a single picture: the two blue curves
+nearly coincide while the two orange ones are far apart.
+
+The +/- s.d. band of a curve is drawn in that curve's own colour at low opacity, so a band
+can never be mistaken for the wrong arm.
 
 THE PURELY LOCAL ARMS ARE NOT DRAWN, ON PURPOSE.  They are not federated -- a "round"
 there is a local epoch with no broadcast and no aggregation -- so putting them on a
@@ -20,6 +23,7 @@ fl_results.json files.
     python3 analysis/make_curves.py --root fl_final_v2 --inspect
     python3 analysis/make_curves.py --root fl_final_v2 --band --out paper_figs
 """
+
 from __future__ import annotations
 
 import argparse
@@ -40,14 +44,21 @@ HEADS = {
     "fedper": ("epsinf_headtrained", "rndtrunk_headtrained"),
 }
 
-# (label, model, aggregation, which tag (0 learned / 1 random), tikz style)
-CURVES: List[Tuple[str, str, str, int, str]] = [
-    ("SPDNet, learned trunk", "spdnet", "projavg", 0, "blue!70!black, thick"),
-    ("SPDNet, random trunk",  "spdnet", "projavg", 1,
-     "blue!70!black, thick, densely dashed"),
-    ("EEGNet, learned trunk", "eegnet", "fedavg",  0, "orange!85!black, thick"),
-    ("EEGNet, random trunk",  "eegnet", "fedavg",  1,
-     "orange!85!black, thick, densely dashed"),
+# Seaborn "deep" palette, defined once and emitted as \definecolor inside every fragment so
+# each .tex stays self-contained.  Change a hex here and both the curve and its band move.
+PALETTE = {
+    "snsblue": "4C72B0",    # seaborn deep blue
+    "snsorange": "DD8452",  # seaborn deep orange
+}
+
+BAND_OPACITY = 0.18  # the band must stay clearly lighter than the line it belongs to
+
+# (label, model, aggregation, which tag (0 learned / 1 random), colour, dash pattern)
+CURVES: List[Tuple[str, str, str, int, str, str]] = [
+    ("SPDNet, learned trunk", "spdnet", "projavg", 0, "snsblue", "solid"),
+    ("SPDNet, random trunk", "spdnet", "projavg", 1, "snsblue", "densely dashed"),
+    ("EEGNet, learned trunk", "eegnet", "fedavg", 0, "snsorange", "solid"),
+    ("EEGNet, random trunk", "eegnet", "fedavg", 1, "snsorange", "densely dashed"),
 ]
 
 
@@ -100,12 +111,22 @@ def esc(s: str) -> str:
     return s.replace("_", r"\_")
 
 
+def line_style(colour: str, dash: str) -> str:
+    """Curve style: colour from the palette, thickness fixed, dash carries trunk state."""
+    return f"{colour}, thick, {dash}"
+
+
+def band_style(colour: str, opacity: float) -> str:
+    """Same colour as its curve, no outline, opacity low enough to read through."""
+    return f"fill={colour}, fill opacity={opacity:g}, draw=none, forget plot"
+
+
 def figure(root: str, ds: str, head: str, stride: int, show_band: bool,
-           suffix: str = "") -> Optional[str]:
+           suffix: str = "", band_opacity: float = BAND_OPACITY) -> Optional[str]:
     loc = "" if head == "shared" else "_localfc"
     lines: List[str] = []
     last_n = 0
-    for label, model, agg, which, style in CURVES:
+    for label, model, agg, which, colour, dash in CURVES:
         arm = model + loc
         tag = HEADS[head][which] + suffix
         c = mean_curve(seed_files(root, ds, arm, tag, agg))
@@ -115,24 +136,26 @@ def figure(root: str, ds: str, head: str, stride: int, show_band: bool,
         xs = list(range(1, len(mu) + 1))
         last_n = max(last_n, len(mu))
         if show_band:
-            lines.append("    \\addplot[fill=black, fill opacity=0.06, draw=none, "
-                         "forget plot] coordinates {" + band(xs, mu, sd, stride)
-                         + "} \\closedcycle;")
-        lines.append(f"    \\addplot[{style}] coordinates {{"
+            lines.append(f"    \\addplot[{band_style(colour, band_opacity)}] coordinates {{"
+                         + band(xs, mu, sd, stride) + "} \\closedcycle;")
+        lines.append(f"    \\addplot[{line_style(colour, dash)}] coordinates {{"
                      + coords(xs, mu, stride) + "};")
         lines.append("    \\addlegendentry{" + esc(label) + "}")
     if not lines:
         return None
-
     ch = CHANCE.get(ds)
     if ch and last_n:
         lines.append("    \\addplot[black!45, dotted, forget plot] coordinates "
                      f"{{(1,{ch:.2f}) ({last_n},{ch:.2f})}};")
-
     head_lines = [
         "% learning curves -- generated by analysis/make_curves.py",
         "% needs pgfplots and xcolor; colour = architecture, dash = trunk state",
+        "% the s.d. band of a curve is that curve's colour at low opacity",
         "\\begin{tikzpicture}",
+    ]
+    head_lines += [f"  \\definecolor{{{name}}}{{HTML}}{{{hexcode}}}"
+                   for name, hexcode in PALETTE.items()]
+    head_lines += [
         "  \\begin{axis}[width=\\linewidth, height=5cm,",
         "    xlabel={communication round}, ylabel={test accuracy (\\%)},",
         "    legend style={font=\\scriptsize, at={(0.5,-0.30)}, anchor=north,",
@@ -160,7 +183,7 @@ def inspect(root: str, suffix: str = "") -> int:
     for ds in sorted(CHANCE):
         for head in HEADS:
             loc = "" if head == "shared" else "_localfc"
-            for label, model, agg, which, _ in CURVES:
+            for label, model, agg, which, _colour, _dash in CURVES:
                 n = len(seed_files(root, ds, model + loc,
                                    HEADS[head][which] + suffix, agg))
                 flag = "" if n >= 2 else "   <-- too few for a curve"
@@ -179,7 +202,9 @@ def main() -> int:
                    help="keep one round in N; keeps the .tex small without changing "
                         "what the curve shows")
     p.add_argument("--band", action="store_true",
-                   help="shade mean +/- s.d. across seeds")
+                   help="shade mean +/- s.d. across seeds, in the curve's own colour")
+    p.add_argument("--band-opacity", type=float, default=BAND_OPACITY,
+                   help="fill opacity of the s.d. bands (default 0.18)")
     p.add_argument("--suffix", default="",
                    help="append to every tag, e.g. _cap50 for a scarce-data regime")
     p.add_argument("--inspect", action="store_true")
@@ -192,14 +217,14 @@ def main() -> int:
     written = []
     for ds in a.datasets:
         for head in a.heads:
-            tex = figure(a.root, ds, head, a.stride, a.band, a.suffix)
+            tex = figure(a.root, ds, head, a.stride, a.band, a.suffix,
+                         a.band_opacity)
             if tex is None:
                 print(f"   (skipped {ds}/{head}: no curve had two seeds)")
                 continue
             name = f"curve_{ds}_{head}{a.suffix}.tex"
             open(os.path.join(a.out, name), "w").write(tex + "\n")
             written.append(name)
-
     if not written:
         print("nothing written -- run --inspect to see which cells are missing")
         return 1
