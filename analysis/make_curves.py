@@ -1,32 +1,24 @@
 #!/usr/bin/env python3
 # file: analysis/make_curves.py
 """
-Learning curves for the non-private factorial paper: test accuracy against
-communication round.
+Learning curves: test accuracy against communication round.
 
-NO TRAINING ENVIRONMENT NEEDED.  Standard library only -- json, glob, statistics,
-argparse.  Everything it needs is already inside the fl_results.json files, so it runs on
-a login node or a laptop and must not be made to depend on the venv that produced the
-runs.
+ONE FIGURE PER (dataset, head scope), FOUR CURVES.  Colour carries the architecture, blue
+for SPDNet and orange for EEGNet; the line style carries the trunk state, solid when it is
+learned and dashed when it is frozen at a random initialisation.  That is the paper's
+contrast in a single picture: the two blue curves nearly coincide while the two orange
+ones are far apart.
 
-WHY THE PROBE ARM IS EXCLUDED.  In the probe cells the head is pinned at a random
-initialisation for the whole of training and fitted only after the last round, so the
-per-round accuracy in round_history is measured THROUGH A RANDOM CLASSIFIER.  Those
-curves understate the arm at every point and are not comparable with the others; only
-their endpoint, once the head has been fitted, is.  Plotting them next to shared and
-FedPer would be actively misleading, so --include-probe exists but warns.
+THE PURELY LOCAL ARMS ARE NOT DRAWN, ON PURPOSE.  They are not federated -- a "round"
+there is a local epoch with no broadcast and no aggregation -- so putting them on a
+communication-round axis beside the federated arms would compare two different x units and
+invite exactly the wrong reading.  Their converged accuracies belong in the tables.
 
-WHAT THE FIGURE SHOWS.  Four curves per dataset and per architecture: the trunk learned
-or frozen at a random initialisation, crossed with a shared or a FedPer head.  The gap
-between the two trunk states is the quantity the paper is about; on SPDNet the two should
-nearly coincide, on EEGNet they should not.
+NO TRAINING ENVIRONMENT NEEDED: standard library only, everything is already inside the
+fl_results.json files.
 
-GREYSCALE.  Line style and dash pattern carry the encoding, never colour, so the figure
-survives greyscale printing.
-
-    python3 analysis/make_curves.py --inspect
-    python3 analysis/make_curves.py --out paper_figs
-    python3 analysis/make_curves.py --datasets BNCI2014_001 --arch spdnet
+    python3 analysis/make_curves.py --root fl_final_v2 --inspect
+    python3 analysis/make_curves.py --root fl_final_v2 --band --out paper_figs
 """
 from __future__ import annotations
 
@@ -35,77 +27,36 @@ import glob
 import json
 import os
 import statistics as st
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 # Per-round pooled test accuracy: the key is not identical across runner versions.
 ROUND_ACC_KEYS = ("global_test_acc", "test_acc", "global_test_accuracy", "avg_test_acc")
 
 CHANCE = {"BNCI2014_001": 25.0, "Cho2017": 50.0, "Weibo2014": 14.286}
 
-# Purely local arms, drawn only with --with-local.  They are not federated -- one model
-# per client, trained alone -- so putting them beside the federated curves unasked would
-# read as another federated arm.
-LOCAL_ARMS: Dict[str, List[Tuple[str, str, str, str, str]]] = {
-    "spdnet": [
-        ("local, learned trunk", "spdnet", "localonly",
-         "projavg", "black!70, thick, dash dot"),
-        ("local, random trunk",  "spdnet", "localonly_rndtrunk",
-         "projavg", "black!30, thick, dash dot"),
-    ],
-    "eegnet": [
-        ("local, learned trunk", "eegnet", "localonly",
-         "fedavg", "black!70, thick, dash dot"),
-        ("local, random trunk",  "eegnet", "localonly_rndtrunk",
-         "fedavg", "black!30, thick, dash dot"),
-    ],
+# head scope -> (tag with a learned trunk, tag with a frozen random trunk)
+HEADS = {
+    "shared": ("epsinf", "rndtrunk"),
+    "fedper": ("epsinf_headtrained", "rndtrunk_headtrained"),
 }
 
-# (label, arm directory, tag, aggregation, tikz style)
-ARMS: Dict[str, List[Tuple[str, str, str, str, str]]] = {
-    "spdnet": [
-        ("learned trunk, shared head", "spdnet",          "epsinf",
-         "projavg", "black, thick"),
-        ("learned trunk, FedPer",      "spdnet_localfc",  "epsinf_headtrained",
-         "projavg", "black, thick, densely dashed"),
-        ("random trunk, shared head",  "spdnet",          "rndtrunk",
-         "projavg", "black!45, thick"),
-        ("random trunk, FedPer",       "spdnet_localfc",  "rndtrunk_headtrained",
-         "projavg", "black!45, thick, densely dashed"),
-    ],
-    "eegnet": [
-        ("learned trunk, shared head", "eegnet",          "epsinf",
-         "fedavg", "black, thick"),
-        ("learned trunk, FedPer",      "eegnet_localfc",  "epsinf_headtrained",
-         "fedavg", "black, thick, densely dashed"),
-        ("random trunk, shared head",  "eegnet",          "rndtrunk",
-         "fedavg", "black!45, thick"),
-        ("random trunk, FedPer",       "eegnet_localfc",  "rndtrunk_headtrained",
-         "fedavg", "black!45, thick, densely dashed"),
-    ],
-}
-
-PROBE_ARMS: Dict[str, List[Tuple[str, str, str, str, str]]] = {
-    "spdnet": [("learned trunk, probe", "spdnet_localfc", "epsinf",
-                "projavg", "black!70, thick, dotted")],
-    "eegnet": [("learned trunk, probe", "eegnet_localfc", "epsinf",
-                "fedavg", "black!70, thick, dotted")],
-}
+# (label, model, aggregation, which tag (0 learned / 1 random), tikz style)
+CURVES: List[Tuple[str, str, str, int, str]] = [
+    ("SPDNet, learned trunk", "spdnet", "projavg", 0, "blue!70!black, thick"),
+    ("SPDNet, random trunk",  "spdnet", "projavg", 1,
+     "blue!70!black, thick, densely dashed"),
+    ("EEGNet, learned trunk", "eegnet", "fedavg",  0, "orange!85!black, thick"),
+    ("EEGNet, random trunk",  "eegnet", "fedavg",  1,
+     "orange!85!black, thick, densely dashed"),
+]
 
 
-# --------------------------------------------------------------------------- #
-#  Reading
-# --------------------------------------------------------------------------- #
 def seed_files(root: str, ds: str, arm: str, tag: str, agg: str) -> List[str]:
     return sorted(glob.glob(f"{root}/{ds}/{arm}/{tag}/{agg}/seed*/fl_results.json"))
 
 
 def round_series(path: str) -> Optional[List[float]]:
-    """Per-round pooled test accuracy, in percent.
-
-    Falls back to the unweighted mean of `per_client_test_acc`, which differs slightly
-    from the pooled estimator used for the headline numbers: fine for a trajectory, not
-    to be quoted as a final accuracy.
-    """
+    """Per-round pooled test accuracy, in percent."""
     try:
         rh = json.load(open(path))["round_history"]
     except Exception:
@@ -121,7 +72,12 @@ def round_series(path: str) -> Optional[List[float]]:
 
 
 def mean_curve(paths: Sequence[str]) -> Optional[Tuple[List[float], List[float]]]:
-    """Per-round mean and s.d. across seeds, truncated to the shortest run."""
+    """Per-round mean and s.d. across seeds, truncated to the shortest run.
+
+    Runs stop at different rounds because early stopping is per run, so the tail of a
+    figure is averaged over the seeds that lasted longest; truncating to the shortest keeps
+    every plotted point an average over the same ten seeds.
+    """
     series = [s for s in (round_series(p) for p in paths) if s]
     if len(series) < 2:
         return None
@@ -130,9 +86,6 @@ def mean_curve(paths: Sequence[str]) -> Optional[Tuple[List[float], List[float]]
     return [st.mean(c) for c in cols], [st.stdev(c) for c in cols]
 
 
-# --------------------------------------------------------------------------- #
-#  Emitting
-# --------------------------------------------------------------------------- #
 def coords(xs, ys, stride=1) -> str:
     return " ".join(f"({x},{y:.3f})" for x, y in list(zip(xs, ys))[::stride])
 
@@ -147,17 +100,14 @@ def esc(s: str) -> str:
     return s.replace("_", r"\_")
 
 
-def figure(root: str, ds: str, arch: str, stride: int, show_band: bool,
-           include_probe: bool, suffix: str = "",
-           with_local: bool = False) -> Optional[str]:
-    base = list(ARMS[arch])
-    if with_local:
-        base += LOCAL_ARMS[arch]
-    if include_probe:
-        base += PROBE_ARMS[arch]
-    arms = [(l, a, t + suffix, g, st_) for l, a, t, g, st_ in base]
-    lines, legend, last_n = [], [], 0
-    for label, arm, tag, agg, style in arms:
+def figure(root: str, ds: str, head: str, stride: int, show_band: bool,
+           suffix: str = "") -> Optional[str]:
+    loc = "" if head == "shared" else "_localfc"
+    lines: List[str] = []
+    last_n = 0
+    for label, model, agg, which, style in CURVES:
+        arm = model + loc
+        tag = HEADS[head][which] + suffix
         c = mean_curve(seed_files(root, ds, arm, tag, agg))
         if not c:
             continue
@@ -165,110 +115,88 @@ def figure(root: str, ds: str, arch: str, stride: int, show_band: bool,
         xs = list(range(1, len(mu) + 1))
         last_n = max(last_n, len(mu))
         if show_band:
-            lines.append(f"    \\addplot[fill=black, fill opacity=0.07, draw=none, "
-                         f"forget plot] coordinates {{{band(xs, mu, sd, stride)}}} "
-                         f"\\closedcycle;")
-        lines.append(f"    \\addplot[{style}] coordinates {{{coords(xs, mu, stride)}}};")
-        # \addlegendentry rather than \legend: pgfplots splits \legend on commas, and
-        # every label here contains one.
-        lines.append(f"    \\addlegendentry{{{esc(label)}}}")
-        legend.append(label)
+            lines.append("    \\addplot[fill=black, fill opacity=0.06, draw=none, "
+                         "forget plot] coordinates {" + band(xs, mu, sd, stride)
+                         + "} \\closedcycle;")
+        lines.append(f"    \\addplot[{style}] coordinates {{"
+                     + coords(xs, mu, stride) + "};")
+        lines.append("    \\addlegendentry{" + esc(label) + "}")
     if not lines:
         return None
+
     ch = CHANCE.get(ds)
     if ch and last_n:
-        lines.append(f"    \\addplot[black, dashed, forget plot] coordinates "
+        lines.append("    \\addplot[black!45, dotted, forget plot] coordinates "
                      f"{{(1,{ch:.2f}) ({last_n},{ch:.2f})}};")
-    head = [
-        r"% learning curves -- generated by analysis/make_curves.py",
-        r"% needs pgfplots; greyscale only, style carries the encoding",
-        r"\begin{tikzpicture}",
-        r"  \begin{axis}[width=\linewidth, height=5cm,",
-        r"    xlabel={communication round}, ylabel={test accuracy (\%)},",
-        r"    legend style={font=\scriptsize, at={(0.98,0.02)}, anchor=south east,",
-        r"                  draw=black!30, fill=white, fill opacity=0.9,",
-        r"                  text opacity=1},",
-        r"    legend cell align=left, tick label style={font=\scriptsize},",
-        r"    label style={font=\scriptsize}, grid=major,",
-        r"    grid style={black!12, very thin}]",
+
+    head_lines = [
+        "% learning curves -- generated by analysis/make_curves.py",
+        "% needs pgfplots and xcolor; colour = architecture, dash = trunk state",
+        "\\begin{tikzpicture}",
+        "  \\begin{axis}[width=\\linewidth, height=5cm,",
+        "    xlabel={communication round}, ylabel={test accuracy (\\%)},",
+        "    legend style={font=\\scriptsize, at={(0.5,-0.30)}, anchor=north,",
+        "                  legend columns=2, draw=none, fill=none, column sep=1.4ex},",
+        "    legend cell align=left, tick label style={font=\\scriptsize},",
+        "    label style={font=\\scriptsize}, grid=major,",
+        "    grid style={black!12, very thin}]",
     ]
-    tail = [
-        r"  \end{axis}",
-        r"\end{tikzpicture}",
-    ]
-    return "\n".join(head + lines + tail)
+    return "\n".join(head_lines + lines + ["  \\end{axis}", "\\end{tikzpicture}"])
 
 
-# --------------------------------------------------------------------------- #
-#  Inspection
-# --------------------------------------------------------------------------- #
-def inspect(root: str, a_suffix: str = "") -> int:
+def inspect(root: str, suffix: str = "") -> int:
     hits = sorted(glob.glob(f"{root}/*/*/*/*/seed*/fl_results.json"))
     if not hits:
         print(f"No fl_results.json under {root}/")
         return 1
     print(f"{len(hits)} runs under {root}/\nsample: {hits[0]}\n")
     rh = json.load(open(hits[0])).get("round_history", {})
-    print(f"round_history keys ({len(rh)}):")
-    for k, v in sorted(rh.items()):
-        kind = (f"list[{type(v[0]).__name__}], {len(v)}" if isinstance(v, list) and v
-                else "empty" if isinstance(v, list) else type(v).__name__)
-        print(f"   {k:<26} {kind}")
     found = [k for k in ROUND_ACC_KEYS if isinstance(rh.get(k), list) and rh.get(k)]
-    print(f"\nper-round accuracy key -> {found[0] if found else 'NOT FOUND'}")
+    print(f"per-round accuracy key -> {found[0] if found else 'NOT FOUND'}")
     if not found:
         print("   the curves would come out EMPTY, not wrong. Add the right key to "
               "ROUND_ACC_KEYS at the top of this script.")
-    print("\ncells found per dataset (curves need at least two seeds):")
+    print("\ncells found (a curve needs at least two seeds):")
     for ds in sorted(CHANCE):
-        for arch, arms in ARMS.items():
-            for label, arm, tag, agg, _ in arms:
-                n = len(seed_files(root, ds, arm, tag + a_suffix, agg))
+        for head in HEADS:
+            loc = "" if head == "shared" else "_localfc"
+            for label, model, agg, which, _ in CURVES:
+                n = len(seed_files(root, ds, model + loc,
+                                   HEADS[head][which] + suffix, agg))
                 flag = "" if n >= 2 else "   <-- too few for a curve"
-                print(f"   {ds:<14} {arch:<7} {label:<28} {n:>3} seeds{flag}")
+                print(f"   {ds:<14} {head:<7} {label:<24} {n:>3} seeds{flag}")
     return 0
 
 
-# --------------------------------------------------------------------------- #
 def main() -> int:
     p = argparse.ArgumentParser()
-    p.add_argument("--root", default="fl_final")
+    p.add_argument("--root", default="fl_final_v2")
     p.add_argument("--out", default="paper_figs")
     p.add_argument("--datasets", nargs="+", default=sorted(CHANCE))
-    p.add_argument("--arch", nargs="+", default=["spdnet", "eegnet"],
-                   choices=["spdnet", "eegnet"])
+    p.add_argument("--heads", nargs="+", default=["shared", "fedper"],
+                   choices=["shared", "fedper"])
     p.add_argument("--stride", type=int, default=2,
                    help="keep one round in N; keeps the .tex small without changing "
                         "what the curve shows")
     p.add_argument("--band", action="store_true",
                    help="shade mean +/- s.d. across seeds")
-    p.add_argument("--include-probe", action="store_true",
-                   help="also draw the probe arms -- MISLEADING: their per-round "
-                        "accuracy is measured through a random head")
-    p.add_argument("--with-local", action="store_true",
-                   help="also draw the purely local arms (no broadcast, no aggregation)")
     p.add_argument("--suffix", default="",
-                   help="append to every tag: _long for the MULT=3 runs, _x9 for MULT=9")
+                   help="append to every tag, e.g. _cap50 for a scarce-data regime")
     p.add_argument("--inspect", action="store_true")
     a = p.parse_args()
 
     if a.inspect:
         return inspect(a.root, a.suffix)
-    if a.include_probe:
-        print("WARNING: probe curves are measured through a random classifier until the "
-              "last round; do not put them next to shared and FedPer in the paper.")
 
     os.makedirs(a.out, exist_ok=True)
     written = []
     for ds in a.datasets:
-        for arch in a.arch:
-            tex = figure(a.root, ds, arch, a.stride, a.band, a.include_probe,
-                         a.suffix, a.with_local)
+        for head in a.heads:
+            tex = figure(a.root, ds, head, a.stride, a.band, a.suffix)
             if tex is None:
-                print(f"   (skipped {ds}/{arch}: no curve had two seeds)")
+                print(f"   (skipped {ds}/{head}: no curve had two seeds)")
                 continue
-            tail = "_local" if a.with_local else ""
-            name = f"curve_{ds}_{arch}{a.suffix}{tail}.tex"
+            name = f"curve_{ds}_{head}{a.suffix}.tex"
             open(os.path.join(a.out, name), "w").write(tex + "\n")
             written.append(name)
 
@@ -278,7 +206,7 @@ def main() -> int:
 
     preview = "\n".join([
         r"\documentclass{article}",
-        r"\usepackage[margin=2cm]{geometry}\usepackage{pgfplots}",
+        r"\usepackage[margin=2cm]{geometry}\usepackage{pgfplots,xcolor}",
         r"\pgfplotsset{compat=1.18}",
         r"\begin{document}",
         *[f"\\section*{{{esc(n)}}}\n\\input{{{n}}}\\clearpage" for n in written],
