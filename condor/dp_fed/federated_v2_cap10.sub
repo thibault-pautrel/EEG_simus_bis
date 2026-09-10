@@ -1,0 +1,56 @@
+# file: condor/dp_fed/federated_v2.sub
+#
+# THE v2 FEDERATED CAMPAIGN -- factorial (360 jobs) or depth ablation (360 jobs), no DP.
+#
+# Results go to fl_final_v2/, a separate tree, so the v1 campaign stays intact and the two
+# can be compared. What changed and why is documented at the top of federated_v2.sh; in
+# short: one subject per client (9 / 52 / 10 clients, so the objection that three clients
+# is not federated learning no longer applies), centralised batch sizes, a learning rate
+# re-selected non-privately, full participation, and a longer round budget.
+#
+# PREREQUISITES, both mandatory:
+#   1. lr_sweep.sub has finished and lr_of() in federated_v2.sh is filled in. The script
+#      refuses to run with an empty rate rather than falling back to a default -- a
+#      hard-coded fallback would let 360 jobs run at a rate nobody selected, and the
+#      output would look perfectly normal.
+#   2. For GROUP=depth, condor/analysis/covariance_calibration.sh has run: the ReEig
+#      thresholds are read from it at runtime, with no fallback.
+#
+# SUBMIT, factorial:
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed
+#     bash federated_v2.sh --list > combos_v2_cap10.txt
+#     condor_submit federated_v2.sub
+#
+# SUBMIT, depth -- note GROUP must be set in BOTH places, when generating the list and in
+# the job environment, or the jobs will run the factorial arms instead:
+#     GROUP=depth bash federated_v2.sh --list > combos_v2_cap10.txt
+#     sed -i 's/^#environment = "GROUP=depth"/environment = "GROUP=depth"/' federated_v2.sub
+#     condor_submit federated_v2.sub
+#
+# CHECK ONE RUN FIRST:
+#     bash federated_v2.sh BNCI2014_001 spdnet shared 7
+#     python3 -c "
+#     import json; c=json.load(open('.../fl_final_v2/BNCI2014_001/spdnet/epsinf/projavg/seed7/fl_results.json'))
+#     print(c['config']['batch_size'], c['config']['learning_rate'], c['config']['fl_rounds'])
+#     print(c['fl_info']['n_clients'])"
+# n_clients must read 9 on BNCI2014_001. If it reads 3, --subjects-per-client did not take
+# effect and the whole point of v2 is lost.
+#
+# AFTERWARDS:
+#     python3 analysis/check_convergence.py --root fl_final_v2
+# Raise MULT for any cell still climbing; the skip logic recomputes only what is missing.
+universe              = vanilla
+executable            = /bin/bash
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/federated_v2.sh $(D) $(M) $(ARM) $(S)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+#+MaxRuntime           = 86400
+environment = "CAP=10"
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/v2cap10_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/v2cap10_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/v2cap10_$(Cluster).log
+queue D, M, ARM, S from combos_v2_cap10.txt

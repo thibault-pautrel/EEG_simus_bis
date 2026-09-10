@@ -232,6 +232,18 @@ class FLConfig(ExperimentConfig):
     # about the deployment case where a new user provides a few dozen trials.
     fl_max_train_per_client: int = 0
 
+    # Plateau schedule and early stopping, mirroring the centralised protocol so that the
+    # federated and centralised runs differ in the federation and nothing else.
+    lr_plateau_patience: int = 20
+    lr_plateau_factor: float = 0.5
+    early_stop_patience: int = 0
+
+    # Purely local training: no broadcast, no aggregation, each client keeps and is
+    # evaluated on its own model.  Not a federated arm -- the upper bound the personalised
+    # federated arms aim at, and the learned-representation counterpart of the per-client
+    # tangent baseline.
+    fl_local_only: bool = False
+
     # SPDNet depth.  Empty strings keep the historical single-block model, whose state
     # dict is unchanged, so old checkpoints still load.  Given as comma-separated lists,
     # e.g. "16,8" and "1e-4,1e-2".  The ReEig thresholds MUST strictly increase: with
@@ -271,11 +283,21 @@ class FLConfig(ExperimentConfig):
             raise ValueError("fl_client_fraction must be in (0, 1]")
 
         # -- learning-rate schedule --------------------------------------------
-        if self.lr_schedule not in ('none', 'cosine', 'step'):
-            raise ValueError("lr_schedule must be one of 'none', 'cosine', 'step'; "
-                             f"got {self.lr_schedule!r}")
+        if self.lr_schedule not in ('none', 'cosine', 'step', 'plateau'):
+            raise ValueError("lr_schedule must be one of 'none', 'cosine', 'step', "
+                             f"'plateau'; got {self.lr_schedule!r}")
         if self.lr_min <= 0:
             raise ValueError(f"lr_min must be positive, got {self.lr_min}")
+        if self.lr_schedule == 'plateau':
+            if self.lr_plateau_patience < 1:
+                raise ValueError("lr_plateau_patience must be at least 1, got "
+                                 f"{self.lr_plateau_patience}")
+            if not 0 < self.lr_plateau_factor < 1:
+                raise ValueError("lr_plateau_factor must lie in (0, 1), got "
+                                 f"{self.lr_plateau_factor}")
+        if self.early_stop_patience < 0:
+            raise ValueError("early_stop_patience must be non-negative, got "
+                             f"{self.early_stop_patience}")
         if self.lr_schedule == 'cosine' and self.lr_min >= self.learning_rate:
             warnings.warn(
                 f"lr_min ({self.lr_min}) >= learning_rate ({self.learning_rate}): "

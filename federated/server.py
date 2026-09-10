@@ -73,18 +73,41 @@ def _client_class(config):
 
 
 def compute_round_lr(base_lr: float, round_num: int, total_rounds: int,
-                     schedule: str = 'none', lr_min: float = 1e-4) -> float:
+                     schedule: str = 'none', lr_min: float = 1e-4,
+                     val_history: Optional[List[float]] = None,
+                     plateau_patience: int = 20,
+                     plateau_factor: float = 0.5) -> float:
     """Learning rate for round `round_num` (1-indexed).
 
     train_local() rebuilds the optimiser on every call, so round-wise decay is exact:
     there is no stale Adam moment estimate carrying the previous step size forward.
 
-        'none'    constant base_lr
-        'cosine'  lr = lr_min + (base_lr - lr_min) * 0.5 * (1 + cos(pi * t)),
-                  t = (round_num - 1) / (total_rounds - 1) in [0, 1]
-                  -> lr(1) = base_lr, lr(T) = lr_min
-        'step'    base_lr until round 0.7*T, then 0.3 * base_lr
+        'none'     constant base_lr
+        'cosine'   lr = lr_min + (base_lr - lr_min) * 0.5 * (1 + cos(pi * t)),
+                   t = (round_num - 1) / (total_rounds - 1) in [0, 1]
+        'step'     base_lr until round 0.7*T, then 0.3 * base_lr
+        'plateau'  halve after `plateau_patience` rounds without a new best validation
+                   accuracy -- the federated counterpart of the centralised schedule,
+                   which is what makes the two protocols differ in the federation and
+                   nothing else.  Unlike the others this one is NOT a function of the
+                   round index alone, so `val_history` must be passed; without it the
+                   rate would silently stay constant and the run would not be the
+                   protocol it claims to be.
     """
+    if schedule == 'plateau':
+        if val_history is None:
+            raise ValueError("lr_schedule='plateau' needs val_history; passing None "
+                             "would silently degrade it to a constant rate.")
+        lr, best, stale = base_lr, -float('inf'), 0
+        for v in val_history:
+            if v > best:
+                best, stale = v, 0
+            else:
+                stale += 1
+                if stale >= plateau_patience:
+                    lr, stale = max(lr * plateau_factor, lr_min), 0
+        return max(lr, lr_min)
+
     if schedule == 'none' or total_rounds <= 1:
         return base_lr
 
@@ -96,7 +119,7 @@ def compute_round_lr(base_lr: float, round_num: int, total_rounds: int,
         lr = base_lr if round_num < int(0.7 * total_rounds) else base_lr * 0.3
     else:
         raise ValueError(f"Unknown lr_schedule: {schedule!r} "
-                         "(choose 'none', 'cosine' or 'step')")
+                         "(choose 'none', 'cosine', 'step' or 'plateau')")
     return max(lr, lr_min)
 
 
@@ -155,6 +178,9 @@ class FLServer:
             'avg_test_acc': [], 'std_test_acc': [],
             'avg_test_f1': [], 'std_test_f1': [],
             'per_client_test_acc': [], 'per_client_test_f1': [],
+            # Purely local mode only: each client runs its own schedule and its own
+            # stopping rule, so these track who is still training and at what rate.
+            'n_active_clients': [], 'per_client_lr': [],
             # cost + geometry
             'agg_seconds': [],
             'proj_defect': [], 'client_disp': [], 'head_norm': [],
@@ -165,6 +191,26 @@ class FLServer:
     # ------------------------------------------------------------------ #
     def get_global_state(self) -> Dict[str, torch.Tensor]:
         return copy.deepcopy(self.global_state_dict)
+
+    # ---- purely local bookkeeping ------------------------------------------
+    # In local-only mode the schedule and the stopping rule must be PER CLIENT.  Driving
+    # them from the pooled validation accuracy would mean each subject's stopping time is
+    # decided using the other subjects' validation data -- a cross-client leak.  It only
+    # touches when training stops, never the weights, but this arm is the upper bound the
+    # federated arms are measured against, so "purely local" has to be literally true.
+    def _local_state(self, client) -> Dict[str, Any]:
+        if not hasattr(self, '_client_hist'):
+            self._client_hist: Dict[Any, List[float]] = {}
+            self._client_stopped: Dict[Any, bool] = {}
+        cid = client.client_id
+        self._client_hist.setdefault(cid, [])
+        self._client_stopped.setdefault(cid, False)
+        return {'hist': self._client_hist[cid], 'stopped': self._client_stopped[cid]}
+
+    @property
+    def all_clients_stopped(self) -> bool:
+        return bool(getattr(self, '_client_stopped', {})) and \
+            all(self._client_stopped.values())
 
     def broadcast_global_model(self, clients: List[FLClient]):
         for client in clients:
@@ -307,8 +353,16 @@ class FLServer:
             print(f"ROUND {round_num}/{self.config.fl_rounds}")
             print(f"{'=' * 70}")
 
+        # PURELY LOCAL MODE.  No broadcast, no aggregation, and each client is evaluated
+        # on its OWN weights.  This is not a federated arm; it is the upper bound the
+        # personalised federated arms are trying to reach, and the counterpart of the
+        # per-client tangent baseline with a learned BiMap instead of none.  Clients keep
+        # their own local_model across rounds, so skipping the broadcast is all it takes.
+        local_only = bool(getattr(self.config, 'fl_local_only', False))
+
         participants = self._select_participants(clients, round_num, verbose)
-        self.broadcast_global_model(participants)
+        if not local_only:
+            self.broadcast_global_model(participants)
 
         current_lr = compute_round_lr(
             base_lr=self.config.learning_rate,
@@ -316,6 +370,9 @@ class FLServer:
             total_rounds=self.config.fl_rounds,
             schedule=getattr(self.config, 'lr_schedule', 'none'),
             lr_min=getattr(self.config, 'lr_min', 1e-4),
+            val_history=list(self.round_history.get('global_val_acc', [])),
+            plateau_patience=int(getattr(self.config, 'lr_plateau_patience', 20)),
+            plateau_factor=float(getattr(self.config, 'lr_plateau_factor', 0.5)),
         )
 
         # ---- 1. local training -------------------------------------------------
@@ -324,11 +381,29 @@ class FLServer:
         client_sizes: List[float] = []
         train_losses, train_accs = [], []
 
+        per_client_lr: List[float] = []
         for client in participants:
+            client_lr = current_lr
+            if local_only:
+                st = self._local_state(client)
+                if st['stopped']:
+                    per_client_lr.append(0.0)
+                    continue                      # frozen: it met its own stopping rule
+                client_lr = compute_round_lr(
+                    base_lr=self.config.learning_rate,
+                    round_num=round_num,
+                    total_rounds=self.config.fl_rounds,
+                    schedule=getattr(self.config, 'lr_schedule', 'none'),
+                    lr_min=getattr(self.config, 'lr_min', 1e-4),
+                    val_history=st['hist'],
+                    plateau_patience=int(getattr(self.config, 'lr_plateau_patience', 20)),
+                    plateau_factor=float(getattr(self.config, 'lr_plateau_factor', 0.5)),
+                )
+            per_client_lr.append(client_lr)
             state_dict, metrics = client.train_local(
                 n_epochs=self.config.fl_local_epochs,
                 criterion=criterion,
-                learning_rate=current_lr,
+                learning_rate=client_lr,
                 is_spdnet=self.is_spdnet,
                 apply_constraints=True,
                 verbose=False,
@@ -352,7 +427,8 @@ class FLServer:
                    else [1.0] * len(client_state_dicts))
 
         t0 = time.perf_counter()
-        aggregated = self.aggregate_updates(client_state_dicts, client_stiefel, weights)
+        aggregated = None if local_only else self.aggregate_updates(
+            client_state_dicts, client_stiefel, weights)
         agg_seconds = time.perf_counter() - t0
 
         diag = self._geometry_diagnostics(client_stiefel)
@@ -362,7 +438,8 @@ class FLServer:
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
-        self.update_global_model(aggregated)
+        if aggregated is not None:
+            self.update_global_model(aggregated)
         del aggregated
         gc.collect()
 
@@ -379,8 +456,12 @@ class FLServer:
         val_preds, val_labels, test_preds, test_labels = [], [], [], []
 
         for client in clients:                 # every client, not just the participants
+            # In local-only mode the client is evaluated on the model it trained itself;
+            # `global_state_dict` was never updated and would be the initialisation.
+            eval_state = (client.local_model.state_dict() if local_only
+                          else self.global_state_dict)
             evals = client.evaluate_global_model(
-                self.global_state_dict, criterion, splits=("val", "test"))
+                eval_state, criterion, splits=("val", "test"))
 
             v, t = evals['val'], evals['test']
             val_losses.append(v['loss']); val_accs.append(v['acc']); val_f1s.append(v['f1_macro'])
@@ -413,10 +494,12 @@ class FLServer:
         metrics = {
             'round': round_num,
             'current_lr': current_lr,
-            'avg_train_loss': float(np.mean(train_losses)),
-            'std_train_loss': float(np.std(train_losses)),
-            'avg_train_acc': float(np.mean(train_accs)),
-            'std_train_acc': float(np.std(train_accs)),
+            # Every client may be frozen in local-only mode; np.mean of an empty list is
+            # nan with a warning, so report zeros rather than poison the history.
+            'avg_train_loss': float(np.mean(train_losses)) if train_losses else 0.0,
+            'std_train_loss': float(np.std(train_losses)) if train_losses else 0.0,
+            'avg_train_acc': float(np.mean(train_accs)) if train_accs else 0.0,
+            'std_train_acc': float(np.std(train_accs)) if train_accs else 0.0,
             'global_val_acc': global_val_acc,
             'global_val_f1': global_val_f1,
             'global_val_loss': global_val_loss,
@@ -437,6 +520,33 @@ class FLServer:
             self.round_history.setdefault(key, []).append(value)
         self.round_history['per_client_test_acc'].append([float(a) for a in test_accs])
         self.round_history['per_client_test_f1'].append([float(f) for f in test_f1s])
+
+        if local_only:
+            stop_patience = int(getattr(self.config, 'early_stop_patience', 0) or 0)
+            for client, v in zip(clients, val_accs):
+                st = self._local_state(client)
+                st['hist'].append(float(v))
+                self._client_hist[client.client_id] = st['hist']
+                if stop_patience > 0 and not self._client_stopped[client.client_id]:
+                    # Rounds since the last STRICT improvement, matching the plateau
+                    # schedule.  Counting from the last round that merely EQUALLED the
+                    # best would never fire on a flat plateau at the maximum, which is
+                    # exactly the case the rule exists for.
+                    best, stale = -float('inf'), 0
+                    for x in st['hist']:
+                        if x > best:
+                            best, stale = x, 0
+                        else:
+                            stale += 1
+                    if stale >= stop_patience:
+                        self._client_stopped[client.client_id] = True
+                        if verbose:
+                            print(f"  [early stop] client {client.client_id} frozen at "
+                                  f"round {round_num} ({stale} rounds without a new best)")
+            self.round_history['n_active_clients'].append(
+                int(sum(1 for s in self._client_stopped.values() if not s)))
+            self.round_history['per_client_lr'].append(
+                [float(x) for x in per_client_lr])
 
         if verbose:
             print(f"\n[Round {round_num}] lr={current_lr:.2e}")

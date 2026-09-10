@@ -1,0 +1,39 @@
+# file: condor/dp_fed/lr_sweep.sub
+#
+# LEARNING-RATE SWEEP for the v2 configuration -- 81 jobs, no DP.
+#
+# The v1 rates came from a grid search run UNDER DIFFERENTIAL PRIVACY at eps = 20, with
+# two or three subjects per client. That inheritance cannot be defended in a non-private
+# paper. The centralised rate is not a drop-in replacement either: centralised SPDNet
+# trains at 3e-3 while federated SPDNet needed 6e-2 to 1e-1, because one local epoch
+# followed by averaging dilutes the effective step -- reusing 3e-3 would make SPDNet
+# collapse for a tuning reason and manufacture the paper's negative result.
+#
+# Only the rate is swept. Architecture and batch size come from the centralised table, so
+# federated and centralised runs differ in the federation and nothing else. Three seeds:
+# this ranks rates, it does not report accuracy.
+#
+# SUBMIT:
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed
+#     bash lr_sweep.sh --list > combos_lr_local.txt      # 81 lines
+#     condor_submit lr_sweep.sub
+#
+# THEN, and this step is mandatory before the main campaign:
+#     python3 analysis/pick_lr.py --root fl_final_v2 --emit-sh
+# and paste the result into lr_of() in federated_v2.sh. If the selected rate sits at an
+# edge of the grid, widen the grid and rerun rather than accepting it.
+universe              = vanilla
+executable            = /bin/bash
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/lr_sweep.sh $(D) $(M) $(LR) $(S)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+#+MaxRuntime           = 21600
+environment = "SWEEP_ARM=local"
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/lrlocal_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/lrlocal_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/lrlocal_$(Cluster).log
+queue D, M, LR, S from combos_lr_local.txt

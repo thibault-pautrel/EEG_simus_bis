@@ -22,9 +22,14 @@ RANDOM HEAD: `final` and `sel` there are not the reported accuracy, which comes 
 `personalized_metrics` after the head is fitted.  The slope is still meaningful -- it is a
 fixed-readout probe of the trunk, which is exactly what we want to know about convergence
 -- so those rows are kept, marked, and their accuracy columns blanked.
-  sel     accuracy at the round chosen by pooled VALIDATION accuracy, which is what the
-          centralised protocol does.  `final - sel` says whether the choice of reporting
-          rule matters; if a cell has converged it should be near zero.
+  gain    accuracy gained over that same last fifth, in points.  Budget-relative, so it
+          does not shrink merely because the run is long.
+  sel     accuracy at the round chosen by pooled VALIDATION accuracy.
+
+`final - sel` is NOT a convergence criterion, and reading it as one is a trap: a curve
+that is still rising monotonically has its best validation round at the end, so the gap is
+near zero exactly when the run has NOT converged.  It measures whether the reporting rule
+matters, which is a separate and also necessary check.  Convergence is `slope`.
 
 Standard library only, so it runs anywhere without the training environment.
 
@@ -152,8 +157,8 @@ def main() -> int:
     bad = 0
     for ds in a.datasets:
         print(f"\n=== {ds} ===")
-        print(f"{'cell':<26}{'seeds':>6}{'T':>5}{'slope':>8}{'final':>8}"
-              f"{'sel':>8}{'final-sel':>10}")
+        print(f"{'cell':<26}{'seeds':>6}{'T':>5}{'slope':>8}{'gain':>7}{'final':>8}"
+              f"{'sel':>8}{'f-sel':>7}")
         for label, arm, tag, agg in cells:
             paths = sorted(glob.glob(
                 f"{a.root}/{ds}/{arm}/{tag}{a.suffix}/{agg}/seed*/fl_results.json"))
@@ -171,12 +176,14 @@ def main() -> int:
             if sl == sl and sl > a.tol:
                 flag = "  <-- still climbing"
                 bad += 1
+            q = max(1, n // 5)
+            gain = mu[-1] - mu[-q]
             if is_probe:
                 flag += "  [accuracy via the pinned random head, not reported]"
-                cols = f"{'':>8}{'':>8}{'':>10}"
+                cols = f"{'':>8}{'':>8}{'':>7}"
             else:
-                cols = f"{mu[-1]:>8.1f}{sel:>8.1f}{gap:>10.1f}"
-            print(f"{label:<26}{len(series):>6}{n:>5}{sl:>8.2f}{cols}{flag}")
+                cols = f"{mu[-1]:>8.1f}{sel:>8.1f}{gap:>7.1f}"
+            print(f"{label:<26}{len(series):>6}{n:>5}{sl:>8.2f}{gain:>7.1f}{cols}{flag}")
 
     print(f"\n{bad} cell(s) above the tolerance of {a.tol:g} points per ten rounds.")
     if bad:

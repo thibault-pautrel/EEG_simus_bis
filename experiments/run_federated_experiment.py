@@ -206,9 +206,40 @@ def run_federated_experiment(
         print("Starting federated training")
         print(f"{'=' * 70}")
 
+    # Early stopping on pooled validation accuracy, mirroring the centralised protocol.
+    # We report the LAST round rather than the best checkpoint, on purpose: in the probe
+    # arm the head is pinned at a random initialisation during the rounds, so its
+    # per-round validation accuracy does not mean what it means elsewhere, and selecting
+    # a checkpoint on it would put two different reporting rules in one table.  After a
+    # stop on stagnation the last round is within noise of the best, and the
+    # `selected_round` entry in the results file lets that be checked rather than assumed.
+    stop_patience = int(getattr(config, 'early_stop_patience', 0) or 0)
+    best_val, stale = -float('inf'), 0
     for round_num in range(1, config.fl_rounds + 1):
         server.run_round(round_num=round_num, clients=clients,
                          criterion=criterion, verbose=verbose)
+        # In local-only mode each client owns its stopping rule (server side); the run
+        # ends when they have all stopped, not on a pooled criterion.
+        if bool(getattr(config, 'fl_local_only', False)):
+            if getattr(server, 'all_clients_stopped', False):
+                if verbose:
+                    print(f"\n[early stop] every client has stopped; ending at round "
+                          f"{round_num} of {config.fl_rounds}")
+                break
+            continue
+        if stop_patience > 0:
+            hist = server.round_history.get('global_val_acc') or []
+            if hist:
+                if hist[-1] > best_val:
+                    best_val, stale = hist[-1], 0
+                else:
+                    stale += 1
+                    if stale >= stop_patience:
+                        if verbose:
+                            print(f"\n[early stop] no validation improvement for "
+                                  f"{stale} rounds; stopping at round {round_num} "
+                                  f"of {config.fl_rounds}")
+                        break
 
     # ---- post-training personalisation of the local head ---------------------
     # Second half of the local-FC design: during training the head is pinned (it sits
@@ -377,7 +408,21 @@ def _build_arg_parser():
     p.add_argument("--learning-rate", type=float, default=1e-3)
     p.add_argument("--weight-decay", type=float, default=0.0)
     p.add_argument("--lr-schedule", type=str, default="none",
-                   choices=["none", "cosine", "step"])
+                   choices=["none", "cosine", "step", "plateau"])
+    p.add_argument("--lr-plateau-patience", type=int, default=20,
+                   help="Rounds without a new best validation accuracy before the rate "
+                        "is halved, for --lr-schedule plateau.")
+    p.add_argument("--lr-plateau-factor", type=float, default=0.5,
+                   help="Multiplier applied at each plateau.")
+    p.add_argument("--local-only", dest="local_only", action="store_true",
+                   help="No broadcast and no aggregation: every client trains and is "
+                        "evaluated on its own model. Gives the purely local upper bound "
+                        "for the personalised arms, with a learned BiMap -- the "
+                        "per-client tangent baseline is the same thing without one.")
+    p.add_argument("--early-stop-patience", type=int, default=0,
+                   help="Stop after this many rounds without a new best validation "
+                        "accuracy (0 disables). The last round is still what gets "
+                        "reported; stopping only avoids burning the rest of the budget.")
     p.add_argument("--lr-min", type=float, default=1e-4)
     p.add_argument("--resample", type=float, default=128.0,
                    help="Target sampling rate (Hz); 0 keeps native. Never upsamples.")
@@ -550,6 +595,10 @@ def main():
         batch_size=args.batch_size, learning_rate=args.learning_rate,
         weight_decay=args.weight_decay,
         lr_schedule=args.lr_schedule, lr_min=args.lr_min,
+        lr_plateau_patience=args.lr_plateau_patience,
+        lr_plateau_factor=args.lr_plateau_factor,
+        early_stop_patience=args.early_stop_patience,
+        fl_local_only=args.local_only,
         resample=args.resample,
         seed=args.seed, data_split_seed=args.seed,
         device=args.device, save_root=args.save_root,

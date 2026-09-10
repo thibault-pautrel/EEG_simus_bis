@@ -134,7 +134,8 @@ _C_GRID = (1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0)
 
 def run_one(dataset: str, seed: int, *, device=None,
             grid=_C_GRID, standardize: bool = True,
-            max_train_per_client: int = 0) -> Dict[str, Any]:
+            max_train_per_client: int = 0,
+            subjects_per_client: int = 0) -> Dict[str, Any]:
     import torch
     from sklearn.metrics import f1_score
     from data.registry import get_subjects
@@ -144,6 +145,10 @@ def run_one(dataset: str, seed: int, *, device=None,
 
     device = device or torch.device("cpu")
     spc, batch = DATASETS[dataset]
+    # The per-client fit must group subjects exactly as the federated arms do, or the
+    # "local reference" is not the reference for the arms it is compared against.
+    if int(subjects_per_client) > 0:
+        spc = int(subjects_per_client)
     known = {f.name for f in fields(FLConfig)}
     # data_type MUST be set: without it the loaders hand back raw epochs
     # (n_channels x n_times) instead of covariance matrices, and eigh fails on a
@@ -182,6 +187,7 @@ def run_one(dataset: str, seed: int, *, device=None,
                            "n_clients": len(clients),
                            "standardize": bool(standardize),
                            "max_train_per_client": int(max_train_per_client),
+                           "subjects_per_client": int(spc),
                            "n_features": tr[0][0].shape[1]}
 
     # ---- personalised: one classifier per client, C chosen on its own val split ----
@@ -219,6 +225,9 @@ def main() -> None:
                     help="Where this job writes its result. Under condor give each job a "
                          "UNIQUE path -- the file is rewritten whole, so concurrent jobs "
                          "sharing one path would lose each other's rows.")
+    ap.add_argument("--subjects-per-client", type=int, default=0,
+                    help="Subjects grouped into one client (0 = the dataset default). "
+                         "Must match the federated campaign it is compared against.")
     ap.add_argument("--max-train-per-client", type=int, default=0,
                     help="Keep at most this many training trials per client (0 = all), "
                          "with the same subsets the federated runs use at this seed.")
@@ -272,7 +281,8 @@ def main() -> None:
         if (d, s) in done:
             print(f"SKIP {d} seed={s}"); continue
         r = run_one(d, s, standardize=args.standardize,
-                    max_train_per_client=args.max_train_per_client)
+                    max_train_per_client=args.max_train_per_client,
+                    subjects_per_client=args.subjects_per_client)
         rows.append(r)
         print(f"{d:<14} seed={s:<5} personalised {100*r['personalised_acc']:6.2f}%   "
               f"pooled {100*r['pooled_acc']:6.2f}%   ({r['n_features']} features)")
