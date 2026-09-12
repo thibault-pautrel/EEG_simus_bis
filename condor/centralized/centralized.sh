@@ -1,22 +1,75 @@
 #!/bin/bash
 # file: condor/centralized/centralized.sh
 #
-# Centralized baseline runner -- TEMPLATE, one dataset per invocation.
-# Runs SEQUENTIALLY: spdnet over all seeds, then eegnet over all seeds, one
-# Python process at a time. ALWAYS the full dataset (all subjects).
-# Hyperparameters looked up per (dataset, model) from the table below; unfilled
-# entries fail fast. Completed seeds (centralized_results.json present) are
-# skipped on restart unless FORCE=1 is set -> safe to resume after preemption.
+# Centralized references -- ONE CONDOR JOB PER (dataset, model, seed).
+# Output -> centralized/<dataset>/<model>/seed<S>/centralized_results.json
 #
-#   The dataset is set in the DATASET= line below -- edit that ONE line for
-#   other datasets, then resubmit. Force rerun of completed seeds: set FORCE=1
-#   in the environment (see the .sub).
+# WHY THIS REPLACES THE MONOLITHIC VERSION.  The previous script ran two models over ten
+# seeds sequentially inside a single job, and its submit file asked for a GPU.  Both were
+# costing far more than they bought: the twenty runs are independent, so serialising them
+# turns a twenty-way parallel job into one long one, and a GPU request puts the job behind
+# every other GPU user on the pool -- which is exactly why it sat idle.  One local step of
+# these models takes tens of milliseconds on four CPU threads, and none of the federated
+# campaigns request a GPU either, so asking for one here was buying a scarce resource the
+# work does not use.
+#
+# WHAT IS UNCHANGED.  The hyperparameters, the budget of 500 epochs, the seeds, the full
+# subject list, and the skip-on-existing-result behaviour.  Only the scheduling changed,
+# so results are directly comparable with any centralized runs already on disk.
+#
+# MODES:
+#   bash centralized.sh --list                        "DATASET MODEL SEED"
+#   bash centralized.sh <DATASET> <MODEL> <SEED>      run exactly one
+#   bash centralized.sh                               loop all (interactive ONLY)
+#
+# DATASETS is the list --list emits; override it to restrict, e.g.
+#   DATASETS="Schirrmeister2017" bash centralized.sh --list      # 20 jobs
 set -uo pipefail
 
-# >>> SET THE DATASET HERE (change this one line for other datasets) <<<
-# Must match a key of DATASET_CONFIGS:
-#   BNCI2014_001 | Weibo2014 | Cho2017 | Schirrmeister2017 | PhysionetMI
-DATASET="Schirrmeister2017"
+DATASETS=${DATASETS:-"Schirrmeister2017"}
+MODELS=${MODELS:-"spdnet eegnet"}
+SEEDS=(7 42 123 400 800 1200 1600 2000 2400 2800)
+
+TASK=all_classes
+EPOCHS=${EPOCHS:-500}
+RESAMPLE=128                 # never upsamples; >128 Hz datasets downsample to 128
+
+# --- per-(dataset, model) hyperparameters -----------------------------------
+# Dataset strings MUST match the keys of DATASET_CONFIGS:
+#   python -c "from data.registry import DATASET_CONFIGS; print(sorted(DATASET_CONFIGS))"
+# An unfilled cell stays TODO and makes that run fail loudly rather than silently pick a
+# default -- a default here would produce a plausible-looking number nobody chose.
+lookup_hparams() {
+  HIDDEN=TODO; BATCH=TODO; EPS=TODO; LR=TODO
+  case "$1" in
+    BNCI2014_001:spdnet)      HIDDEN=16; BATCH=24; EPS=8e-5; LR=3e-3 ;;
+    BNCI2014_001:eegnet)                 BATCH=64;           LR=3e-3 ;;
+    Weibo2014:spdnet)         HIDDEN=20; BATCH=16; EPS=2e-5; LR=3e-3 ;;
+    Weibo2014:eegnet)                    BATCH=64;           LR=3e-3 ;;
+    Cho2017:spdnet)           HIDDEN=16; BATCH=32; EPS=6e-5; LR=3e-3 ;;
+    Cho2017:eegnet)                      BATCH=32;           LR=3e-3 ;;
+    Schirrmeister2017:spdnet) HIDDEN=16; BATCH=32; EPS=4e-6; LR=3e-3 ;;
+    Schirrmeister2017:eegnet)            BATCH=64;           LR=3e-3 ;;
+    PhysionetMI:spdnet)       HIDDEN=16; BATCH=16; EPS=1e-4; LR=3e-3 ;;
+    PhysionetMI:eegnet)                  BATCH=32;           LR=3e-3 ;;
+    *) echo "FATAL: no hyperparameter row for '$1' -- add a case"; return 3 ;;
+  esac
+  return 0
+}
+
+emit_combos() {
+  local d m s
+  for d in ${DATASETS}; do
+    for m in ${MODELS}; do
+      for s in "${SEEDS[@]}"; do echo "$d $m $s"; done
+    done
+  done
+}
+
+if [ "${1:-}" = "--list" ]; then
+  emit_combos
+  exit 0
+fi
 
 # --- environment ------------------------------------------------------------
 BASE=/uds_data/listic/thibaultp/EEG_simus_bis
@@ -32,104 +85,66 @@ export MNE_DATASETS_PHYSIONET_MI_PATH=/uds_data/listic/thibaultp/mne_data
 export TMPDIR=/uds_data/listic/thibaultp/tmp
 export PYTHONUNBUFFERED=1
 
-# --- scope / fixed knobs ----------------------------------------------------
-SUBJ_ARG=""                  # empty --subjects -> get_subjects() = ALL subjects
-TASK=all_classes
-EPOCHS=500
-RESAMPLE=128                 # never upsamples; >128 Hz datasets downsample to 128
-
-MODELS=(spdnet eegnet)                 # run in this order, sequentially
-SEEDS=(7 42 123 400 800 1200 1600 2000 2400 2800)   # sweep's 7/42/123 + 7 evenly spaced (10 seeds)
-
-# --- per-(dataset, model) best hyperparameters ------------------------------
-# Dataset strings MUST match --dataset choices (keys of DATASET_CONFIGS):
-#   python -c "from data.registry import DATASET_CONFIGS; print(sorted(DATASET_CONFIGS))"
-# Sets HIDDEN BATCH EPS LR. Leave untuned cells as TODO -> that model is skipped
-# (with a loud message), the rest of the job still runs.
-lookup_hparams() {
-  HIDDEN=TODO; BATCH=TODO; EPS=TODO; LR=TODO
-  case "$1" in
-    BNCI2014_001:spdnet)        HIDDEN=16;   BATCH=24;   EPS=8e-5; LR=3e-3 ;;
-    BNCI2014_001:eegnet)                     BATCH=64;             LR=3e-3 ;;
-
-    Weibo2014:spdnet)           HIDDEN=20; BATCH=16; EPS=2e-5; LR=3e-3 ;;
-    Weibo2014:eegnet)                        BATCH=64;           LR=3e-3 ;;
-
-    Cho2017:spdnet)             HIDDEN=16; BATCH=32; EPS=6e-5; LR=3e-3 ;;
-    Cho2017:eegnet)                          BATCH=32;           LR=3e-3 ;;
-
-    Schirrmeister2017:spdnet)   HIDDEN=16; BATCH=32; EPS=4e-6; LR=3e-3 ;;
-    Schirrmeister2017:eegnet)                BATCH=64;           LR=3e-3 ;;
-
-    PhysionetMI:spdnet)         HIDDEN=16; BATCH=16; EPS=1e-4; LR=3e-3 ;;
-    PhysionetMI:eegnet)                      BATCH=32;           LR=3e-3 ;;
-
-    *) echo "FATAL: no hparam entry for '$1' -- add a case row"; return 3 ;;
+run_one() {
+  local DATASET="$1" MODEL="$2" SEED="$3"
+  lookup_hparams "${DATASET}:${MODEL}" || return 3
+  case "$MODEL" in
+    spdnet) for v in HIDDEN BATCH EPS LR; do
+              [ "${!v}" = TODO ] && { echo "FATAL: $v is TODO for ${DATASET}:${MODEL}";
+                                      return 4; }
+            done ;;
+    eegnet) for v in BATCH LR; do
+              [ "${!v}" = TODO ] && { echo "FATAL: $v is TODO for ${DATASET}:${MODEL}";
+                                      return 4; }
+            done ;;
+    *) echo "FATAL: model must be spdnet | eegnet, got '$MODEL'"; return 2 ;;
   esac
-  return 0
+
+  local OUT="$BASE/centralized/${DATASET}/${MODEL}/seed${SEED}"
+  mkdir -p "$OUT"
+  if [ -z "${FORCE:-}" ] && [ -f "$OUT/centralized_results.json" ]; then
+    echo "SKIP  ${DATASET} ${MODEL} seed=${SEED}"
+    return 0
+  fi
+  echo "RUN   ${DATASET} ${MODEL} seed=${SEED}  B=${BATCH} lr=${LR} epochs=${EPOCHS}"
+  echo "      $(date -Is)"
+
+  # No --subjects: the centralized reference always uses the full cohort.
+  if [ "$MODEL" = spdnet ]; then
+    python experiments/run_centralized_experiment.py \
+      --model spdnet --dataset "$DATASET" --task "$TASK" \
+      --hidden-dim "$HIDDEN" --batch-size "$BATCH" --epsilon "$EPS" \
+      --learning-rate "$LR" \
+      --epochs "$EPOCHS" --resample "$RESAMPLE" --seed "$SEED" \
+      --experiment-name "centralized_${DATASET}" \
+      --save-dir "$OUT" > "$OUT/run.log" 2>&1
+  else
+    python experiments/run_centralized_experiment.py \
+      --model eegnet --dataset "$DATASET" --task "$TASK" \
+      --batch-size "$BATCH" --learning-rate "$LR" \
+      --epochs "$EPOCHS" --resample "$RESAMPLE" --seed "$SEED" \
+      --experiment-name "centralized_${DATASET}" \
+      --save-dir "$OUT" > "$OUT/run.log" 2>&1
+  fi
+  local rc=$?
+  echo "      done rc=$rc  $(date -Is)"
+  [ "$rc" -ne 0 ] && tail -20 "$OUT/run.log"
+  return $rc
 }
 
-# return nonzero (don't exit) if a required knob is still TODO
-need() { for v in "$@"; do
-  if [ "${!v}" = "TODO" ]; then
-    echo "[skip] $v is TODO for ${DATASET}:${MODEL} -- fill it from the sweep best_config"; return 1
-  fi
-done; return 0; }
-
-echo "== host =="; hostname
-nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader || echo "(no GPU visible)"
-echo "== centralized ${DATASET} subjects=[ALL] START: $(date -Is) =="
-
-overall_rc=0
-FAILED=()
-
-for MODEL in "${MODELS[@]}"; do
-  lookup_hparams "${DATASET}:${MODEL}" || { overall_rc=3; FAILED+=("${MODEL}/lookup"); continue; }
-  case "$MODEL" in
-    spdnet) need HIDDEN BATCH EPS LR || { overall_rc=4; FAILED+=("${MODEL}/hparams"); continue; } ;;
-    eegnet) need BATCH LR            || { overall_rc=4; FAILED+=("${MODEL}/hparams"); continue; } ;;
-    *)      echo "FATAL: unknown model '$MODEL'"; overall_rc=2; continue ;;
-  esac
-
-  echo ""
-  echo "############################################################"
-  echo "# ${MODEL}  hp{hidden=${HIDDEN} batch=${BATCH} eps=${EPS} lr=${LR}}"
-  echo "############################################################"
-
-  for SEED in "${SEEDS[@]}"; do
-    OUT="$BASE/centralized/${DATASET}/${MODEL}/seed${SEED}"
-    mkdir -p "$OUT"
-    RESULT="$OUT/centralized_results.json"
-    if [ -z "${FORCE:-}" ] && [ -f "$RESULT" ]; then
-      echo "-- ${MODEL} seed=${SEED} SKIP (found results; FORCE=1 to rerun): $(date -Is) --"
-      continue
-    fi
-
-    echo "-- ${MODEL} seed=${SEED} start: $(date -Is) -> $OUT/run.log --"
-    if [ "$MODEL" = "spdnet" ]; then
-      python experiments/run_centralized_experiment.py \
-        --model spdnet --dataset "$DATASET" $SUBJ_ARG --task "$TASK" \
-        --hidden-dim "$HIDDEN" --batch-size "$BATCH" --epsilon "$EPS" --learning-rate "$LR" \
-        --epochs "$EPOCHS" --resample "$RESAMPLE" --seed "$SEED" \
-        --experiment-name "centralized_${DATASET}" \
-        --save-dir "$OUT" > "$OUT/run.log" 2>&1
-    else
-      python experiments/run_centralized_experiment.py \
-        --model eegnet --dataset "$DATASET" $SUBJ_ARG --task "$TASK" \
-        --batch-size "$BATCH" --learning-rate "$LR" \
-        --epochs "$EPOCHS" --resample "$RESAMPLE" --seed "$SEED" \
-        --experiment-name "centralized_${DATASET}" \
-        --save-dir "$OUT" > "$OUT/run.log" 2>&1
-    fi
-    rc=$?
-    echo "-- ${MODEL} seed=${SEED} done (rc=$rc): $(date -Is) --"
-    if [ "$rc" -ne 0 ]; then overall_rc=$rc; FAILED+=("${MODEL}/seed${SEED}"); fi
-  done
-done
-
-echo ""
-echo "== centralized ${DATASET} DONE (rc=$overall_rc): $(date -Is) =="
-if [ "${#FAILED[@]}" -gt 0 ]; then
-  printf '   FAILED/SKIPPED-INCOMPLETE: %s\n' "${FAILED[*]}"
+if [ "$#" -eq 3 ]; then
+  run_one "$1" "$2" "$3"
+  exit $?
 fi
-exit "$overall_rc"
+
+N=$(emit_combos | wc -l)
+echo "=========================================================================="
+echo " centralized references   ${N} runs   datasets=[${DATASETS}]  $(date -Is)"
+echo "=========================================================================="
+rc=0; i=0
+while read -r D M S; do
+  i=$((i+1)); echo "[$i/$N]"
+  run_one "$D" "$M" "$S" || rc=$?
+done < <(emit_combos)
+echo "DONE rc=$rc  $(date -Is)"
+exit "$rc"

@@ -109,8 +109,8 @@ lr_of() {
     # BNCI2014_001/spdnet was at the LOWER EDGE of the grid and every rate scored within
     # two points of every other, so it was re-swept downwards; fill it from that second
     # sweep before running anything.
-    Schirrmeister2017/spdnet) echo "" ;;
-    Schirrmeister2017/eegnet) echo "" ;;
+    Schirrmeister2017/spdnet) echo "0.003" ;;
+    Schirrmeister2017/eegnet) echo "0.01" ;;
     BNCI2014_001/spdnet) echo "0.003" ;;
     Cho2017/spdnet)      echo "0.06" ;;
     Weibo2014/spdnet)    echo "0.03" ;;
@@ -127,8 +127,8 @@ lr_of() {
 # paper's conclusion would turn on an artefact.
 lr_local_of() {
   case "$1/$2" in
-    Schirrmeister2017/spdnet) echo "" ;;
-    Schirrmeister2017/eegnet) echo "" ;;
+    Schirrmeister2017/spdnet) echo "0.003" ;;
+    Schirrmeister2017/eegnet) echo "0.003" ;;
     BNCI2014_001/spdnet) echo "0.01"  ;;
     Cho2017/spdnet)      echo "0.003" ;;
     Weibo2014/spdnet)    echo "0.003" ;;

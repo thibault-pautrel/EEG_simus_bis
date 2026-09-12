@@ -1,37 +1,44 @@
 # file: condor/centralized/centralized.sub
-# Centralized baseline -- ONE sequential job. The dataset is hardcoded in
-# centralized.sh (DATASET= line); to run another dataset, edit that line and
-# resubmit. No submit variables needed.
 #
-#   mkdir -p /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/logs
-#   condor_submit centralized.sub
+# CENTRALIZED REFERENCES -- one job per (dataset, model, seed), 20 for a single dataset.
 #
-# The job runs spdnet (all seeds) then eegnet (all seeds), one at a time.
-
+# TWO CHANGES FROM THE PREVIOUS VERSION, both of which were why it sat idle.
+#
+#   NO GPU.  request_gpus = 1 put this behind every other GPU user on the pool, for work
+#   that does not use one: a local step of these models takes tens of milliseconds on four
+#   CPU threads, and none of the federated campaigns ask for a GPU either. If a GPU ever
+#   is wanted, uncomment the line below, but expect the same queueing.
+#
+#   ONE JOB PER RUN.  The twenty runs are independent; serialising them inside one job
+#   turned a twenty-way parallel workload into one long serial one, and a single
+#   preemption lost the whole thing. With a combo file, a lost job costs one run and the
+#   skip-on-existing-result logic resumes the rest.
+#
+# TWO-STEP SUBMIT:
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized
+#     mkdir -p logs
+#     DATASETS="Schirrmeister2017" bash centralized.sh --list > combos_central.txt   # 20
+#     condor_submit centralized.sub
+#
+# CHECK ONE RUN FIRST:
+#     bash centralized.sh Schirrmeister2017 spdnet 7
+#     tail -5 ../../centralized/Schirrmeister2017/spdnet/seed7/run.log
+#
+# Uncomment `environment` to force a rerun of seeds that already have results.
 universe              = vanilla
 executable            = /bin/bash
-arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/centralized.sh"
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/centralized.sh $(D) $(M) $(S)"
 transfer_executable   = false
 should_transfer_files = NO
 getenv                = False
-
 request_cpus          = 4
 request_memory        = 32000
-request_disk = 8000000
-# CPU-only by default (matches the sweeps, which ran without a GPU on this pool).
-# device="cuda" in the runner falls back to CPU automatically when no GPU is
-# present, so no code change is needed. EEGNet is slower on CPU but works.
-# Only uncomment the next line if `condor_status -constraint 'TotalGpus>0'`
-# shows GPU slots you can actually use:
-request_gpus         = 1
-# Bump request_memory for high-channel datasets (Schirrmeister2017 128 ch, Cho2017).
-
-# Logs named by Condor cluster id so successive submits (different datasets)
-# don't clobber each other. The real per-seed training logs live under
-# centralized/<dataset>/<model>/seed<seed>/run.log .
-output                = /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/logs/centralized_$(Cluster).out
-error                 = /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/logs/centralized_$(Cluster).err
-log                   = /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/logs/centralized_$(Cluster).log
-
-# Exactly ONE job; all sequencing happens inside centralized.sh.
-queue
+request_disk          = 8000000
+# 500 epochs on a full cohort; generous, and the job is CPU-only.
+#+MaxRuntime           = 86400
+#request_gpus          = 1
+#environment = "FORCE=1"
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/logs/central_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/logs/central_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/logs/central_$(Cluster).log
+queue D, M, S from combos_central.txt
