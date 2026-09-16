@@ -26,8 +26,15 @@
 #   DATASETS="Schirrmeister2017" bash centralized.sh --list      # 20 jobs
 set -uo pipefail
 
-DATASETS=${DATASETS:-"Schirrmeister2017"}
+DATASETS=${DATASETS:-"Schirrmeister2017 BNCI2014_001 Cho2017 Weibo2014"}
 MODELS=${MODELS:-"spdnet eegnet"}
+# RANDOM-TRUNK CONTROL.  TRUNK=random pins everything but the classifier head at its
+# initialisation and writes under model name "<model>_rndtrunk", so the learned runs are
+# untouched.  It completes the learned-vs-random contrast in the third protocol: federated
+# and purely local both have this arm already, and centralized is the case most favourable
+# to learning, since the representation sees every client's data at once.  If a random
+# BiMap nearly matches a learned one even there, the finding does not depend on federation.
+TRUNK=${TRUNK:-learned}
 SEEDS=(7 42 123 400 800 1200 1600 2000 2400 2800)
 
 TASK=all_classes
@@ -100,13 +107,15 @@ run_one() {
     *) echo "FATAL: model must be spdnet | eegnet, got '$MODEL'"; return 2 ;;
   esac
 
-  local OUT="$BASE/centralized/${DATASET}/${MODEL}/seed${SEED}"
+  local SUB="$MODEL" FREEZE=()
+  if [ "$TRUNK" = random ]; then SUB="${MODEL}_rndtrunk"; FREEZE=(--freeze-trunk); fi
+  local OUT="$BASE/centralized/${DATASET}/${SUB}/seed${SEED}"
   mkdir -p "$OUT"
   if [ -z "${FORCE:-}" ] && [ -f "$OUT/centralized_results.json" ]; then
-    echo "SKIP  ${DATASET} ${MODEL} seed=${SEED}"
+    echo "SKIP  ${DATASET} ${SUB} seed=${SEED}"
     return 0
   fi
-  echo "RUN   ${DATASET} ${MODEL} seed=${SEED}  B=${BATCH} lr=${LR} epochs=${EPOCHS}"
+  echo "RUN   ${DATASET} ${SUB} seed=${SEED}  B=${BATCH} lr=${LR} epochs=${EPOCHS}"
   echo "      $(date -Is)"
 
   # No --subjects: the centralized reference always uses the full cohort.
@@ -114,14 +123,14 @@ run_one() {
     python experiments/run_centralized_experiment.py \
       --model spdnet --dataset "$DATASET" --task "$TASK" \
       --hidden-dim "$HIDDEN" --batch-size "$BATCH" --epsilon "$EPS" \
-      --learning-rate "$LR" \
+      --learning-rate "$LR" "${FREEZE[@]}" \
       --epochs "$EPOCHS" --resample "$RESAMPLE" --seed "$SEED" \
       --experiment-name "centralized_${DATASET}" \
       --save-dir "$OUT" > "$OUT/run.log" 2>&1
   else
     python experiments/run_centralized_experiment.py \
       --model eegnet --dataset "$DATASET" --task "$TASK" \
-      --batch-size "$BATCH" --learning-rate "$LR" \
+      --batch-size "$BATCH" --learning-rate "$LR" "${FREEZE[@]}" \
       --epochs "$EPOCHS" --resample "$RESAMPLE" --seed "$SEED" \
       --experiment-name "centralized_${DATASET}" \
       --save-dir "$OUT" > "$OUT/run.log" 2>&1
@@ -139,7 +148,7 @@ fi
 
 N=$(emit_combos | wc -l)
 echo "=========================================================================="
-echo " centralized references   ${N} runs   datasets=[${DATASETS}]  $(date -Is)"
+echo " centralized references   ${N} runs   trunk=${TRUNK}  datasets=[${DATASETS}]"
 echo "=========================================================================="
 rc=0; i=0
 while read -r D M S; do

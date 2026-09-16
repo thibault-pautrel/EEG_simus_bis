@@ -264,6 +264,26 @@ def run_centralized_experiment(
             **config.get_model_params()
         )
     
+    # RANDOM-TRUNK CONTROL.  Everything but the classifier head is pinned at its
+    # initialisation, so the representation stays a fixed random projection and only the
+    # decision layer is fitted.  The federated and purely local campaigns both have this
+    # arm; adding it here completes the contrast in the protocol where the representation
+    # has the MOST data to learn from, which is the case most favourable to learning. If a
+    # random BiMap nearly matches a learned one even centrally, the finding no longer
+    # depends on federation at all.
+    if getattr(config, 'freeze_trunk', False):
+        from federated.param_groups import identify_classifier_param_names
+        head = identify_classifier_param_names(model)
+        if not head:
+            raise RuntimeError("--freeze-trunk: no classifier parameters identified; "
+                               "freezing everything would train nothing at all.")
+        for name, prm in model.named_parameters():
+            if name not in head:
+                prm.requires_grad_(False)
+        n_tr = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        n_all = sum(p.numel() for p in model.parameters())
+        print(f"[freeze-trunk] head only: {n_tr:,} of {n_all:,} parameters trainable")
+
     print(f"\nModel: {model.__class__.__name__}")
     print(f"Parameters: {sum(p.numel() for p in model.parameters()):,}")
     
@@ -395,6 +415,11 @@ def _build_arg_parser():
 
     # Model
     p.add_argument("--model", type=str, default="spdnet", choices=["spdnet", "eegnet"])
+    p.add_argument("--freeze-trunk", dest="freeze_trunk", action="store_true",
+                   help="Pin everything but the classifier head at its initialisation. "
+                        "Gives the centralized counterpart of the random-trunk federated "
+                        "and local arms, so the learned-vs-random contrast is measured in "
+                        "all three protocols.")
     p.add_argument("--hidden-dim", type=int, default=None,
                    help="SPDNet BiMap output dim (<= n_channels). Default: n_channels//2.")
     p.add_argument("--epsilon", type=float, default=1e-4, help="SPDNet ReEig floor.")
@@ -486,6 +511,9 @@ def main():
         seed=args.seed, data_split_seed=args.seed, device=args.device,
         save_root=args.save_root,
     )
+    # ExperimentConfig may not declare this field, so set it after construction: the
+    # random-trunk control must not depend on the config dataclass being edited too.
+    setattr(config, "freeze_trunk", bool(args.freeze_trunk))
     run_centralized_experiment(config, src, config.subjects, save_dir,
                                synthetic_dataset=args.synthetic)
 
