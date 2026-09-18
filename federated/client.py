@@ -58,14 +58,22 @@ class FLClient:
         dataset_name: MOABB dataset name ('synthetic' for the SPD pipeline).
         config: FLConfig.
         device: torch device.
-        use_fedbn: keep BatchNorm parameters and buffers local (the server always
-            enables this).
-        use_local_fc: keep the classifier head local and out of the aggregation.
+        use_fedbn: consult federated/param_groups.py for the normalisation scope.  The
+            server always enables this; whether a given layer is actually local is
+            decided there, from the module name, so the shared-BatchNorm arm
+            (`batchnorm_fed_*`) comes back with an empty local set.
+        use_local_fc: keep the classifier head local and out of the aggregation (FedPer).
+        use_local_trunk: keep EVERYTHING EXCEPT the classifier head local, and aggregate
+            only the head.  The mirror image of use_local_fc, and the fourth cell of the
+            trunk x head factorial: personal representation, shared decision rule.  Both
+            at once would leave nothing to aggregate, which is the purely local arm
+            (fl_local_only), so FLConfig refuses the combination.
     """
 
     def __init__(self, client_id: int, subjects: List[Any], dataset_name: str,
                  config: Any, device: torch.device,
-                 use_fedbn: bool = True, use_local_fc: bool = False):
+                 use_fedbn: bool = True, use_local_fc: bool = False,
+                 use_local_trunk: bool = False):
         self.client_id = client_id
         self.subjects = subjects
         self.dataset_name = dataset_name
@@ -73,12 +81,17 @@ class FLClient:
         self.device = device
         self.use_fedbn = use_fedbn
         self.use_local_fc = use_local_fc
+        self.use_local_trunk = use_local_trunk
 
         # Key sets populated by set_model(); cached so receive/evaluate do not re-scan
         # the module tree every round.
         self._bn_param_names: Set[str] = set()      # BN weight / bias
         self._bn_buffer_names: Set[str] = set()     # running_mean / running_var / count
         self._local_fc_param_names: Set[str] = set()  # classifier weight / bias
+        # Every state-dict key EXCEPT the classifier, in local-trunk mode.  Keys, not
+        # parameter names: the trunk's buffers have to stay local too, or a normalisation
+        # layer would be the one piece of the representation that is still shared.
+        self._local_trunk_key_names: Set[str] = set()
 
         self.train_loader = None
         self.val_loader = None
@@ -169,15 +182,37 @@ class FLClient:
         else:
             self._local_fc_param_names = set()
 
+        if self.use_local_trunk:
+            head = identify_classifier_param_names(self.local_model)
+            if not head:
+                raise RuntimeError(
+                    "local-trunk mode found no classifier head to aggregate. Without one "
+                    "the arm would keep every parameter local and silently become the "
+                    "purely local arm.")
+            self._local_trunk_key_names = {
+                k for k in self.local_model.state_dict() if k not in head}
+            n = sum(p.numel() for k, p in self.local_model.named_parameters()
+                    if k not in head)
+            print(f"  [Client {self.client_id}] local-TRUNK: {n} scalars kept local, "
+                  f"only {sorted(head)} aggregated")
+        else:
+            self._local_trunk_key_names = set()
+
     def _skip_keys(self) -> Set[str]:
         """State-dict keys the server must never overwrite.
 
-        BN parameters and buffers (FedBN), plus the classifier head in local-FC mode.
-        Without the BN buffers in this set, every eval-mode inference would run against
-        the server's stale statistics -- the aggregated dict omits BN keys entirely, so
-        the server's own buffers are frozen at initialisation and are never valid.
+        Local normalisation parameters and buffers (FedBN), the classifier head in
+        local-FC mode, and everything except that head in local-trunk mode.  Without the
+        BN buffers in this set, every eval-mode inference would run against the server's
+        stale statistics -- when BN is local the aggregated dict omits its keys entirely,
+        so the server's own buffers are frozen at initialisation and are never valid.
+
+        In local-trunk mode this set is what MAKES the arm: the server still broadcasts a
+        full state dict, and it is the client refusing the trunk half of it that keeps
+        the representation personal.
         """
-        return self._local_fc_param_names | self._bn_param_names | self._bn_buffer_names
+        return (self._local_fc_param_names | self._local_trunk_key_names
+                | self._bn_param_names | self._bn_buffer_names)
 
     def _selective_load(self, global_state_dict: Dict[str, torch.Tensor]):
         """Load the global state, preserving the local keys."""
@@ -218,7 +253,10 @@ class FLClient:
             onto the Stiefel manifold with the polar factor.  EEGNet does not define it.
 
         In local-FC mode the classifier parameters are stripped from the returned state
-        dict, so the server never accumulates a head.
+        dict, so the server never accumulates a head.  In local-trunk mode everything
+        EXCEPT the classifier is stripped, so the server aggregates the head and nothing
+        else -- and, in particular, never averages BiMap weights that no client will
+        receive.
         """
         if self.local_model is None:
             raise RuntimeError("Local model not set. Call set_model() first.")
@@ -311,6 +349,9 @@ class FLClient:
         if self.use_local_fc and self._local_fc_param_names:
             state_dict = {k: v for k, v in state_dict.items()
                           if k not in self._local_fc_param_names}
+        if self.use_local_trunk and self._local_trunk_key_names:
+            state_dict = {k: v for k, v in state_dict.items()
+                          if k not in self._local_trunk_key_names}
         return state_dict, metrics
 
     # ------------------------------------------------------------------ #
@@ -323,9 +364,10 @@ class FLClient:
         """Evaluate the aggregated global model on this client's splits.
 
         The state dict is loaded ONCE, selectively: the global shared weights replace
-        the client's, while the local BatchNorm (and, in local-FC mode, the local head)
-        are preserved.  What is measured is therefore exactly the model the protocol
-        delivers to this client, and the same loaded model serves every requested split.
+        the client's, while everything in _skip_keys() is preserved -- the local
+        normalisation, the local head in local-FC mode, the local trunk in local-trunk
+        mode.  What is measured is therefore exactly the model the protocol delivers to
+        this client, and the same loaded model serves every requested split.
 
         Returns {split: {loss, acc, f1_macro, n_samples, predictions, labels}}, with
         `loss` the MEAN loss over the split -- the server pools them by n_samples.

@@ -4,9 +4,13 @@ Type-based identification of the parameter groups that are NOT federated.
 
 Two groups are kept local, and both must be identified reliably:
 
-  BatchNorm (always, FedBN).  Its parameters and buffers are never aggregated.  Under
+  BatchNorm (by default, FedBN).  Its parameters and buffers are not aggregated.  Under
   DP they are additionally frozen on public data, because the running statistics and
   the affine parameters both shape the RELEASED gradients through the shared forward.
+  The one exception is a normalisation layer whose NAME carries FED_NORM_TOKEN
+  (`batchnorm_fed_*`, `groupnorm_fed_*`): that is the shared-normalisation arm, where
+  the layer is federated like any other parameter.  The token is tested FIRST, before
+  the type and before the 'batchnorm' substring, or that arm would silently be FedBN.
 
   The classifier head (local-FC / 'bimap_only' only).  Kept local, stripped from the
   uploaded state dict, and excluded from the DP scope.
@@ -31,6 +35,7 @@ __all__ = [
     "identify_bn_buffer_names",
     "identify_classifier_param_names",
     "LOCAL_NORM_TOKEN",
+    "FED_NORM_TOKEN",
 ]
 
 # Mirrors models.eegnet.LOCAL_NORM_TOKEN.  A module whose NAME contains this token is
@@ -42,6 +47,15 @@ __all__ = [
 # `groupnorm_local_*` carries the token, `groupnorm_fed_*` does not.
 LOCAL_NORM_TOKEN = "norm_local"
 
+# The counterpart, and it WINS.  A module whose NAME carries this token is inside the
+# FEDERATED scope even when it is a torch BatchNorm.  models/eegnet.py builds
+# `batchnorm_fed_*` at norm_type='batch', norm_scope='federated': the shared-BatchNorm
+# arm, where the affine AND the running statistics are aggregated (plain FedAvg), which
+# is exactly what FedBN is defined against.  Order matters: `batchnorm_fed_temporal`
+# carries the 'batchnorm' substring and is an nn.BatchNorm2d, so testing the type or the
+# substring first would put that arm back under FedBN and the run would look normal.
+FED_NORM_TOKEN = "norm_fed"
+
 # Torch normalisation layers whose running statistics must stay local under FedBN.
 _BN_TYPES = (
     nn.BatchNorm1d, nn.BatchNorm2d, nn.BatchNorm3d,
@@ -52,11 +66,13 @@ _BN_TYPES = (
 def _is_local_norm(mod_name: str, module: nn.Module) -> bool:
     """True for a normalisation layer that must stay CLIENT-LOCAL.
 
-    Three tests, in order:
+    Four tests, in order:
 
+      * the module NAME carries FED_NORM_TOKEN -- an explicit declaration that the layer
+        is FEDERATED, which overrides everything below it.  `batchnorm_fed_*` is the
+        shared-BatchNorm arm and `groupnorm_fed_*` the shared-GroupNorm one.
       * the module NAME carries LOCAL_NORM_TOKEN -- an explicit declaration of scope,
-        used by the FedGN arm (`groupnorm_local_*`).  `groupnorm_fed_*` deliberately
-        does not carry it and is therefore federated and inside the DP scope.
+        used by the FedGN arm (`groupnorm_local_*`).
       * a torch BatchNorm type -- always local (FedBN).
       * a custom class whose name contains 'batchnorm' (e.g. yetanotherspdnet's
         BatchNormSPDMean), which does not subclass the torch types.  DP runs reject such
@@ -64,7 +80,10 @@ def _is_local_norm(mod_name: str, module: nn.Module) -> bool:
         their running Frechet mean would be updated on the private batch.  This fallback
         exists for the NON-private path, where SPD batch norm is allowed and stays local.
     """
-    if LOCAL_NORM_TOKEN in mod_name.lower():
+    lowered = mod_name.lower()
+    if FED_NORM_TOKEN in lowered:
+        return False
+    if LOCAL_NORM_TOKEN in lowered:
         return True
     if isinstance(module, _BN_TYPES):
         return True
@@ -163,5 +182,17 @@ if __name__ == "__main__":
                                            "groupnorm_local_a.bias"}, \
         identify_bn_param_names(gn)
     assert identify_bn_buffer_names(gn) == set()
+
+    # A BatchNorm carrying the FED token is FEDERATED: the name beats the type.  This is
+    # the assertion that keeps the shared-BatchNorm arm from degenerating into FedBN.
+    class _ToyFedBN(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.batchnorm_fed_a = nn.BatchNorm2d(4)
+            self.classifier = nn.Linear(4, 2)
+
+    fbn = _ToyFedBN()
+    assert identify_bn_param_names(fbn) == set(), identify_bn_param_names(fbn)
+    assert identify_bn_buffer_names(fbn) == set(), identify_bn_buffer_names(fbn)
 
     print("federated/param_groups.py: ok")

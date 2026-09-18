@@ -2,6 +2,28 @@
 """
 Training loop and setup utilities for EEG motor imagery classification.
 Supports both EEGNet (Euclidean) and SPDNet (Riemannian) models.
+
+THE PROTOCOL, AND WHY IT IS WRITTEN IN ONE PLACE
+------------------------------------------------
+One metric, config.selection_metric (default 'val_loss'), drives all three decisions:
+
+  * the plateau schedule   the rate is multiplied by config.lr_plateau_factor after
+                           config.lr_plateau_patience epochs without a STRICT
+                           improvement, with config.lr_min as a floor;
+  * the stopping rule      training stops after config.early_stopping_patience epochs
+                           without a strict improvement (0 runs the full budget);
+  * the reported model     the checkpoint at the best value of that metric is what
+                           run_centralized_experiment reloads for the test evaluation.
+
+federated/server.py implements the same three rules on the pooled validation loss, with
+the same patience values, so the centralised and federated protocols differ in the
+federation and in nothing else.
+
+Why the loss and not the accuracy.  A validation split of a few dozen trials makes the
+accuracy a step function: it ties, and a rule that needs a STRICT improvement to reset
+its counter treats a tie as a failure.  The schedule then halves the rate, and the
+stopping rule then fires, on quantisation rather than on convergence.  The loss is
+continuous and keeps ranking models after the accuracy has saturated.
 """
 
 import torch
@@ -73,18 +95,28 @@ def setup_training(
         )
         print("Using Adam optimizer")
     
-    # ReduceLROnPlateau scheduler. Tracks the SAME metric used for selection /
-    # early stopping (validation accuracy), maximizing it (patience 20, factor 0.5).
+    # ReduceLROnPlateau on the SAME metric that drives selection and early stopping,
+    # with the patience, factor and floor taken from the config rather than hard-coded,
+    # so the centralised schedule and compute_round_lr() in federated/server.py are the
+    # same schedule with the same numbers.
+    #
+    # threshold=0.0 with threshold_mode='abs' means a STRICT improvement resets the
+    # counter, which is the rule the federated plateau applies too.  The previous 1e-4
+    # absolute threshold quietly declared a 0.00009 gain to be no progress.
+    metric = str(getattr(config, 'selection_metric', 'val_loss')).lower()
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
         optimizer,
-        mode='max',  # Maximize validation accuracy
-        factor=0.5,
-        patience=20,
-        threshold=0.0001,
+        mode='min' if metric == 'val_loss' else 'max',
+        factor=float(getattr(config, 'lr_plateau_factor', 0.5)),
+        patience=int(getattr(config, 'lr_plateau_patience', 20)),
+        threshold=0.0,
         threshold_mode='abs',
-        min_lr=1e-6
+        min_lr=float(getattr(config, 'lr_min', 1e-4)),
     )
-    
+    print(f"Plateau schedule on {metric}: x{getattr(config, 'lr_plateau_factor', 0.5)} "
+          f"after {getattr(config, 'lr_plateau_patience', 20)} epochs without a strict "
+          f"improvement, floor {getattr(config, 'lr_min', 1e-4)}")
+
     return optimizer, scheduler
 
 def train_epoch(
@@ -209,11 +241,23 @@ def train_model(
         'epoch': []
     }
     
+    # Selection and early stopping run on ONE metric (see the module docstring).
+    selection_metric = str(getattr(config, 'selection_metric', 'val_loss')).lower()
+    if selection_metric not in ('val_loss', 'val_acc'):
+        raise ValueError("selection_metric must be 'val_loss' or 'val_acc', got "
+                         f"{selection_metric!r}")
+    lower_is_better = selection_metric == 'val_loss'
+
+    # best_val_loss / best_val_acc / best_val_f1 are the metrics AT THE SELECTED EPOCH,
+    # not the best value each one reaches: they describe one model, which is the model
+    # the test evaluation will run on.
     best_val_loss = float('inf')
-    best_val_acc = -float('inf')  # selection + early stopping criterion
-    best_val_f1 = -float('inf')   # tracked for logging/reporting only
+    best_val_acc = -float('inf')
+    best_val_f1 = -float('inf')
+    best_score = float('inf') if lower_is_better else -float('inf')
+    best_epoch = None
     patience_counter = 0
-    early_stopping_patience = getattr(config, 'early_stopping_patience', 75)
+    early_stopping_patience = int(getattr(config, 'early_stopping_patience', 150))
     
     # Resume from checkpoint if exists
     start_epoch = checkpoint_manager.load_latest(model, optimizer, device)
@@ -223,10 +267,18 @@ def train_model(
         saved_history = checkpoint_manager.load_history()
         if saved_history:
             history = saved_history
-            best_val_loss = min(history['val_loss']) if history['val_loss'] else float('inf')
-            best_val_acc = max(history['val_acc']) if history['val_acc'] else -float('inf')
-            best_val_f1 = max(history['val_f1_macro']) if history['val_f1_macro'] else -float('inf')
-            print(f"Restored best metrics - Val Loss: {best_val_loss:.4f}, Val Acc: {best_val_acc:.4f}")
+            series = history['val_loss'] if lower_is_better else history['val_acc']
+            if series:
+                pos = (min(range(len(series)), key=lambda i: series[i]) if lower_is_better
+                       else max(range(len(series)), key=lambda i: series[i]))
+                best_val_loss = history['val_loss'][pos]
+                best_val_acc = history['val_acc'][pos]
+                best_val_f1 = history['val_f1_macro'][pos]
+                best_epoch = history['epoch'][pos]
+                best_score = best_val_loss if lower_is_better else best_val_acc
+                patience_counter = len(series) - 1 - pos
+            print(f"Restored selected epoch {best_epoch} on {selection_metric} - "
+                  f"Val Loss: {best_val_loss:.4f}, Val Acc: {best_val_acc:.4f}")
             
     # Print training info
     print(f"\n{'='*70}")
@@ -237,7 +289,10 @@ def train_model(
     print(f"Batch size: {train_loader.batch_size}")
     print(f"Train samples: {len(train_loader.dataset)}")
     print(f"Val samples: {len(val_loader.dataset)}")
-    print(f"Early stopping patience: {early_stopping_patience}")
+    print(f"Selection metric: {selection_metric}")
+    print(f"Early stopping patience: {early_stopping_patience}"
+          + ("  (0 = disabled, the full budget is run)"
+             if early_stopping_patience == 0 else ""))
     print(f"{'='*70}\n")
     
     # Training loop
@@ -274,8 +329,9 @@ def train_model(
         history['val_f1_macro'].append(val_metrics['f1_macro'])
         history['learning_rate'].append(optimizer.param_groups[0]['lr'])
         
-        # Learning rate scheduling (track validation accuracy, the selection metric)
-        scheduler.step(val_acc)
+        # Learning-rate scheduling on the SELECTION metric, so the schedule and the
+        # stopping rule cannot disagree about what counts as progress.
+        scheduler.step(val_loss if lower_is_better else val_acc)
         
         # Print epoch summary
         print(f"Train - Loss: {train_loss:.4f}, Acc: {train_acc:.4f}")
@@ -283,29 +339,30 @@ def train_model(
               f"F1: {val_metrics['f1_macro']:.4f}")
         print(f"LR: {optimizer.param_groups[0]['lr']:.6f}")
         
-        # Selection + early stopping on validation accuracy (unified policy;
-        # see training/selection.py). val_loss and macro-F1 are still tracked
-        # and reported, but never drive selection.
+        # Selection + early stopping, both on config.selection_metric.  The other
+        # metrics are still tracked and reported, and none of them drives anything.
         val_f1 = val_metrics['f1_macro']
-        is_best = val_acc > best_val_acc
+        score = val_loss if lower_is_better else val_acc
+        is_best = (score < best_score) if lower_is_better else (score > best_score)
         if is_best:
+            best_score = score
             best_val_acc = val_acc
             best_val_loss = val_loss
             best_val_f1 = val_f1
+            best_epoch = epoch
             patience_counter = 0
-            print(f"✓ New best model! Val Acc: {val_acc:.4f} (F1 {val_f1:.4f}, Loss {val_loss:.4f})")
+            print(f"New best on {selection_metric}: Val Loss {val_loss:.4f}, "
+                  f"Val Acc {val_acc:.4f}, F1 {val_f1:.4f}")
         else:
             patience_counter += 1
-            print(f"No improvement for {patience_counter}/{early_stopping_patience} epochs")
+            print(f"No improvement on {selection_metric} for {patience_counter}"
+                  f"/{early_stopping_patience} epochs")
 
-        # Early stopping (monitor validation accuracy with patience 75)
-        if patience_counter >= early_stopping_patience:
-            print(f"\nEarly stopping triggered after {epoch} epochs")
-            print(f"Best validation loss: {best_val_loss:.4f}")
-            print(f"Best validation accuracy: {best_val_acc:.4f}")
-            break
-
-        # Save checkpoint
+        # Save BEFORE the stopping test.  The epoch that trips the rule still belongs in
+        # the history, and `is_best` still has to reach the checkpoint manager: its
+        # 'best' file is what run_centralized_experiment reloads for the test
+        # evaluation, so an epoch that is best and also the last one must not be
+        # silently dropped.
         checkpoint_manager.save(
             model=model,
             optimizer=optimizer,
@@ -314,26 +371,55 @@ def train_model(
             history=history,
             is_best=is_best
         )
-        
+
+        # Early stopping on the same metric.  0 disables it and runs the full budget.
+        if early_stopping_patience > 0 and patience_counter >= early_stopping_patience:
+            print(f"\nEarly stopping after {epoch} epochs "
+                  f"({patience_counter} without improvement on {selection_metric})")
+            print(f"Selected epoch: {best_epoch}")
+            print(f"Validation loss at that epoch: {best_val_loss:.4f}")
+            print(f"Validation accuracy at that epoch: {best_val_acc:.4f}")
+            break
+
     
     print(f"\n{'='*70}")
     print("Training completed!")
-    print(f"Best validation loss: {best_val_loss:.4f}")
-    print(f"Best validation accuracy: {best_val_acc:.4f}")
+    print(f"Selected epoch ({selection_metric}): {best_epoch} of {epoch} run")
+    print(f"Validation loss at that epoch:     {best_val_loss:.4f}")
+    print(f"Validation accuracy at that epoch: {best_val_acc:.4f}")
+    if early_stopping_patience > 0 and epoch >= config.epochs:
+        print("NOTE: the epoch budget was exhausted without the stopping rule firing. "
+              "This run has not plateaued; raise --epochs before reporting it.")
     print(f"{'='*70}\n")
-    
-        # T is p75 over seeds of (final_epoch - early_stopping_patience), which equals the
-    # peak epoch exactly on any early-stopped run.  Recording the peak directly costs
-    # nothing and detects the one case where the two differ: a run that hit the epoch
-    # cap without ever tripping early stopping.
-    from training.selection import best_index
-    best_pos = best_index(history['val_acc'], 'val_acc') if history['val_acc'] else None
+
+    # Recompute the selected epoch from the history rather than trusting the loop
+    # variable, so a resumed run reports exactly what an uninterrupted one would.  Ties
+    # go to the EARLIEST epoch, which is the same rule the plateau and stopping
+    # counters apply: a later epoch that only equals the best has not improved on it.
+    #
+    # No import from training.selection here.  That helper ranks on accuracy, and the
+    # protocol now selects on the validation loss; calling it would put two different
+    # definitions of "the selected model" in one pipeline.
+    series = history['val_loss'] if lower_is_better else history['val_acc']
+    if series:
+        best_pos = (min(range(len(series)), key=lambda i: series[i]) if lower_is_better
+                    else max(range(len(series)), key=lambda i: series[i]))
+        best_epoch = history['epoch'][best_pos]
+        best_val_loss = history['val_loss'][best_pos]
+        best_val_acc = history['val_acc'][best_pos]
+        best_val_f1 = history['val_f1_macro'][best_pos]
+
     return {
         'history': history,
+        'selection_metric': selection_metric,
+        # Metrics AT THE SELECTED EPOCH -- one model, not three separate maxima.
         'best_val_loss': best_val_loss,
         'best_val_acc': best_val_acc,
-        'best_epoch': history['epoch'][best_pos] if best_pos is not None else None,
-        'final_epoch': epoch
+        'best_val_f1': best_val_f1,
+        'best_epoch': best_epoch,
+        'final_epoch': epoch,
+        'stopped_early': bool(early_stopping_patience > 0
+                              and patience_counter >= early_stopping_patience),
     }
 
 

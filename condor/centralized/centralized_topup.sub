@@ -1,0 +1,59 @@
+# file: condor/centralized/centralized_grid.sub
+#
+# CENTRALISED (batch size x learning rate) GRID for SPDNet and both EEGNet variants.
+# 672 jobs over the four datasets with the defaults. No GPU, one job per cell and seed.
+#
+# WHY IT COMES FIRST. Everything downstream depends on its answer. The federated runs take
+# their batch size from here and sweep only the rate, so a federated sweep launched before
+# this one would be swept at a batch size nobody chose for the new protocol.
+#
+# SUBMIT, one dataset at a time if the pool is busy (168 jobs each):
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized
+#     mkdir -p logs
+#     DATASETS="BNCI2014_001" bash centralized_grid.sh --list > combos_topup.txt
+#     condor_submit centralized_grid.sub
+#
+# Or all four at once:
+#     bash centralized_grid.sh --list > combos_topup.txt        # 672 lines
+#     condor_submit centralized_grid.sub
+#
+# CHECK ONE RUN FIRST, and check the RIGHT thing -- that the model is the one intended,
+# not merely that the job exited zero:
+#     bash centralized_grid.sh BNCI2014_001 eegnet_nonorm 64 1e-3 7
+#     grep -m1 "ABLATION: NO normalisation" \
+#       ../../centralized_v3/BNCI2014_001/eegnet_nonorm/bs64_lr1e-3/seed7/run.log
+#     python3 -c "
+#     import json; c=json.load(open('../../centralized_v3/BNCI2014_001/eegnet_nonorm/bs64_lr1e-3/seed7/centralized_results.json'))
+#     t=c['training']
+#     print(c['config']['eegnet_norm_type'], t['selection_metric'])
+#     print('best epoch', t['best_epoch'], 'of', t['final_epoch'], 'hit_budget', t['hit_budget'])"
+# eegnet_norm_type must read 'none' and selection_metric 'val_loss'. hit_budget True means
+# the run never plateaued: raise EPOCHS before ranking anything.
+#
+# THEN:
+#     python3 analysis/pick_centralized_hparams.py --root centralized_v3 \
+#             --models spdnet eegnet eegnet_nonorm --emit-sh
+# and fill lookup_hparams() in centralized_v3.sh and cfg() in condor/dp_fed/lr_sweep_v3.sh.
+# If a selected value sits at an edge of a grid, widen that grid and rerun rather than
+# accepting it.
+#
+# Uncomment `environment` to force a rerun of cells that already have results.
+universe              = vanilla
+executable            = /bin/bash
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/centralized_grid.sh $(D) $(M) $(B) $(LR) $(S)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+# 1000 epochs on a full cohort, CPU only. Generous on purpose: a truncated cell ranks
+# lower for a reason that has nothing to do with its hyperparameters.
+#+MaxRuntime           = 86400
+#request_gpus          = 1
+#environment = "FORCE=1"
+#environment = "SUBJECTS=1,2,3,4,5"
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/logs/grid_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/logs/grid_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/logs/grid_$(Cluster).log
+queue D, M, B, LR, S from combos_topup.txt

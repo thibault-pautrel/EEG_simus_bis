@@ -206,15 +206,22 @@ def run_federated_experiment(
         print("Starting federated training")
         print(f"{'=' * 70}")
 
-    # Early stopping on pooled validation accuracy, mirroring the centralised protocol.
-    # We report the LAST round rather than the best checkpoint, on purpose: in the probe
-    # arm the head is pinned at a random initialisation during the rounds, so its
-    # per-round validation accuracy does not mean what it means elsewhere, and selecting
-    # a checkpoint on it would put two different reporting rules in one table.  After a
-    # stop on stagnation the last round is within noise of the best, and the
-    # `selected_round` entry in the results file lets that be checked rather than assumed.
+    # THE PROTOCOL, identical to the centralised one in training/train_loop.py.
+    # config.selection_metric (default 'val_loss', pooled as `global_val_loss`) drives
+    # the plateau schedule, the stopping rule below, and which round is reported.  The
+    # parameters kept are those of the round that reaches the best value, and that
+    # round's test metrics are the reported ones -- so selection and reporting use the
+    # same pooled estimator on two disjoint splits, exactly as centralised.
+    #
+    # This replaces reporting the LAST round.  That rule existed for the probe arm,
+    # whose head is pinned at a random initialisation during the rounds and whose
+    # per-round validation figures therefore do not mean what they mean elsewhere.  The
+    # probe arms are out of the paper, so the exception they justified goes with them,
+    # and `last_round_metrics` in the results file keeps the old number available.
+    sel_key, sel_min = server.selection_rule()
     stop_patience = int(getattr(config, 'early_stop_patience', 0) or 0)
-    best_val, stale = -float('inf'), 0
+    best_val = float('inf') if sel_min else -float('inf')
+    stale = 0
     for round_num in range(1, config.fl_rounds + 1):
         server.run_round(round_num=round_num, clients=clients,
                          criterion=criterion, verbose=verbose)
@@ -228,15 +235,16 @@ def run_federated_experiment(
                 break
             continue
         if stop_patience > 0:
-            hist = server.round_history.get('global_val_acc') or []
+            hist = server.round_history.get(sel_key) or []
             if hist:
-                if hist[-1] > best_val:
+                improved = (hist[-1] < best_val) if sel_min else (hist[-1] > best_val)
+                if improved:
                     best_val, stale = hist[-1], 0
                 else:
                     stale += 1
                     if stale >= stop_patience:
                         if verbose:
-                            print(f"\n[early stop] no validation improvement for "
+                            print(f"\n[early stop] no improvement of {sel_key} for "
                                   f"{stale} rounds; stopping at round {round_num} "
                                   f"of {config.fl_rounds}")
                         break
@@ -263,7 +271,8 @@ def run_federated_experiment(
         # Same learning rate and batch size as the run itself; only the weight decay is
         # tuned, on each client's own validation split.
         personalized_metrics = personalize_and_evaluate(
-            clients, server.global_state_dict, criterion, device,
+            clients, server.best_state_dict or server.global_state_dict,
+            criterion, device,
             lr=float(config.learning_rate),
             epoch_grid=parse_epoch_grid(config.local_fc_epoch_grid),
             weight_decays=parse_weight_decays(config.local_fc_weight_decays),
@@ -271,14 +280,17 @@ def run_federated_experiment(
             verbose=verbose)
 
     # ---- results -------------------------------------------------------------
-    # HEADLINE = the FINAL round.  The validation-selected round is recorded too, so
-    # a selected-round table can be produced later without re-running, but it is not
-    # the reported number.
-    final_metrics = server.get_final_metrics()
+    # HEADLINE = the SELECTED round, the one reaching the best pooled validation loss.
+    # `final_metrics` keeps its name so that every analysis script reading it keeps
+    # working, but it now holds that round's metrics rather than the last round's.  The
+    # last round is kept beside it under `last_round_metrics`, which is what a
+    # convergence check wants: a run whose selected round IS the last one has not
+    # plateaued.
+    last_round_metrics = server.get_final_metrics()
     sel_round, sel_metrics = server.get_selected_round(
-        select_metric="global_val_acc",
         report_metrics=("global_test_acc", "global_test_f1"),
     )
+    final_metrics = server.get_metrics_at_round(sel_round) or last_round_metrics
 
     server.save_global_model(os.path.join(save_dir, "global_model_final.pt"))
     with open(os.path.join(save_dir, "fl_history.json"), "w") as f:
@@ -305,8 +317,21 @@ def run_federated_experiment(
         # head: `final_metrics` there measures the model BEFORE the heads are fitted,
         # i.e. with a random classifier, and is kept only for reference.
         "personalized_metrics": personalized_metrics,
-        "final_metrics": final_metrics,                    # <- reported
-        "selected_round": {"round": sel_round, **sel_metrics},   # <- reference only
+        "final_metrics": final_metrics,                    # <- reported (selected round)
+        "last_round_metrics": last_round_metrics,          # <- reference / convergence
+        "selection": {
+            "metric": sel_key,
+            "round": sel_round,
+            "score": server.best_score,
+            "n_rounds_run": (server.round_history.get("round") or [None])[-1],
+            "rounds_budget": config.fl_rounds,
+            # True means the budget was exhausted without the stopping rule firing, i.e.
+            # the run has not plateaued and the horizon has to be raised before the
+            # number is reported.
+            "hit_budget": bool((server.round_history.get("round") or [0])[-1]
+                               >= config.fl_rounds),
+            **sel_metrics,
+        },
         "round_history": server.round_history,
     }
 
@@ -318,11 +343,14 @@ def run_federated_experiment(
         print(f"\n{'=' * 70}")
         print("Experiment complete")
         print(f"{'=' * 70}")
-        print(f"Final test acc (pooled): {final_metrics.get('global_test_acc', float('nan')):.4f}")
-        print(f"Final test F1 (macro):   {final_metrics.get('global_test_f1', float('nan')):.4f}")
-        print(f"[ref] val-selected round {sel_round}: "
-              f"acc={sel_metrics['global_test_acc']:.4f}, "
-              f"F1={sel_metrics['global_test_f1']:.4f}")
+        print(f"Selected round ({sel_key}): {sel_round} of "
+              f"{(server.round_history.get('round') or [0])[-1]} run "
+              f"(budget {config.fl_rounds})")
+        print(f"Test acc (pooled): {final_metrics.get('global_test_acc', float('nan')):.4f}")
+        print(f"Test F1 (macro):   {final_metrics.get('global_test_f1', float('nan')):.4f}")
+        print(f"[ref] last round: "
+              f"acc={last_round_metrics.get('global_test_acc', float('nan')):.4f}, "
+              f"F1={last_round_metrics.get('global_test_f1', float('nan')):.4f}")
         if dp_budget is not None:
             print(f"DP: C={dp_budget['C']:.4g}  sigma={dp_budget['sigma']:.4g}  "
                   f"mu0={dp_budget['mu0']:.4g}  "
@@ -414,15 +442,32 @@ def _build_arg_parser():
                         "is halved, for --lr-schedule plateau.")
     p.add_argument("--lr-plateau-factor", type=float, default=0.5,
                    help="Multiplier applied at each plateau.")
+    p.add_argument("--local-trunk", dest="local_trunk", action="store_true",
+                   help="Keep EVERYTHING EXCEPT the classifier head local, and aggregate "
+                        "only the head. The mirror image of --local-fc, and the fourth "
+                        "cell of the trunk x head factorial: personal representation, "
+                        "shared decision rule. It is what isolates the contribution of "
+                        "the trunk, since the head is then the only thing federation "
+                        "provides. Refused together with --local-fc or --local-only.")
     p.add_argument("--local-only", dest="local_only", action="store_true",
                    help="No broadcast and no aggregation: every client trains and is "
                         "evaluated on its own model. Gives the purely local upper bound "
                         "for the personalised arms, with a learned BiMap -- the "
                         "per-client tangent baseline is the same thing without one.")
-    p.add_argument("--early-stop-patience", type=int, default=0,
-                   help="Stop after this many rounds without a new best validation "
-                        "accuracy (0 disables). The last round is still what gets "
-                        "reported; stopping only avoids burning the rest of the budget.")
+    p.add_argument("--early-stop-patience", type=int, default=150,
+                   help="Stop after this many rounds without a STRICT improvement of "
+                        "the selection metric (0 disables and runs the full budget). "
+                        "The reported round is the SELECTED one, so stopping only "
+                        "avoids burning the rest of the budget after the best round "
+                        "has been seen. Same value as the centralised patience.")
+    p.add_argument("--selection-metric", type=str, default="val_loss",
+                   choices=["val_loss", "val_acc"],
+                   help="Drives the plateau schedule, the stopping rule AND which "
+                        "round is reported -- all three, on purpose. 'val_loss' is the "
+                        "pooled validation cross-entropy: continuous, so it keeps "
+                        "ranking models after the accuracy has saturated and it does "
+                        "not sit on the ties a few dozen validation predictions "
+                        "produce. Identical to the centralised setting.")
     p.add_argument("--lr-min", type=float, default=1e-4)
     p.add_argument("--resample", type=float, default=128.0,
                    help="Target sampling rate (Hz); 0 keeps native. Never upsamples.")
@@ -447,21 +492,26 @@ def _build_arg_parser():
                         "it. setup_dp then skips calibration and reports the realized "
                         "eps at this sigma.")
     p.add_argument("--eegnet-norm-type", type=str, default="batch",
-                   choices=["batch", "group"],
+                   choices=["batch", "group", "none"],
                    help="EEGNet normalisation. 'batch': the published architecture -- "
-                        "BatchNorm, kept local by FedBN, and under DP its statistics are "
-                        "frozen on the public split (batch statistics would make every "
-                        "per-sample gradient depend on the whole batch and break "
-                        "Delta=2C/B). 'group': ABLATION -- GroupNorm normalises within "
-                        "each sample, so the sensitivity holds with nothing frozen and "
-                        "NO public split is needed. Ignored for spdnet.")
+                        "BatchNorm, and under DP its statistics are frozen on the "
+                        "public split (batch statistics would make every per-sample "
+                        "gradient depend on the whole batch and break Delta=2C/B). "
+                        "'group': ABLATION -- GroupNorm normalises within each sample, "
+                        "so the sensitivity holds with nothing frozen and NO public "
+                        "split is needed. 'none': ABLATION -- no normalisation layer at "
+                        "all, which removes the federation question for normalisation "
+                        "entirely; re-tune the learning rate and the batch size for it "
+                        "rather than inheriting them. Ignored for spdnet.")
     p.add_argument("--eegnet-norm-scope", type=str, default="local",
                    choices=["local", "federated"],
-                   help="Federation scope of the GroupNorm affine. 'local': never "
-                        "aggregated, frozen at init under DP -- matches the BatchNorm "
-                        "arm, so the comparison isolates the statistics. 'federated': "
-                        "aggregated and inside the DP scope, so it trains under DP. "
-                        "Ignored for --eegnet-norm-type batch.")
+                   help="Federation scope of the normalisation parameters. 'local': "
+                        "never aggregated, frozen at init under DP. With norm-type "
+                        "batch this is FedBN. 'federated': aggregated like any other "
+                        "parameter and inside the DP scope. With norm-type batch this "
+                        "is the SHARED-BATCHNORM arm -- affine AND running statistics "
+                        "averaged, i.e. plain FedAvg, which is what FedBN is defined "
+                        "against. Ignored for --eegnet-norm-type none.")
     p.add_argument("--eegnet-norm-groups", type=int, default=4,
                    help="GroupNorm group count, clamped down to a divisor of each "
                         "channel width. 1 = LayerNorm over channels.")
@@ -598,7 +648,9 @@ def main():
         lr_plateau_patience=args.lr_plateau_patience,
         lr_plateau_factor=args.lr_plateau_factor,
         early_stop_patience=args.early_stop_patience,
+        selection_metric=args.selection_metric,
         fl_local_only=args.local_only,
+        fl_local_trunk=args.local_trunk,
         resample=args.resample,
         seed=args.seed, data_split_seed=args.seed,
         device=args.device, save_root=args.save_root,

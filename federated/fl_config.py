@@ -69,14 +69,34 @@ class FLConfig(ExperimentConfig):
     # must use the same value for the per-round client count to match.
     fl_client_fraction: float = 1.0
 
-    # Personalized head (pFL): keep the classifier strictly local, aggregate only the
-    # BiMap / conv weights.  Default False = full-FC, the regime the DP analysis and
+    # Personalized head (pFL, FedPer): keep the classifier strictly local, aggregate only
+    # the BiMap / conv weights.  Default False = full-FC, the regime the DP analysis and
     # the reported results are built on.
     fl_local_fc: bool = False
 
-    # BatchNorm is NEVER aggregated under any rule -- it stays local to each client
-    # (FedBN).  There is no knob: aggregating heterogeneous BN running statistics
-    # caused class collapse.
+    # Personalized TRUNK: the mirror image.  Everything except the classifier stays on the
+    # client, and only the head is aggregated.  This is the fourth cell of the trunk x
+    # head factorial the paper is built on:
+    #
+    #                     shared head          personal head
+    #   shared trunk      fl defaults          fl_local_fc      (FedPer)
+    #   personal trunk    fl_local_trunk       fl_local_only    (purely local)
+    #
+    # Without it the paper can say what a personal HEAD buys on a shared representation,
+    # and what nothing shared at all gives, but not what a shared DECISION RULE buys on a
+    # personal representation -- which is the direction that isolates the trunk's
+    # contribution, and the question the title asks.
+    fl_local_trunk: bool = False
+
+    # NORMALISATION SCOPE IS NOT A KNOB HERE.  It is decided by the MODULE NAMES the
+    # model builds, from eegnet_norm_type and eegnet_norm_scope (utils/config.py):
+    #   batchnorm_*       local to each client, never aggregated    (FedBN, the default)
+    #   batchnorm_fed_*   affine AND running statistics aggregated  (plain FedAvg)
+    #   groupnorm_local_* / groupnorm_fed_*   the same two scopes for GroupNorm
+    #   identity_*        no normalisation at all, nothing to federate
+    # federated/aggregation.py reads the scope off the state-dict keys and
+    # federated/param_groups.py off the module tree, and they must agree.  Adding a
+    # separate boolean here would give the two a way to disagree with the model.
 
     # ---- round-wise learning-rate decay --------------------------------------
     # train_local() rebuilds Adam every round, so round-wise decay is exact (no stale
@@ -86,8 +106,10 @@ class FLConfig(ExperimentConfig):
     #   'cosine' lr(t) = lr_min + (lr - lr_min) * 0.5 * (1 + cos(pi * t)),
     #            t = (round - 1) / (T - 1);  lr(1) = learning_rate, lr(T) = lr_min
     #   'step'   lr -> 0.3 * lr at round 0.7*T
+    #   'plateau' lr *= lr_plateau_factor after lr_plateau_patience rounds without a
+    #            strict improvement of selection_metric, floored at lr_min -- the
+    #            federated counterpart of the centralised ReduceLROnPlateau
     lr_schedule: str = 'none'
-    lr_min: float = 1e-4                 # floor for 'cosine' (ignored by 'none')
 
     # ==================== Differential privacy ====================
     # Record-level DP over the FEDERATED parameters, substitution adjacency.  Each
@@ -232,11 +254,16 @@ class FLConfig(ExperimentConfig):
     # about the deployment case where a new user provides a few dozen trials.
     fl_max_train_per_client: int = 0
 
-    # Plateau schedule and early stopping, mirroring the centralised protocol so that the
+    # Plateau schedule and early stopping mirror the centralised protocol so that the
     # federated and centralised runs differ in the federation and nothing else.
-    lr_plateau_patience: int = 20
-    lr_plateau_factor: float = 0.5
-    early_stop_patience: int = 0
+    # lr_plateau_patience, lr_plateau_factor, lr_min and selection_metric are defined
+    # ONCE, in utils/config.py, and inherited here: they mean the same thing on both
+    # sides, and one definition cannot drift from the other.
+    #
+    # Rounds without a STRICT improvement of selection_metric (the pooled
+    # `global_val_loss` by default) before the run stops.  0 runs the full budget.  Set
+    # to the same value as the centralised early_stopping_patience.
+    early_stop_patience: int = 150
 
     # Purely local training: no broadcast, no aggregation, each client keeps and is
     # evaluated on its own model.  Not a federated arm -- the upper bound the personalised
@@ -302,6 +329,23 @@ class FLConfig(ExperimentConfig):
             warnings.warn(
                 f"lr_min ({self.lr_min}) >= learning_rate ({self.learning_rate}): "
                 "the cosine schedule will stay flat.", stacklevel=2)
+
+        # -- trunk / head scope ------------------------------------------------
+        # Each of these would silently degrade the arm into a different one, and the run
+        # would look perfectly normal, so they are errors rather than warnings.
+        if self.fl_local_trunk and self.fl_local_fc:
+            raise ValueError(
+                "fl_local_trunk with fl_local_fc keeps EVERY parameter local and leaves "
+                "nothing to aggregate. That arm is fl_local_only; use it instead.")
+        if self.fl_local_trunk and self.fl_local_only:
+            raise ValueError(
+                "fl_local_only already broadcasts and aggregates nothing, so "
+                "fl_local_trunk has no effect. Pick one.")
+        if self.fl_local_trunk and self.fl_freeze_trunk:
+            raise ValueError(
+                "fl_freeze_trunk with fl_local_trunk pins a representation that is never "
+                "shared: every client would keep its own random trunk for the whole run. "
+                "That is not an arm the paper reports.")
 
         # -- aggregation vs model ----------------------------------------------
         if self.model_type.lower() == 'eegnet' and self.fl_aggregation != 'fedavg':

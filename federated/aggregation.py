@@ -21,10 +21,19 @@ and the three Riemannian rules coincide with it.
 Non-Stiefel parameters (classifier, conv, ...) are averaged in Euclidean space under
 every rule.
 
-BATCHNORM IS NEVER AGGREGATED.  It is kept strictly local to each client (FedBN):
-clients protect their own BN state on receive and on evaluate (federated/client.py),
-and the server omits BN keys from the aggregated dict entirely, so its own BN state --
-which is frozen at initialisation and never valid -- is never broadcast.
+BATCHNORM IS LOCAL BY DEFAULT, AND FEDERATED ONLY WHEN ITS NAME SAYS SO.
+Under the default naming (`batchnorm_*`) it is kept strictly local to each client
+(FedBN): clients protect their own BN state on receive and on evaluate
+(federated/client.py), and the server omits BN keys from the aggregated dict entirely,
+so its own BN state -- which is frozen at initialisation and never valid -- is never
+broadcast.
+
+A layer whose name carries FED_NORM_TOKEN (`batchnorm_fed_*`, built by models/eegnet.py
+at norm_type='batch', norm_scope='federated') is the opposite arm: its affine AND its
+running statistics are averaged like any other tensor, which is plain FedAvg and is what
+FedBN is defined against.  The scope has to live in the NAME because this module sees
+state dicts and never a module tree; federated/param_groups.py applies the same token to
+the module tree, and the two must agree.
 
 CONVENTION (matching yetanotherspdnet and geometry/stiefel.py): a BiMap weight is a
 TALL matrix W of shape (n_in, n_out) with n_in >= n_out and W^T W = I; the layer
@@ -42,6 +51,7 @@ from typing import Dict, List, Optional
 import torch
 import torch.nn as nn
 
+from federated.param_groups import FED_NORM_TOKEN, LOCAL_NORM_TOKEN
 from geometry.stiefel import (
     inverse_polar_retraction, lifting, polar_projection, retraction,
 )
@@ -67,11 +77,16 @@ def identify_stiefel_keys(state_dict: Dict[str, torch.Tensor]) -> set:
 
 
 def identify_batchnorm_keys(state_dict: Dict[str, torch.Tensor]) -> set:
-    """BatchNorm parameters and buffers, to be EXCLUDED from aggregation (FedBN).
+    """Normalisation keys to be EXCLUDED from aggregation (FedBN).
 
-    Three tests, because only the state dict is available here (federated/param_groups.py
+    Four tests, because only the state dict is available here (federated/param_groups.py
     does the same job by module type AND name, and is authoritative):
 
+      * the key's module name carries FED_NORM_TOKEN, which means the layer is
+        explicitly FEDERATED and its keys are aggregated like any other tensor.  This is
+        tested FIRST and returns nothing: `batchnorm_fed_*` also matches the 'batchnorm'
+        substring below, so the order is what separates the shared-BatchNorm arm from
+        FedBN, or
       * the key's module name looks like a normalisation layer ('batchnorm',
         'batch_norm', '.bn'), or
       * the key's module name carries the explicit local-norm token 'norm_local' --
@@ -92,8 +107,10 @@ def identify_batchnorm_keys(state_dict: Dict[str, torch.Tensor]) -> set:
     suffixes = ("running_mean", "running_var", "num_batches_tracked", "weight", "bias")
     for key in state_dict:
         lowered = key.lower()
+        if FED_NORM_TOKEN in lowered:
+            continue
         if ("batchnorm" in lowered or "batch_norm" in lowered or ".bn" in lowered
-                or "norm_local" in lowered):
+                or LOCAL_NORM_TOKEN in lowered):
             bn_keys.add(key)
         elif any(key.endswith(f".{s}") for s in suffixes):
             base = key.rsplit(".", 1)[0]
@@ -132,6 +149,14 @@ def _normalize_weights(weights: Optional[List[float]], n: int) -> List[float]:
 
 
 def _weighted_average(tensors: List[torch.Tensor], weights: List[float]) -> torch.Tensor:
+    # Integer buffers are counters, not parameters.  `num_batches_tracked` enters the
+    # aggregated dict as soon as its BatchNorm is federated, and a weighted mean of it
+    # would come back as a float and be truncated on load.  Keep the first client's
+    # value: the key stays present, so the server can still load the dict strictly, and
+    # the dtype is preserved.  It only feeds the forward when momentum is None, which is
+    # not the case for any layer built here.
+    if not tensors[0].is_floating_point():
+        return tensors[0].clone()
     result = tensors[0].clone() * weights[0]
     for t, w in zip(tensors[1:], weights[1:]):
         result = result + t.clone() * w
@@ -151,7 +176,7 @@ def fedavg_aggregate(
     client_state_dicts: List[Dict[str, torch.Tensor]],
     weights: Optional[List[float]] = None,
 ) -> Dict[str, torch.Tensor]:
-    """Weighted Euclidean average of every non-BatchNorm parameter.
+    """Weighted Euclidean average of every parameter outside the local-norm set.
 
     Stiefel (BiMap) weights are averaged like any other tensor and are NOT re-projected,
     so for SPDNet the result is the extrinsic mean and generally lies off the manifold --

@@ -21,17 +21,27 @@ Aggregation rules (federated/aggregation.py):
 The last three are Stiefel-only; EEGNet falls back to fedavg (on a flat manifold
 they all coincide with it).
 
-BatchNorm is never aggregated: it stays local to each client (FedBN), so the
-server's own BN state is never broadcast.
+BatchNorm is local to each client by default (FedBN), so the server's own BN state is
+never broadcast.  The one exception is a normalisation layer whose name carries the
+federated token (`batchnorm_fed_*`, models/eegnet.py at norm_type='batch',
+norm_scope='federated'): that is the shared-BatchNorm arm, where affine and running
+statistics are aggregated like any other tensor.  federated/aggregation.py and
+federated/param_groups.py decide this from the name; there is nothing to set here.
 
 METRICS.  The reported test accuracy is `global_test_acc`, POOLED over the union of
 all clients' test predictions (correct / total).  It matches the centralized
 estimator and matches `global_test_f1`, which is computed on the same pooled
-predictions.  Round selection uses `global_val_acc`, the pooled analogue on the val
-split, so the selection estimator and the reported estimator agree.  The
-client-uniform means (`avg_test_acc`, ...) are kept as secondary pFL-style
-statistics: they weight every client equally regardless of test-set size and are NOT
-comparable to centralized accuracy when the client test sets differ in size.
+predictions.  The client-uniform means (`avg_test_acc`, ...) are kept as secondary
+pFL-style statistics: they weight every client equally regardless of test-set size and
+are NOT comparable to centralized accuracy when the client test sets differ in size.
+
+THE PROTOCOL.  One metric, config.selection_metric, drives the plateau schedule, the
+stopping rule and which round is reported.  It defaults to 'val_loss', evaluated as the
+pooled `global_val_loss`, the exact analogue of the centralised rule in
+training/train_loop.py: same metric, same patience, same strict-improvement test.  The
+round with the best pooled validation loss is the round whose parameters are kept, and
+its test metrics are the reported ones.  Selection and reporting therefore use the same
+pooled estimator on two disjoint splits.
 """
 
 from __future__ import annotations
@@ -76,7 +86,8 @@ def compute_round_lr(base_lr: float, round_num: int, total_rounds: int,
                      schedule: str = 'none', lr_min: float = 1e-4,
                      val_history: Optional[List[float]] = None,
                      plateau_patience: int = 20,
-                     plateau_factor: float = 0.5) -> float:
+                     plateau_factor: float = 0.5,
+                     mode: str = 'max') -> float:
     """Learning rate for round `round_num` (1-indexed).
 
     train_local() rebuilds the optimiser on every call, so round-wise decay is exact:
@@ -86,21 +97,29 @@ def compute_round_lr(base_lr: float, round_num: int, total_rounds: int,
         'cosine'   lr = lr_min + (base_lr - lr_min) * 0.5 * (1 + cos(pi * t)),
                    t = (round_num - 1) / (total_rounds - 1) in [0, 1]
         'step'     base_lr until round 0.7*T, then 0.3 * base_lr
-        'plateau'  halve after `plateau_patience` rounds without a new best validation
-                   accuracy -- the federated counterpart of the centralised schedule,
-                   which is what makes the two protocols differ in the federation and
-                   nothing else.  Unlike the others this one is NOT a function of the
-                   round index alone, so `val_history` must be passed; without it the
-                   rate would silently stay constant and the run would not be the
-                   protocol it claims to be.
+        'plateau'  multiply by `plateau_factor` after `plateau_patience` rounds without
+                   a STRICT improvement of the selection metric -- the federated
+                   counterpart of the centralised ReduceLROnPlateau, which is what makes
+                   the two protocols differ in the federation and nothing else.  Unlike
+                   the others this one is NOT a function of the round index alone, so
+                   `val_history` must be passed; without it the rate would silently stay
+                   constant and the run would not be the protocol it claims to be.
+
+    `mode` says which direction counts as an improvement: 'min' for the validation loss
+    (the default protocol metric), 'max' for the validation accuracy.  Getting it wrong
+    does not raise -- it produces a schedule that decays on every round, which is why the
+    caller reads it off config.selection_metric rather than passing a literal.
     """
     if schedule == 'plateau':
         if val_history is None:
             raise ValueError("lr_schedule='plateau' needs val_history; passing None "
                              "would silently degrade it to a constant rate.")
-        lr, best, stale = base_lr, -float('inf'), 0
+        minimize = str(mode).lower() == 'min'
+        lr = base_lr
+        best = float('inf') if minimize else -float('inf')
+        stale = 0
         for v in val_history:
-            if v > best:
+            if (v < best) if minimize else (v > best):
                 best, stale = v, 0
             else:
                 stale += 1
@@ -154,9 +173,36 @@ class FLServer:
         # local training also consumes).
         self._participation_rng = np.random.default_rng(int(getattr(config, 'seed', 42)) + 9_973)
 
+        # ---- the round the protocol reports ----------------------------------
+        # The parameters that reach the best value of the selection metric.  Kept here
+        # rather than recovered afterwards from a checkpoint file, so that the state
+        # actually broadcast at that round is the state saved, byte for byte.
+        self.best_round: Optional[int] = None
+        self.best_score: Optional[float] = None
+        self.best_state_dict: Optional[Dict[str, torch.Tensor]] = None
+
+        sel_key, sel_min = self.selection_rule()
+
         print(f"[Server] Model: {'SPDNet' if self.is_spdnet else 'EEGNet'}")
         print(f"[Server] Aggregation: {self.aggregation_strategy}")
-        print(f"[Server] BatchNorm: local to each client (FedBN, never aggregated)")
+        _fed_norm = sorted(k for k in self.global_state_dict if "norm_fed" in k.lower())
+        if _fed_norm:
+            print(f"[Server] Normalisation: FEDERATED -- {len(_fed_norm)} keys "
+                  "aggregated like any other tensor (affine AND running statistics). "
+                  "This is NOT FedBN.")
+        else:
+            print("[Server] Normalisation: local to each client (FedBN, never "
+                  "aggregated)")
+        print(f"[Server] Selection: {sel_key} ({'minimised' if sel_min else 'maximised'})"
+              f" -- drives the plateau schedule, the stopping rule and the reported "
+              f"round")
+        if bool(getattr(config, 'fl_local_trunk', False)):
+            print("[Server] Scope: PERSONAL TRUNK, SHARED HEAD -- only the classifier is "
+                  "uploaded and aggregated; every client keeps its own representation")
+        elif bool(getattr(config, 'fl_local_fc', False)):
+            print("[Server] Scope: SHARED TRUNK, PERSONAL HEAD (FedPer)")
+        elif bool(getattr(config, 'fl_local_only', False)):
+            print("[Server] Scope: PURELY LOCAL -- no broadcast, no aggregation")
         if self.is_spdnet:
             keys = sorted(identify_stiefel_keys(self.global_state_dict))
             print(f"[Server] Stiefel parameters ({len(keys)}): {', '.join(keys)}")
@@ -240,6 +286,16 @@ class FLServer:
         additionally need the base point W_t, which they read off the global model.
         """
         strategy = self.aggregation_strategy
+
+        if bool(getattr(self.config, 'fl_local_trunk', False)):
+            # Only the classifier is uploaded, so the client dicts hold no Stiefel key at
+            # all and the Riemannian rules have nothing to act on.  Falling through to
+            # them would average BiMap weights read off the client MODELS -- weights no
+            # client will ever receive, since the trunk is in every client's skip set --
+            # and write them into a global model that is then broadcast and ignored.
+            # The head is Euclidean, so fedavg is not an approximation here, it is the
+            # rule.
+            return fedavg_aggregate(client_state_dicts, client_weights)
 
         if strategy != 'fedavg' and not self.is_spdnet:
             print(f"[Warning] {strategy} is Stiefel-only (SPDNet); falling back to "
@@ -327,6 +383,18 @@ class FLServer:
     # ------------------------------------------------------------------ #
     #  One round
     # ------------------------------------------------------------------ #
+    def selection_rule(self):
+        """(round_history key, minimize) for the protocol's selection metric.
+
+        One place, so the schedule, the stopping rule and the reported round cannot end
+        up disagreeing about what progress means.  Mirrors config.selection_metric, the
+        same field training/train_loop.py reads.
+        """
+        m = str(getattr(self.config, 'selection_metric', 'val_loss')).lower()
+        if m in ('val_loss', 'global_val_loss', 'loss'):
+            return 'global_val_loss', True
+        return 'global_val_acc', False
+
     def _select_participants(self, clients: List[FLClient],
                              round_num: int, verbose: bool) -> List[FLClient]:
         """Sample the participating clients.
@@ -364,15 +432,17 @@ class FLServer:
         if not local_only:
             self.broadcast_global_model(participants)
 
+        sel_key, sel_min = self.selection_rule()
         current_lr = compute_round_lr(
             base_lr=self.config.learning_rate,
             round_num=round_num,
             total_rounds=self.config.fl_rounds,
             schedule=getattr(self.config, 'lr_schedule', 'none'),
             lr_min=getattr(self.config, 'lr_min', 1e-4),
-            val_history=list(self.round_history.get('global_val_acc', [])),
+            val_history=list(self.round_history.get(sel_key, [])),
             plateau_patience=int(getattr(self.config, 'lr_plateau_patience', 20)),
             plateau_factor=float(getattr(self.config, 'lr_plateau_factor', 0.5)),
+            mode='min' if sel_min else 'max',
         )
 
         # ---- 1. local training -------------------------------------------------
@@ -398,6 +468,7 @@ class FLServer:
                     val_history=st['hist'],
                     plateau_patience=int(getattr(self.config, 'lr_plateau_patience', 20)),
                     plateau_factor=float(getattr(self.config, 'lr_plateau_factor', 0.5)),
+                    mode='min' if sel_min else 'max',
                 )
             per_client_lr.append(client_lr)
             state_dict, metrics = client.train_local(
@@ -523,18 +594,23 @@ class FLServer:
 
         if local_only:
             stop_patience = int(getattr(self.config, 'early_stop_patience', 0) or 0)
-            for client, v in zip(clients, val_accs):
+            # Each client owns its own schedule and its own stopping rule, on the SAME
+            # metric as the pooled one: its own validation loss, not the pooled loss,
+            # because in this arm there is no shared model for a pooled quantity to
+            # describe.
+            per_client_sel = val_losses if sel_min else val_accs
+            for client, v in zip(clients, per_client_sel):
                 st = self._local_state(client)
                 st['hist'].append(float(v))
                 self._client_hist[client.client_id] = st['hist']
                 if stop_patience > 0 and not self._client_stopped[client.client_id]:
                     # Rounds since the last STRICT improvement, matching the plateau
                     # schedule.  Counting from the last round that merely EQUALLED the
-                    # best would never fire on a flat plateau at the maximum, which is
-                    # exactly the case the rule exists for.
-                    best, stale = -float('inf'), 0
+                    # best would never fire on a flat plateau, which is exactly the case
+                    # the rule exists for.
+                    best, stale = (float('inf') if sel_min else -float('inf')), 0
                     for x in st['hist']:
-                        if x > best:
+                        if (x < best) if sel_min else (x > best):
                             best, stale = x, 0
                         else:
                             stale += 1
@@ -547,6 +623,25 @@ class FLServer:
                 int(sum(1 for s in self._client_stopped.values() if not s)))
             self.round_history['per_client_lr'].append(
                 [float(x) for x in per_client_lr])
+
+        # ---- 4. keep the round the protocol reports ---------------------------
+        # Ties go to the EARLIEST round (strict improvement only), the same rule the
+        # plateau schedule and the stopping counter apply.
+        score = metrics.get(sel_key)
+        if score is not None and score == score:          # score == score rejects NaN
+            score = float(score)
+            better = (self.best_score is None
+                      or ((score < self.best_score) if sel_min
+                          else (score > self.best_score)))
+            if better:
+                self.best_score = score
+                self.best_round = round_num
+                # In local-only mode there is no global model: each client keeps its
+                # own weights across rounds and nothing is broadcast, so there is
+                # nothing meaningful to snapshot.  The reported metrics still come from
+                # the best round, read off the history.
+                self.best_state_dict = (None if local_only
+                                        else copy.deepcopy(self.global_state_dict))
 
         if verbose:
             print(f"\n[Round {round_num}] lr={current_lr:.2e}")
@@ -565,7 +660,10 @@ class FLServer:
     #  Reporting
     # ------------------------------------------------------------------ #
     def get_final_metrics(self) -> Dict[str, float]:
-        """Metrics of the LAST round -- the reported numbers.
+        """Metrics of the LAST round.
+
+        Kept for reference and for convergence checking.  It is NOT what the protocol
+        reports: see get_selected_round.
 
         Skips empty history keys: the geometry diagnostics are only populated for
         SPDNet, so they stay empty for EEGNet and values[-1] would raise.
@@ -574,29 +672,70 @@ class FLServer:
             return {}
         return {k: v[-1] for k, v in self.round_history.items() if v}
 
-    def get_selected_round(self, select_metric: str = 'global_val_acc',
-                           report_metrics=('global_test_acc', 'global_test_f1')):
-        """Round chosen by a VALIDATION metric, with that round's test metrics.
+    def get_metrics_at_round(self, round_num) -> Dict[str, Any]:
+        """Every history entry at one round, by round NUMBER rather than position.
 
-        Reference only -- the reported numbers come from get_final_metrics().  The
-        selection metric is the POOLED val accuracy, so the estimator that selects and
-        the estimator that reports are the same one.
+        Position and round number coincide today, but a resumed or filtered history
+        would break that, and a silently misaligned row is indistinguishable from a
+        correct one in the results file.
         """
-        from training.selection import select_best
-        try:
-            pos, _ = select_best(self.round_history, select_metric)
-        except KeyError:
-            pos, _ = select_best(self.round_history, report_metrics[0])
+        rounds = list(self.round_history.get('round') or [])
+        if round_num not in rounds:
+            return {}
+        pos = rounds.index(round_num)
+        return {k: v[pos] for k, v in self.round_history.items()
+                if v and len(v) > pos}
+
+    def get_selected_round(self, select_metric: Optional[str] = None,
+                           report_metrics=('global_test_acc', 'global_test_f1')):
+        """THE REPORTED ROUND: the one that reaches the best selection metric.
+
+        The protocol keeps the parameters that reach the best pooled validation loss,
+        so the numbers that go in the paper are the ones this round produced, not the
+        last round's.  Selection and reporting use the same pooled estimator, on two
+        disjoint splits.
+
+        Ties go to the EARLIEST round: a later round that only equals the best has not
+        improved on it, which is the rule the plateau schedule and the stopping
+        criterion apply too.
+
+        `select_metric` overrides config.selection_metric, for producing an alternative
+        table from a finished run without re-running it.  A key containing 'loss' is
+        minimised, anything else maximised.
+        """
+        key, minimize = self.selection_rule()
+        if select_metric is not None:
+            key, minimize = select_metric, ('loss' in select_metric.lower())
+        series = list(self.round_history.get(key) or [])
+        if not series:
+            key, minimize = 'global_val_acc', False
+            series = list(self.round_history.get(key) or [])
+        if not series:
+            return None, {}
+        pos = (min(range(len(series)), key=lambda i: series[i]) if minimize
+               else max(range(len(series)), key=lambda i: series[i]))
         return (self.round_history['round'][pos],
-                {m: self.round_history[m][pos] for m in report_metrics})
+                {m: self.round_history[m][pos] for m in report_metrics
+                 if self.round_history.get(m)})
 
     def save_global_model(self, path: str):
+        """Save the LAST state and, separately, the SELECTED one.
+
+        Both, because they answer different questions: the selected state is the model
+        the protocol delivers, and the last state is what a convergence check needs.
+        Saving only one of them makes the other unrecoverable.
+        """
         torch.save({
-            'model_state_dict': self.global_state_dict,
+            'model_state_dict': self.global_state_dict,       # last round
+            'best_state_dict': self.best_state_dict,          # selected round
+            'best_round': self.best_round,
+            'best_score': self.best_score,
+            'selection_metric': self.selection_rule()[0],
             'round_history': self.round_history,
             'config_hash': getattr(self.config, 'config_hash', None),
         }, path)
-        print(f"[Server] Global model saved to: {path}")
+        print(f"[Server] Global model saved to: {path} "
+              f"(selected round {self.best_round})")
 
     def load_global_model(self, path: str):
         ckpt = torch.load(path, map_location=self.device)
@@ -678,6 +817,7 @@ def create_fl_clients_by_subject(dataset_name: str, all_subjects: List[int],
 
     meta = meta_all.reset_index(drop=True)
     use_local_fc = bool(getattr(config, 'fl_local_fc', False))
+    use_local_trunk = bool(getattr(config, 'fl_local_trunk', False))
 
     clients: List[FLClient] = []
     for client_id, subs in enumerate(client_subjects):
@@ -693,8 +833,11 @@ def create_fl_clients_by_subject(dataset_name: str, all_subjects: List[int],
         client = _client_class(config)(
             client_id=client_id, subjects=subs, dataset_name=dataset_name,
             config=config, device=device,
-            use_fedbn=True,                    # BatchNorm is always local (FedBN)
+            # use_fedbn asks param_groups for the normalisation scope; whether a layer is
+            # actually local is decided there, from its module name.
+            use_fedbn=True,
             use_local_fc=use_local_fc,
+            use_local_trunk=use_local_trunk,
         )
         client.prepare_data_from_splits(
             X_all[tr], y_all[tr], X_all[va], y_all[va], X_all[te], y_all[te],
@@ -720,11 +863,13 @@ def create_fl_clients_synthetic(client_splits, config, device,
     differs (precomputed SPD via build_dataset(kind='spd')).
     """
     use_local_fc = bool(getattr(config, 'fl_local_fc', False))
+    use_local_trunk = bool(getattr(config, 'fl_local_trunk', False))
     clients: List[FLClient] = []
     for cid, split in enumerate(client_splits):
         client = _client_class(config)(
             client_id=cid, subjects=[f'synthetic_{cid}'], dataset_name=dataset_name,
-            config=config, device=device, use_fedbn=True, use_local_fc=use_local_fc)
+            config=config, device=device, use_fedbn=True,
+            use_local_fc=use_local_fc, use_local_trunk=use_local_trunk)
         client.prepare_data_from_splits(
             split['X_train'], split['y_train'],
             split['X_val'], split['y_val'],

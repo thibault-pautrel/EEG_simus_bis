@@ -87,22 +87,28 @@ class ExperimentConfig:
     eegnet_dropout: float = 0.5         # paper: 0.5
     eegnet_dropout_type: str = 'Dropout'       # 'Dropout' | 'SpatialDropout2D'
 
-    # Normalisation.  'batch' is the published EEGNet: BatchNorm, always client-local
-    #     (FedBN).  Under DP its running statistics must be frozen on a split treated as
-    #     PUBLIC -- batch statistics would make every per-sample gradient depend on the
-    #     whole batch and break Delta = 2C/B.
+    # Normalisation: WHAT the layer computes (eegnet_norm_type) and WHETHER its
+    # parameters are federated (eegnet_norm_scope).  See models/eegnet.py.
+    # 'batch' is the published EEGNet.  Under DP its running statistics must be frozen on
+    #     a split treated as PUBLIC -- batch statistics would make every per-sample
+    #     gradient depend on the whole batch and break Delta = 2C/B.
     # 'group' is an ABLATION: GroupNorm normalises WITHIN each sample, so the forward is
     #     a per-record map, the sensitivity holds with nothing frozen, and no public
     #     split is needed at all.  This is the standard DP substitution for BatchNorm
     #     (Opacus' ModuleValidator does the same).
-    # eegnet_norm_scope selects the federation scope of the GroupNorm affine:
-    #     'local'     never aggregated, frozen at init under DP -- MATCHES the BatchNorm
-    #                 arm's affine treatment, so the comparison isolates the statistics.
-    #     'federated' aggregated and inside the DP scope, so it trains from privatised
-    #                 gradients.  (The bnaffine ablation found a trainable affine is hurt
-    #                 by noise, so expect this to be the weaker of the two.)
-    # Ignored for spdnet.  Forced to 'local' when eegnet_norm_type='batch'.
-    eegnet_norm_type: str = 'batch'            # 'batch' | 'group'
+    # 'none' is an ABLATION with NO normalisation layer at all (nn.Identity).  It removes
+    #     the federation question for normalisation entirely, which is what makes it the
+    #     control for the two scopes below.  The learning rate and the batch size must be
+    #     re-tuned for it rather than inherited.
+    # eegnet_norm_scope selects the federation scope of the normalisation parameters:
+    #     'local'     never aggregated, frozen at init under DP.  With 'batch' this is
+    #                 FedBN.
+    #     'federated' aggregated like any other parameter, and inside the DP scope.  With
+    #                 'batch' this is the SHARED-BATCHNORM arm: affine and running
+    #                 statistics both averaged, i.e. plain FedAvg, which is what FedBN is
+    #                 defined against.  Refused under DP by the DP layer, not here.
+    # Ignored for spdnet.  Forced to 'local' when eegnet_norm_type='none'.
+    eegnet_norm_type: str = 'batch'            # 'batch' | 'group' | 'none'
     eegnet_norm_scope: str = 'local'           # 'local' | 'federated'
     eegnet_norm_groups: int = 4                # clamped to a divisor of each width
 
@@ -118,7 +124,35 @@ class ExperimentConfig:
     epochs: int = 300                   # centralized only; the FL runs use fl_rounds
     learning_rate: float = 1e-3
     weight_decay: float = 0.0
-    early_stopping_patience: int = 75   # centralized only
+
+    # ---- ONE PROTOCOL, CENTRALISED AND FEDERATED -----------------------------
+    # The metric below drives THREE things at once, on both sides: the plateau schedule,
+    # the stopping rule, and which parameters are kept for the final test evaluation.
+    # Tying them together is the point -- when the schedule reacts to one quantity and
+    # the selection to another, "the model we report" stops having a single definition.
+    #
+    #   'val_loss'  (DEFAULT)  the validation cross-entropy.  Continuous, so it keeps
+    #               moving after the accuracy has saturated, and it does not sit on the
+    #               ties that a few dozen validation predictions produce.  Those ties are
+    #               what make an accuracy-driven plateau rule fire on noise.
+    #   'val_acc'   the previous behaviour, kept so old runs can be reproduced.
+    #
+    # Centralised: training/train_loop.py.  Federated: the pooled analogue
+    # (global_val_loss) in federated/server.py.  Both pool over the same population as
+    # the reported test metric, so the estimator that selects and the estimator that
+    # reports are the same one on two disjoint splits.
+    selection_metric: str = 'val_loss'  # 'val_loss' | 'val_acc'
+
+    # Patience is counted in epochs (centralised) or rounds (federated), and the two are
+    # set to the same value on purpose.  0 disables stopping and runs the full budget.
+    early_stopping_patience: int = 150  # centralized only; FL uses early_stop_patience
+
+    # Plateau schedule, shared by both pipelines: the rate is multiplied by
+    # lr_plateau_factor after lr_plateau_patience epochs/rounds without a STRICT
+    # improvement of selection_metric, and never goes below lr_min.
+    lr_plateau_patience: int = 20
+    lr_plateau_factor: float = 0.5
+    lr_min: float = 1e-4
 
     # ==================== Loss ====================
     loss_type: str = 'cross_entropy'    # 'cross_entropy' | 'focal'
@@ -133,6 +167,10 @@ class ExperimentConfig:
 
     # ==================== Lifecycle ====================
     def __post_init__(self):
+        # Normalise before hashing, so two configs that describe the same model cannot
+        # end up with two different hashes: 'none' has no parameters, hence no scope.
+        if str(self.eegnet_norm_type).lower() == 'none':
+            self.eegnet_norm_scope = 'local'
         self.experiment_dir = os.path.join(self.save_root, self.experiment_name,
                                            self.run_name)
         self.config_hash = self.get_hash()
@@ -150,12 +188,25 @@ class ExperimentConfig:
                              "(must be 'eegnet' or 'spdnet')")
         if self.normalization_type not in ('per_trial', 'global'):
             raise ValueError(f"Unknown normalization_type: {self.normalization_type!r}")
-        if self.eegnet_norm_type not in ('batch', 'group'):
-            raise ValueError(f"Unknown eegnet_norm_type: {self.eegnet_norm_type!r}")
+        if self.eegnet_norm_type not in ('batch', 'group', 'none'):
+            raise ValueError(f"Unknown eegnet_norm_type: {self.eegnet_norm_type!r} "
+                             "(must be 'batch', 'group' or 'none')")
         if self.eegnet_norm_scope not in ('local', 'federated'):
             raise ValueError(f"Unknown eegnet_norm_scope: {self.eegnet_norm_scope!r}")
-        if self.eegnet_norm_type == 'batch' and self.eegnet_norm_scope != 'local':
-            raise ValueError("eegnet_norm_type='batch' is always local (FedBN)")
+        if self.selection_metric not in ('val_loss', 'val_acc'):
+            raise ValueError(f"Unknown selection_metric: {self.selection_metric!r} "
+                             "(must be 'val_loss' or 'val_acc')")
+        if self.early_stopping_patience < 0:
+            raise ValueError("early_stopping_patience must be non-negative, got "
+                             f"{self.early_stopping_patience}")
+        if self.lr_plateau_patience < 1:
+            raise ValueError("lr_plateau_patience must be at least 1, got "
+                             f"{self.lr_plateau_patience}")
+        if not 0 < self.lr_plateau_factor < 1:
+            raise ValueError("lr_plateau_factor must lie in (0, 1), got "
+                             f"{self.lr_plateau_factor}")
+        if self.lr_min <= 0:
+            raise ValueError(f"lr_min must be positive, got {self.lr_min}")
         if not 0.0 < self.val_size < 1.0 or not 0.0 < self.test_size < 1.0:
             raise ValueError("val_size and test_size must be in (0, 1)")
         if self.val_size + self.test_size >= 1.0:
@@ -205,6 +256,14 @@ class ExperimentConfig:
         # completed run keeps the hash it was saved with.  Remove once regenerated.
         if config_dict.get('eegnet_norm_type') == 'batch':
             for key in ('eegnet_norm_type', 'eegnet_norm_scope', 'eegnet_norm_groups'):
+                config_dict.pop(key, None)
+        # Same treatment for the protocol knobs added with the val-loss selection: a run
+        # that does not set them is, hash-wise, the run it was before they existed.
+        for key, default in (('selection_metric', 'val_loss'),
+                             ('lr_plateau_patience', 20),
+                             ('lr_plateau_factor', 0.5),
+                             ('lr_min', 1e-4)):
+            if config_dict.get(key) == default:
                 config_dict.pop(key, None)
         return hashlib.md5(
             json.dumps(config_dict, sort_keys=True).encode()).hexdigest()[:8]
@@ -284,10 +343,16 @@ class ExperimentConfig:
         if self.model_type.lower() == 'eegnet':
             print(f"  F1={self.eegnet_F1}  D={self.eegnet_D}  F2={self.eegnet_F2}")
             print(f"  Dropout: {self.eegnet_dropout} ({self.eegnet_dropout_type})")
-            print(f"  Norm: {self.eegnet_norm_type}"
-                  + (f" (groups<={self.eegnet_norm_groups}, "
-                     f"scope={self.eegnet_norm_scope})"
-                     if self.eegnet_norm_type == 'group' else " (BatchNorm, FedBN local)"))
+            if self.eegnet_norm_type == 'group':
+                print(f"  Norm: group (groups<={self.eegnet_norm_groups}, "
+                      f"scope={self.eegnet_norm_scope})")
+            elif self.eegnet_norm_type == 'none':
+                print("  Norm: none (no normalisation layer)")
+            elif self.eegnet_norm_scope == 'local':
+                print("  Norm: batch (BatchNorm, FedBN local)")
+            else:
+                print("  Norm: batch, FEDERATED scope "
+                      "(affine and running statistics shared, NOT FedBN)")
         else:
             print(f"  hidden_dim: "
                   f"{self.spdnet_hidden_dim if self.spdnet_hidden_dim is not None else 'auto (n_channels // 2)'}")
@@ -303,6 +368,10 @@ class ExperimentConfig:
               + (f"  (label smoothing {self.label_smoothing})"
                  if self.loss_type == 'cross_entropy' and self.label_smoothing > 0 else "")
               + (f"  (gamma {self.focal_gamma})" if self.loss_type == 'focal' else ""))
+        print(f"  Selection: {self.selection_metric}   "
+              f"patience={self.early_stopping_patience}   "
+              f"plateau: x{self.lr_plateau_factor} after {self.lr_plateau_patience} "
+              f"(floor {self.lr_min})")
         print(f"  Seed: {self.seed}   deterministic: {self.deterministic}   "
               f"device: {self.device}")
         print("=" * 70 + "\n")

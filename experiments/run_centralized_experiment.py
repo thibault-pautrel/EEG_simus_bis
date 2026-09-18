@@ -264,26 +264,6 @@ def run_centralized_experiment(
             **config.get_model_params()
         )
     
-    # RANDOM-TRUNK CONTROL.  Everything but the classifier head is pinned at its
-    # initialisation, so the representation stays a fixed random projection and only the
-    # decision layer is fitted.  The federated and purely local campaigns both have this
-    # arm; adding it here completes the contrast in the protocol where the representation
-    # has the MOST data to learn from, which is the case most favourable to learning. If a
-    # random BiMap nearly matches a learned one even centrally, the finding no longer
-    # depends on federation at all.
-    if getattr(config, 'freeze_trunk', False):
-        from federated.param_groups import identify_classifier_param_names
-        head = identify_classifier_param_names(model)
-        if not head:
-            raise RuntimeError("--freeze-trunk: no classifier parameters identified; "
-                               "freezing everything would train nothing at all.")
-        for name, prm in model.named_parameters():
-            if name not in head:
-                prm.requires_grad_(False)
-        n_tr = sum(p.numel() for p in model.parameters() if p.requires_grad)
-        n_all = sum(p.numel() for p in model.parameters())
-        print(f"[freeze-trunk] head only: {n_tr:,} of {n_all:,} parameters trainable")
-
     print(f"\nModel: {model.__class__.__name__}")
     print(f"Parameters: {sum(p.numel() for p in model.parameters()):,}")
     
@@ -324,11 +304,19 @@ def run_centralized_experiment(
         is_spdnet=is_spdnet
     )
     
-    # Final evaluation on test set
+    # Final evaluation on test set.
+    #
+    # load_best reloads the checkpoint of the SELECTED epoch -- the best value of
+    # config.selection_metric, the validation loss by default.  This is the centralised
+    # half of the protocol; federated/server.py keeps the analogous round.  The test
+    # split is touched exactly once, here, after selection has finished.
     print(f"\n{'='*70}")
     print("Final Test Evaluation")
     print(f"{'='*70}\n")
-    
+
+    print(f"Reloading the checkpoint selected on "
+          f"{training_results.get('selection_metric', 'val_loss')} "
+          f"(epoch {training_results.get('best_epoch')})")
     checkpoint_manager.load_best(model, device=device)
     test_results = evaluator.evaluate_and_save(
         model=model,
@@ -351,12 +339,24 @@ def run_centralized_experiment(
             'type': config.model_type,
             'n_parameters': sum(p.numel() for p in model.parameters()),
         },
+        # The three 'best_val_*' figures are the metrics AT THE SELECTED EPOCH, i.e.
+        # they describe one model -- the one the test numbers below come from -- rather
+        # than three separate maxima taken at three different epochs.
         'training': {
+            'selection_metric': training_results.get('selection_metric', 'val_loss'),
             'best_val_acc': training_results['best_val_acc'],
             'best_val_loss': training_results['best_val_loss'],
+            'best_val_f1': training_results.get('best_val_f1'),
             'best_epoch': training_results.get('best_epoch'),
             'final_epoch': training_results['final_epoch'],
+            'epochs_budget': config.epochs,
+            'stopped_early': training_results.get('stopped_early'),
+            # True means the budget ran out before the stopping rule fired: the run has
+            # not plateaued and the horizon must be raised before it is reported.
+            'hit_budget': bool(training_results['final_epoch'] >= config.epochs
+                               and not training_results.get('stopped_early')),
             'val_acc_history': training_results['history']['val_acc'],
+            'val_loss_history': training_results['history']['val_loss'],
         },
         'test_metrics': {
             'accuracy': test_results['accuracy'],
@@ -415,11 +415,6 @@ def _build_arg_parser():
 
     # Model
     p.add_argument("--model", type=str, default="spdnet", choices=["spdnet", "eegnet"])
-    p.add_argument("--freeze-trunk", dest="freeze_trunk", action="store_true",
-                   help="Pin everything but the classifier head at its initialisation. "
-                        "Gives the centralized counterpart of the random-trunk federated "
-                        "and local arms, so the learned-vs-random contrast is measured in "
-                        "all three protocols.")
     p.add_argument("--hidden-dim", type=int, default=None,
                    help="SPDNet BiMap output dim (<= n_channels). Default: n_channels//2.")
     p.add_argument("--epsilon", type=float, default=1e-4, help="SPDNet ReEig floor.")
@@ -437,28 +432,49 @@ def _build_arg_parser():
     # Training
     p.add_argument("--batch-size", type=int, default=64)
     p.add_argument("--eegnet-norm-type", type=str, default="batch",
-                   choices=["batch", "group"],
+                   choices=["batch", "group", "none"],
                    help="EEGNet normalisation. 'batch': the published architecture -- "
-                        "BatchNorm, kept local by FedBN, and under DP its statistics are "
-                        "frozen on the public split (batch statistics would make every "
-                        "per-sample gradient depend on the whole batch and break "
-                        "Delta=2C/B). 'group': ABLATION -- GroupNorm normalises within "
-                        "each sample, so the sensitivity holds with nothing frozen and "
-                        "NO public split is needed. Ignored for spdnet.")
+                        "BatchNorm, and under DP its statistics are frozen on the "
+                        "public split (batch statistics would make every per-sample "
+                        "gradient depend on the whole batch and break Delta=2C/B). "
+                        "'group': ABLATION -- GroupNorm normalises within each sample, "
+                        "so the sensitivity holds with nothing frozen and NO public "
+                        "split is needed. 'none': ABLATION -- no normalisation layer at "
+                        "all. Centralised EEGNet without normalisation is markedly more "
+                        "sensitive to the rate and the batch size, so BOTH have to be "
+                        "re-tuned here before the federated runs inherit anything. "
+                        "Ignored for spdnet.")
     p.add_argument("--eegnet-norm-scope", type=str, default="local",
                    choices=["local", "federated"],
-                   help="Federation scope of the GroupNorm affine. 'local': never "
-                        "aggregated, frozen at init under DP -- matches the BatchNorm "
-                        "arm, so the comparison isolates the statistics. 'federated': "
-                        "aggregated and inside the DP scope, so it trains under DP. "
-                        "Ignored for --eegnet-norm-type batch.")
+                   help="Federation scope of the normalisation parameters; it has no "
+                        "effect on a centralised run and is accepted only so that a "
+                        "centralised reference and its federated counterpart can be "
+                        "launched with the same arguments.")
     p.add_argument("--eegnet-norm-groups", type=int, default=4,
                    help="GroupNorm group count, clamped down to a divisor of each "
                         "channel width. 1 = LayerNorm over channels.")
     p.add_argument("--epochs", type=int, default=300)
     p.add_argument("--learning-rate", type=float, default=1e-3)
     p.add_argument("--weight-decay", type=float, default=0.0)
-    p.add_argument("--early-stopping-patience", type=int, default=75)
+    p.add_argument("--early-stopping-patience", type=int, default=150,
+                   help="Epochs without a STRICT improvement of the selection metric "
+                        "before training stops (0 disables and runs the full budget). "
+                        "Same value as the federated --early-stop-patience.")
+    p.add_argument("--selection-metric", type=str, default="val_loss",
+                   choices=["val_loss", "val_acc"],
+                   help="Drives the plateau schedule, the stopping rule AND which "
+                        "checkpoint is reloaded for the test evaluation -- all three, "
+                        "on purpose. 'val_loss' is continuous, so it keeps ranking "
+                        "models after the accuracy has saturated and it does not sit "
+                        "on the ties a small validation split produces. Identical to "
+                        "the federated setting.")
+    p.add_argument("--lr-plateau-patience", type=int, default=20,
+                   help="Epochs without a strict improvement before the rate is "
+                        "multiplied by --lr-plateau-factor.")
+    p.add_argument("--lr-plateau-factor", type=float, default=0.5)
+    p.add_argument("--lr-min", type=float, default=1e-4,
+                   help="Floor for the plateau schedule. Matches the federated --lr-min "
+                        "so the two protocols decay into the same regime.")
     p.add_argument("--val-size", type=float, default=0.1)
     p.add_argument("--test-size", type=float, default=0.15)
 
@@ -507,13 +523,13 @@ def main():
         spdnet_trace_normalize=args.trace_normalize,
         batch_size=args.batch_size, epochs=args.epochs, learning_rate=args.learning_rate,
         weight_decay=args.weight_decay, early_stopping_patience=args.early_stopping_patience,
+        selection_metric=args.selection_metric,
+        lr_plateau_patience=args.lr_plateau_patience,
+        lr_plateau_factor=args.lr_plateau_factor, lr_min=args.lr_min,
         val_size=args.val_size, test_size=args.test_size, resample=args.resample,
         seed=args.seed, data_split_seed=args.seed, device=args.device,
         save_root=args.save_root,
     )
-    # ExperimentConfig may not declare this field, so set it after construction: the
-    # random-trunk control must not depend on the config dataclass being edited too.
-    setattr(config, "freeze_trunk", bool(args.freeze_trunk))
     run_centralized_experiment(config, src, config.subjects, save_dir,
                                synthetic_dataset=args.synthetic)
 

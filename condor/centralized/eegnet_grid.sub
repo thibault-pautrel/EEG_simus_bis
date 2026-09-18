@@ -1,0 +1,51 @@
+# file: condor/centralized/eegnet_grid.sub
+#
+# CENTRALISED (batch size x learning rate) GRID for EEGNet WITHOUT normalisation.
+# 240 jobs: 4 datasets x 4 batch sizes x 5 rates x 3 seeds. No GPU, one job per cell.
+#
+# WHY IT COMES FIRST.  Everything downstream depends on its answer. The federated runs of
+# this arm take their batch size from here and sweep only the rate, so a federated sweep
+# launched before this one would be swept at a batch size nobody chose.
+#
+# SUBMIT:
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized
+#     mkdir -p logs
+#     bash eegnet_grid.sh --list > combos_grid.txt        # 240 lines
+#     condor_submit eegnet_grid.sub
+#
+# CHECK ONE RUN FIRST, and check the RIGHT thing -- that the model really has no
+# normalisation layer, not merely that the run finished:
+#     bash eegnet_grid.sh BNCI2014_001 eegnet_nonorm 64 1e-3 7
+#     grep -m1 "ABLATION: NO normalisation" \
+#       ../../centralized_v3/BNCI2014_001/eegnet_nonorm/bs64_lr1e-3/seed7/run.log
+#     python3 -c "
+#     import json; c=json.load(open('.../bs64_lr1e-3/seed7/centralized_results.json'))
+#     print(c['config']['eegnet_norm_type'], c['training']['selection_metric'])
+#     print('hit_budget', c['training']['hit_budget'])"
+# eegnet_norm_type must read 'none' and selection_metric 'val_loss'. hit_budget True means
+# the run never plateaued: raise EPOCHS before ranking anything.
+#
+# THEN:
+#     python3 analysis/pick_centralized_hparams.py --root centralized_v3 --emit-sh
+# and fill the eegnet_nonorm rows of centralized_v3.sh and lr_sweep_v3.sh. If a selected
+# value sits at an edge of the grid, widen the grid and rerun rather than accepting it.
+#
+# Uncomment `environment` to force a rerun of cells that already have results.
+universe              = vanilla
+executable            = /bin/bash
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/eegnet_grid.sh $(D) $(M) $(B) $(LR) $(S)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+# 1000 epochs on a full cohort, CPU only. Generous on purpose: a truncated cell ranks
+# lower for a reason that has nothing to do with its hyperparameters.
+#+MaxRuntime           = 86400
+#request_gpus          = 1
+#environment = "FORCE=1"
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/logs/grid_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/logs/grid_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/logs/grid_$(Cluster).log
+queue D, M, B, LR, S from combos_grid.txt
