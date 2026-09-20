@@ -1,0 +1,55 @@
+# file: condor/centralized/centralized_v3.sub
+#
+# CENTRALISED REFERENCES under the v3 protocol -- one job per (dataset, model, seed),
+# 120 for the four datasets and three models. No GPU: a local step of these models takes
+# tens of milliseconds on four CPU threads, and requesting one puts the job behind every
+# other GPU user on the pool for work that does not use it.
+#
+# Results go to centralized_v3/, a separate tree, so the previous centralised runs stay
+# intact and the two protocols can be compared rather than silently mixed.
+#
+# PREREQUISITE, for every row and not only the new arm: condor/centralized/
+# centralized_grid.sub has finished and lookup_hparams() in centralized_v3.sh is filled
+# from
+#     python3 analysis/pick_centralized_hparams.py --root centralized_v3 \
+#             --models spdnet eegnet eegnet_nonorm --emit-sh
+# The script refuses to run an unfilled row rather than falling back to the v2 table,
+# which was selected on validation accuracy under the old schedule and stopping rule.
+#
+# SUBMIT:
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized
+#     mkdir -p logs
+#     bash centralized_v3.sh --list > combos_schirr_eeg.txt
+#     condor_submit centralized_v3.sub
+#
+# One model at a time, if the grid finishes model by model:
+#     MODELS="spdnet eegnet" bash centralized_v3.sh --list > combos_schirr_eeg.txt
+#
+# CHECK ONE RUN FIRST:
+#     bash centralized_v3.sh Schirrmeister2017 spdnet 7
+#     python3 -c "
+#     import json; c=json.load(open('.../centralized_v3/Schirrmeister2017/spdnet/seed7/centralized_results.json'))
+#     t=c['training']
+#     print(t['selection_metric'], 'best epoch', t['best_epoch'], 'of', t['final_epoch'])
+#     print('hit_budget', t['hit_budget'])"
+# selection_metric must read val_loss. hit_budget True means the epoch budget ran out
+# before the stopping rule fired: the run has not plateaued and EPOCHS has to go up.
+#
+# Uncomment `environment` to force a rerun of seeds that already have results.
+universe              = vanilla
+executable            = /bin/bash
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/centralized_v3.sh $(D) $(M) $(S)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+# 1000 epochs on a full cohort; generous, and the job is CPU-only.
+#+MaxRuntime           = 86400
+#request_gpus          = 1
+environment = "EPOCHS=3000"
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/logs/cenv3_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/logs/cenv3_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/centralized/logs/cenv3_$(Cluster).log
+queue D, M, S from combos_schirr_eeg.txt

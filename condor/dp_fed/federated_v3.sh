@@ -79,7 +79,7 @@ LR_MIN=${LR_MIN:-1e-4}
 PATIENCE=${PATIENCE:-20}
 PLATEAU_FACTOR=${PLATEAU_FACTOR:-0.5}
 STOP=${STOP:-150}
-ROUNDS=${ROUNDS:-5000}
+ROUNDS=${ROUNDS:-3000}
 
 BASE=/uds_data/listic/thibaultp/EEG_simus_bis
 RESULTS_ROOT="$BASE/fl_final_v3"
@@ -103,14 +103,14 @@ batch_of() {
   case "$key" in
     Schirrmeister2017/spdnet)        echo "24" ;;
     BNCI2014_001/spdnet)             echo "24" ;;
-    # Cho2017/spdnet)                  echo "" ;;
+    Cho2017/spdnet)                  echo "32" ;;
     Weibo2014/spdnet)                echo "16" ;;
-    # Schirrmeister2017/eegnet)        echo "" ;;
+    Schirrmeister2017/eegnet)        echo "128" ;;
     BNCI2014_001/eegnet)             echo "32" ;;
-    # Cho2017/eegnet)                  echo "" ;;
+    Cho2017/eegnet)                  echo "32" ;;
     Weibo2014/eegnet)                echo "16" ;;
-    # Schirrmeister2017/eegnet_nonorm) echo "" ;;
-    # BNCI2014_001/eegnet_nonorm)      echo "" ;;
+    Schirrmeister2017/eegnet_nonorm) echo "16" ;;
+    BNCI2014_001/eegnet_nonorm)      echo "128" ;;
     Cho2017/eegnet_nonorm)           echo "16" ;;
     Weibo2014/eegnet_nonorm)         echo "32" ;;
     *) echo "" ;;
@@ -123,18 +123,21 @@ batch_of() {
 lr_of() {
   local key="$1/$2"
   case "$key" in
-    # Schirrmeister2017/spdnet)        echo "" ;;
+    Schirrmeister2017/spdnet)        echo "0.001" ;;
     BNCI2014_001/spdnet)             echo "0.06" ;;
-    # Cho2017/spdnet)                  echo "" ;;
-    # Weibo2014/spdnet)                echo "" ;;
+    Cho2017/spdnet)                  echo "0.001" ;;
+    Weibo2014/spdnet)                echo "0.003" ;;
     # Schirrmeister2017/eegnet)        echo "" ;;
     BNCI2014_001/eegnet)             echo "0.01" ;;
-    # Cho2017/eegnet)                  echo "" ;;
+    Cho2017/eegnet)                  echo "0.01" ;;
     Weibo2014/eegnet)                echo "0.003" ;;
     # Schirrmeister2017/eegnet_nonorm) echo "" ;;
-    # BNCI2014_001/eegnet_nonorm)      echo "" ;;
+    BNCI2014_001/eegnet_nonorm)      echo "0.01" ;;
     Cho2017/eegnet_nonorm)           echo "0.003" ;;
     Weibo2014/eegnet_nonorm)         echo "0.01" ;;
+    BNCI2014_001/eegnet)             echo "0.01" ;;
+    BNCI2014_001/eegnet_fedbn)       echo "0.003" ;;
+    Weibo2014/eegnet_fedbn)          echo "0.003" ;;
     *) echo "" ;;
   esac
 }

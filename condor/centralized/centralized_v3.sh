@@ -90,11 +90,11 @@ lookup_hparams() {
     BNCI2014_001:eegnet)             BATCH=32; LR=3e-3 ;;
     Cho2017:eegnet)                  BATCH=32; LR=1e-2 ;;   
     Weibo2014:eegnet)                BATCH=16; LR=1e-3 ;;
-    # Schirrmeister2017:eegnet)        BATCH=??; LR=?? ;;   pending: seeds incomplete
+    Schirrmeister2017:eegnet)        BATCH=128; LR=3e-3 ;;   
     BNCI2014_001:eegnet_nonorm)      BATCH=128; LR=1e-2 ;;  
     Cho2017:eegnet_nonorm)           BATCH=16; LR=1e-3 ;;
     Weibo2014:eegnet_nonorm)         BATCH=32; LR=1e-3 ;;
-    # Schirrmeister2017:eegnet_nonorm) BATCH=??; LR=?? ;;   pending: seeds incomplete
+    Schirrmeister2017:eegnet_nonorm) BATCH=16; LR=1e-3 ;; 
     *) ;;
   esac
   case "$1" in

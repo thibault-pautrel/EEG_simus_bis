@@ -1,0 +1,77 @@
+# file: condor/dp_fed/lr_sweep_v3.sub
+#
+# FEDERATED LEARNING-RATE SWEEP under the v3 protocol. No DP, no GPU, one job per cell.
+# With the default MODELS (spdnet, eegnet, eegnet_nonorm): 192 jobs.
+#
+# IT SWEEPS THE STANDARD ARM ONLY -- trunk, head and, for EEGNet with BatchNorm, the
+# normalisation all shared. Every personalised arm of the campaign then inherits the rate
+# chosen here, so no arm is tuned for itself and the trunk-versus-head comparison measures
+# the split rather than the tuning.
+#
+# ORDER OF OPERATIONS, and it matters:
+#   1. condor/centralized/centralized_grid.sub     batch size AND rate, centralised
+#   2. this sweep                                  the federated rate, per model
+#   3. condor/centralized/centralized_v3.sub       the centralised references
+#   4. condor/dp_fed/federated_v3.sub              the campaign
+# Step 2 refuses to run until batch_of() in lr_sweep_v3.sh is filled from step 1, rather
+# than falling back to the v2 batch sizes: a fallback would let every cell run at a value
+# nobody selected under this protocol and the output would look perfectly normal.
+#
+# SUBMIT:
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed
+#     mkdir -p logs
+#     bash lr_sweep_v3.sh --list > combos_lr_schirr.txt
+#     condor_submit lr_sweep_v3.sub
+#
+# THE FedBN ABLATION is not in the default MODELS. It is EEGNet with BatchNorm kept local,
+# i.e. personalised normalisation, so it is an ablation against `eegnet` rather than a
+# model in its own right, and it needs its own rate for the same reason every other arm
+# does not: its optimisation problem differs from the standard one.
+#     MODELS="eegnet_fedbn" bash lr_sweep_v3.sh --list > combos_lr_schirr.txt
+#     sed -i 's/^#environment = "MODELS=.*/environment = "MODELS=eegnet_fedbn"/' lr_sweep_v3.sub
+#     condor_submit lr_sweep_v3.sub
+# MODELS must be set in BOTH places, when generating the list and in the job environment,
+# or the jobs will sweep the default models instead.
+#
+# THE PURELY LOCAL ARM can get its own rate, and by default does not: the campaign uses
+# the shared rate everywhere so that no arm is tuned for itself. The argument on the other
+# side is that without averaging the effective step is not diluted, so a rate tuned for
+# the federated arm may mis-tune the very bound the personalised arms are measured
+# against. Run this if that arm comes out implausibly weak, before concluding anything.
+#     SWEEP_ARM=local bash lr_sweep_v3.sh --list > combos_lr_schirr.txt
+#     sed -i 's/^#environment = "SWEEP_ARM=local"/environment = "SWEEP_ARM=local"/' lr_sweep_v3.sub
+#
+# CHECK ONE RUN FIRST, and check the arm rather than only the exit code:
+#     bash lr_sweep_v3.sh BNCI2014_001 eegnet 3e-3 7
+#     grep -m1 "Normalisation:" \
+#       ../../fl_final_v3/BNCI2014_001/eegnet/sweep_lr3e-3/fedavg/seed7/run.log
+# It must read FEDERATED with 15 keys aggregated. If it reads "local to each client", the
+# scope did not take effect and the standard arm is silently FedBN.
+#     python3 -c "
+#     import json; c=json.load(open('.../seed7/fl_results.json'))
+#     print(c['config']['eegnet_norm_scope'], c['selection']['metric'])
+#     print(c['fl_info']['n_clients'], 'hit_budget', c['selection']['hit_budget'])"
+# n_clients must read 9 on BNCI2014_001, selection metric global_val_loss, and hit_budget
+# False -- True means the run never plateaued and ROUNDS has to go up before ranking.
+#
+# THEN, mandatory before the campaign:
+#     python3 analysis/pick_lr.py --root fl_final_v3 --emit-sh
+universe              = vanilla
+executable            = /bin/bash
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/lr_sweep_v3.sh $(D) $(M) $(LR) $(S)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+# 1500 rounds with one local epoch each. Early stopping at patience 150 normally ends the
+# run long before, but the ceiling has to accommodate a cell that genuinely keeps moving.
+#+MaxRuntime           = 86400
+environment = "ROUNDS=3000"
+#environment = "SWEEP_ARM=local"
+#environment = "FORCE=1"
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/lrv3_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/lrv3_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/lrv3_$(Cluster).log
+queue D, M, LR, S from combos_lr_schirr.txt
