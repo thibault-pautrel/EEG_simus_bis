@@ -18,8 +18,8 @@ NO CENTRALISED COLUMN.  The centralised runner stores only pooled test metrics. 
 trials are the same as the federated ones, so a per-subject centralised column is
 possible, but it needs the saved checkpoints re-evaluated per subject.
 
-EEGNET_FEDBN.  Its `localtrunk` and `local` cells are the `eegnet` runs, identical by
-construction, exactly as in make_tables_v3.py.
+EEGNET.  Its BatchNorm belongs to the trunk: averaged in shared and FedPer, local in
+local trunk.  The FedBN control is not read here, as in the tables.
 
     python3 analysis/per_subject_v3.py
     python3 analysis/per_subject_v3.py --datasets BNCI2014_001 --models eegnet
@@ -41,9 +41,7 @@ ALL_DATASETS = ("BNCI2014_001", "Cho2017", "Weibo2014", "Schirrmeister2017")
 DEFAULT_DATASETS = ("BNCI2014_001", "Cho2017", "Weibo2014")
 DS_NAME = {"BNCI2014_001": "BNCI2014-001", "Cho2017": "Cho2017",
            "Weibo2014": "Weibo2014", "Schirrmeister2017": "Schirrmeister2017"}
-MODELS = (("spdnet", "SPDNet"), ("eegnet", "EEGNet, BN shared"),
-          ("eegnet_fedbn", "EEGNet, BN local (FedBN)"),
-          ("eegnet_nonorm", "EEGNet, no norm."))
+MODELS = (("spdnet", "SPDNet"), ("eegnet", "EEGNet"))
 ARMS = ("shared", "fedper", "localtrunk", "local", "shared_rnd")
 FEDERATED = ("shared", "fedper", "localtrunk")
 ARM_NAME = {"shared": "shared", "fedper": "FedPer", "localtrunk": "loc.trunk",

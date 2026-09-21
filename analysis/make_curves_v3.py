@@ -8,9 +8,10 @@ comparison the paper is about: shared (trunk and head aggregated), FedPer (trunk
 aggregated, head personal) and local trunk (trunk personal, head aggregated).  Colour is
 the arm.  The frozen-random-trunk control can be added, dashed, with --rnd.
 
-ONE BATCHNORM FIGURE PER DATASET, with --bn.  EEGNet only: BN shared, BN local, BN local
-with FedPer, and local trunk.  It shows on one picture how much of the local-trunk
-advantage is the BatchNorm scope, which tab_bn.tex gives in numbers.
+EEGNET AND ITS BATCHNORM.  The BatchNorm layers belong to the trunk: they are averaged
+with it in the shared and FedPer arms and stay on the client in the local-trunk arm.  The
+FedBN control that separates the two effects is out of the default figures; --bn draws
+it, one figure per dataset, beside the matching table (make_tables_v3.py --bn).
 
 THE PURELY LOCAL ARM IS OFF BY DEFAULT.  It is not federated: a "round" there is a local
 epoch with no broadcast and no aggregation, so drawing it on a communication-round axis
@@ -46,12 +47,12 @@ import statistics as st
 from typing import Dict, List, Optional, Sequence, Tuple
 
 ALL_DATASETS = ("BNCI2014_001", "Weibo2014", "Schirrmeister2017", "Cho2017")
-DEFAULT_DATASETS = ("BNCI2014_001", "Weibo2014")
+DEFAULT_DATASETS = ("BNCI2014_001", "Cho2017", "Weibo2014")
 CHANCE = {"BNCI2014_001": 25.0, "Cho2017": 50.0,
           "Weibo2014": 14.286, "Schirrmeister2017": 25.0}
-MODELS = {"spdnet": "SPDNet", "eegnet": "EEGNet, BN shared",
-          "eegnet_fedbn": "EEGNet, BN local", "eegnet_nonorm": "EEGNet, no norm."}
-DEFAULT_MODELS = ("spdnet", "eegnet", "eegnet_nonorm")
+# eegnet_nonorm stays selectable with --models, but is out of the default figures.
+MODELS = {"spdnet": "SPDNet", "eegnet": "EEGNet", "eegnet_nonorm": "EEGNet, no norm."}
+DEFAULT_MODELS = ("spdnet", "eegnet")
 
 ARM_NAME = {"shared": "shared", "fedper": "FedPer", "localtrunk": "local trunk",
             "shared_rnd": "random trunk", "local": "local"}
@@ -188,7 +189,7 @@ def arm_cells(a, model: str) -> List[Tuple[str, str, str, str]]:
 
 def bn_cells() -> List[Tuple[str, str, str, str]]:
     return [
-        ("eegnet",       "shared",     "shared, BN shared", "black!80, thick"),
+        ("eegnet",       "shared",     "shared, BN averaged", "black!80, thick"),
         ("eegnet_fedbn", "shared",     "shared, BN local",  "orange!85!black, thick"),
         ("eegnet_fedbn", "fedper",     "FedPer, BN local",  "blue!70!black, thick"),
         ("eegnet",       "localtrunk", "local trunk",       "red!75!black, thick"),
@@ -247,7 +248,8 @@ def main() -> int:
     p.add_argument("--band", action="store_true", help="shade mean +/- s.d.")
     p.add_argument("--rnd", action="store_true", help="add the random-trunk control")
     p.add_argument("--local", action="store_true", help="add the purely local arm")
-    p.add_argument("--bn", action="store_true", help="also write the BatchNorm figures")
+    p.add_argument("--bn", action="store_true",
+                   help="also write the FedBN control figures (off by default)")
     p.add_argument("--inspect", action="store_true")
     a = p.parse_args()
 
@@ -255,6 +257,13 @@ def main() -> int:
         return inspect(a)
 
     os.makedirs(a.out, exist_ok=True)
+    if not a.bn:
+        # Figures left over from an earlier --bn run would still be picked up by the
+        # results document and show a control this run did not draw.
+        for old in glob.glob(os.path.join(a.out, "curve_*_bn.tex")) + \
+                glob.glob(os.path.join(a.out, "curve_*_eegnet_fedbn.tex")):
+            os.remove(old)
+            print(f"removed stale {old}")
     written = []
     for ds in a.datasets:
         for m in a.models:
