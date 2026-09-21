@@ -155,7 +155,10 @@ def figure(a, ds: str, cells: Sequence[Tuple[str, str, str, str]]) -> Optional[s
     """cells: (model directory, arm, legend label, style)."""
     raw = []
     for model, arm, label, style in cells:
-        s = [round_series(p, a.hold) for p in seed_files(a.root, ds, model, arm)]
+        # The local baseline stops at its selected round, like its table cell; the
+        # federated arms follow --hold.
+        hold = "selected" if arm == "local" else a.hold
+        s = [round_series(p, hold) for p in seed_files(a.root, ds, model, arm)]
         s = [x for x in s if x]
         if len(s) >= 2:
             raw.append((label, style, s))

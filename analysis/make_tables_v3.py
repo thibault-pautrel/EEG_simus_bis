@@ -165,8 +165,11 @@ def cen_runs(root: str, ds: str, model: str, report: str = "last") -> Runs:
 def runs(a, ds: str, model: str, arm: str) -> Tuple[Runs, bool]:
     """(accuracy per seed, True when read from an aliased model)."""
     src = ALIAS.get((model, arm), model)
-    r = (cen_runs(a.central_root, ds, src, a.report) if arm == "CEN"
-         else fed_runs(a.root, ds, src, arm, a.report))
+    # The baselines keep their selected point, the epoch or round with the best
+    # validation loss.  Only the federated arms follow --report.
+    rep = "selected" if arm in ("CEN", "local") else a.report
+    r = (cen_runs(a.central_root, ds, src, rep) if arm == "CEN"
+         else fed_runs(a.root, ds, src, arm, rep))
     return r, src != model
 
 
@@ -231,9 +234,9 @@ def txt_cell(mu: float, sd: float, n: int, dagger: bool = False,
 # --------------------------------------------------------------------------- #
 def print_main(a) -> None:
     arms = BASELINES + FEDERATED + CONTROL
-    print("Test accuracy, mean ± sd over seeds, at the "
-          + ("LAST round / epoch." if a.report == "last"
-             else "round / epoch selected on validation loss."))
+    print("Test accuracy, mean ± sd over seeds.  Federated arms: "
+          + ("last round" if a.report == "last" else "round selected on validation loss")
+          + ".  Centralised and local: point selected on validation loss.")
     print("* incomplete cell\n")
     head = f"{'':30s}" + "".join(f"{ARM_NAME[x]:>13}" for x in arms)
     print(head)

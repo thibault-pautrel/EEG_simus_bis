@@ -98,7 +98,8 @@ def read_cell(root: str, ds: str, model: str, arm: str) -> Cell:
         m = SEED.search(p)
         if d is None or m is None:
             continue
-        accs = _per_client(d, REPORT)
+        # The local baseline keeps its selected round; the federated arms follow --report.
+        accs = _per_client(d, "selected" if arm == "local" else REPORT)
         subs = (d.get("fl_info") or {}).get("client_subjects")
         if not isinstance(accs, list) or not isinstance(subs, list) \
                 or len(accs) != len(subs):
