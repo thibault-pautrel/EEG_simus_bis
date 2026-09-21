@@ -127,7 +127,7 @@ lr_of() {
     BNCI2014_001/spdnet)             echo "0.06" ;;
     Cho2017/spdnet)                  echo "0.001" ;;
     Weibo2014/spdnet)                echo "0.003" ;;
-    # Schirrmeister2017/eegnet)        echo "" ;;
+    Schirrmeister2017/eegnet)        echo "0.1" ;;
     BNCI2014_001/eegnet)             echo "0.01" ;;
     Cho2017/eegnet)                  echo "0.01" ;;
     Weibo2014/eegnet)                echo "0.003" ;;

@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+# file: analysis/make_tables_v3.py
+"""
+All v3 tables: the trunk x head campaign, its baselines, and the BatchNorm control.
+
+WHAT IS READ.  Federated: fl_final_v3/<ds>/<model>/<arm>/<agg>/seed<S>/fl_results.json,
+field `final_metrics.global_test_acc`.  Centralised: centralized_v3/<ds>/<model>/seed<S>/
+centralized_results.json, field `test_metrics.accuracy`.  Both are the SELECTED point --
+the round or the epoch reaching the best validation loss -- so the two sides are the same
+estimator on two disjoint splits.  The grid cells (bs*_lr*) and the sweep cells
+(sweep_lr*) sit in the same trees and are never matched.
+
+THE ARMS.  The network is split into a trunk (the representation) and a head (the linear
+classifier), and each half is either aggregated or kept on the client.
+
+    shared      trunk and head aggregated.  For EEGNet with BatchNorm, the BN too.
+    fedper      trunk aggregated, head personal (FedPer).
+    localtrunk  trunk personal, head aggregated.
+    local       nothing exchanged.  Baseline, not a federated arm.
+    shared_rnd  as shared, with the trunk frozen at its random initialisation.  Control.
+    CEN         one model trained on the pooled data, no federation.  Baseline.
+
+The three federated arms are the comparison the paper is about.  CEN and local frame it:
+one shared model with no communication cost, and one model per client with no
+communication at all.
+
+EEGNET_FEDBN.  EEGNet with BatchNorm kept on the client.  With a personal trunk the
+BatchNorm is personal whatever its declared scope, so its `localtrunk` and `local` runs
+are bit-for-bit the `eegnet` ones, and centrally the scope does not exist.  Those cells
+are read from `eegnet` and marked with a dagger rather than left blank: the reader of
+that row needs `localtrunk` beside `fedper` to see the comparison the row exists for.
+
+PAIRED DIFFERENCES.  Every arm of a (dataset, model) pair is run on the same ten seeds,
+and the seed fixes the data split.  Contrasts are therefore computed per seed and the
+s.d. is that of the paired difference, which removes the between-split variance the two
+arms share.  A contrast falls back to unpaired only when fewer than two seeds match, and
+says so.
+
+Standard library only.
+
+    python3 analysis/make_tables_v3.py
+    python3 analysis/make_tables_v3.py --check
+    python3 analysis/make_tables_v3.py --tex paper_tabs
+    python3 analysis/make_tables_v3.py --datasets BNCI2014_001 Weibo2014 Schirrmeister2017
+"""
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import re
+import statistics as st
+from typing import Dict, List, Optional, Sequence, Tuple
+
+ALL_DATASETS = ("BNCI2014_001", "Weibo2014", "Schirrmeister2017", "Cho2017")
+DEFAULT_DATASETS = ("BNCI2014_001", "Weibo2014")
+CHANCE = {"BNCI2014_001": 25.0, "Cho2017": 50.0,
+          "Weibo2014": 14.3, "Schirrmeister2017": 25.0}
+DS_NAME = {"BNCI2014_001": "BNCI2014-001", "Cho2017": "Cho2017",
+           "Weibo2014": "Weibo2014", "Schirrmeister2017": "Schirrmeister2017"}
+
+# (directory, display).  Order is the row order of every table.
+MODELS: Tuple[Tuple[str, str], ...] = (
+    ("spdnet", "SPDNet"),
+    ("eegnet", "EEGNet, BN shared"),
+    ("eegnet_fedbn", "EEGNet, BN local"),
+    ("eegnet_nonorm", "EEGNet, no norm."),
+)
+
+BASELINES = ("CEN", "local")
+FEDERATED = ("shared", "fedper", "localtrunk")
+CONTROL = ("shared_rnd",)
+ARM_NAME = {"CEN": "centralised", "local": "local", "shared": "shared",
+            "fedper": "FedPer", "localtrunk": "local trunk",
+            "shared_rnd": "random trunk"}
+
+# Cells that are the same run by construction, read from another model directory.
+ALIAS = {("eegnet_fedbn", "localtrunk"): "eegnet",
+         ("eegnet_fedbn", "local"): "eegnet",
+         ("eegnet_fedbn", "CEN"): "eegnet"}
+
+SEED = re.compile(r"/seed(\d+)/")
+
+Runs = Dict[int, float]
+
+
+# --------------------------------------------------------------------------- #
+#  Reading
+# --------------------------------------------------------------------------- #
+def _load(path: str) -> Optional[dict]:
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _seed(path: str) -> Optional[int]:
+    m = SEED.search(path)
+    return int(m.group(1)) if m else None
+
+
+def fed_runs(root: str, ds: str, model: str, arm: str) -> Runs:
+    out: Runs = {}
+    for p in glob.glob(f"{root}/{ds}/{model}/{arm}/*/seed*/fl_results.json"):
+        d, s = _load(p), _seed(p)
+        if d is None or s is None:
+            continue
+        a = (d.get("final_metrics") or {}).get("global_test_acc")
+        if isinstance(a, (int, float)):
+            out[s] = 100.0 * float(a)
+    return out
+
+
+def cen_runs(root: str, ds: str, model: str) -> Runs:
+    out: Runs = {}
+    for p in glob.glob(f"{root}/{ds}/{model}/seed*/centralized_results.json"):
+        d, s = _load(p), _seed(p)
+        if d is None or s is None:
+            continue
+        a = (d.get("test_metrics") or {}).get("accuracy")
+        if isinstance(a, (int, float)):
+            out[s] = 100.0 * float(a) if a <= 1.0 else float(a)
+    return out
+
+
+def runs(a, ds: str, model: str, arm: str) -> Tuple[Runs, bool]:
+    """(accuracy per seed, True when read from an aliased model)."""
+    src = ALIAS.get((model, arm), model)
+    r = (cen_runs(a.central_root, ds, src) if arm == "CEN"
+         else fed_runs(a.root, ds, src, arm))
+    return r, src != model
+
+
+def summary(r: Runs) -> Tuple[float, float, int]:
+    v = list(r.values())
+    if not v:
+        return float("nan"), 0.0, 0
+    return st.mean(v), (st.stdev(v) if len(v) > 1 else 0.0), len(v)
+
+
+def paired(x: Runs, y: Runs) -> Tuple[float, float, int, bool]:
+    """x - y.  (mean, s.d., n, paired?)."""
+    common = sorted(set(x) & set(y))
+    if len(common) >= 2:
+        d = [x[s] - y[s] for s in common]
+        return st.mean(d), st.stdev(d), len(d), True
+    if x and y:
+        return st.mean(x.values()) - st.mean(y.values()), float("nan"), \
+            min(len(x), len(y)), False
+    return float("nan"), float("nan"), 0, False
+
+
+# --------------------------------------------------------------------------- #
+#  Formatting
+# --------------------------------------------------------------------------- #
+def tex_cell(mu: float, sd: float, n: int, style: str, bold: bool = False,
+             dagger: bool = False, full: int = 10) -> str:
+    if not n or mu != mu:
+        return "--"
+    if style == "pm":
+        body = f"{mu:.1f} \\pm {sd:.1f}"
+    else:
+        body = f"{mu:.1f}_{{\\pm {sd:.1f}}}"
+    if bold:
+        body = f"\\mathbf{{{body}}}"
+    mark = ""
+    if dagger:
+        mark += "^\\dagger"
+    if n < full:
+        mark += "^{*}"
+    return f"${body}{mark}$"
+
+
+def tex_diff(mu: float, sd: float, n: int, is_paired: bool) -> str:
+    if not n or mu != mu:
+        return "--"
+    if sd == sd:
+        return f"${mu:+.1f}_{{\\pm {sd:.1f}}}$" + ("" if is_paired else "$^{u}$")
+    return f"${mu:+.1f}$" + ("" if is_paired else "$^{u}$")
+
+
+def txt_cell(mu: float, sd: float, n: int, dagger: bool = False,
+             full: int = 10) -> str:
+    if not n or mu != mu:
+        return f"{'--':>11}"
+    mark = ("+" if dagger else " ") if n >= full else "*"
+    return f"{mu:5.1f}±{sd:4.1f}{mark}"
+
+
+# --------------------------------------------------------------------------- #
+#  Console views
+# --------------------------------------------------------------------------- #
+def print_main(a) -> None:
+    arms = BASELINES + FEDERATED + CONTROL
+    print("Test accuracy, mean ± sd over seeds, at the round/epoch selected on "
+          "validation loss.")
+    print("* incomplete cell   + same run as EEGNet, BN shared (identical by "
+          "construction)\n")
+    head = f"{'':30s}" + "".join(f"{ARM_NAME[x]:>13}" for x in arms)
+    print(head)
+    print("-" * len(head))
+    for ds in a.datasets:
+        print(f"{DS_NAME[ds]}   (chance {CHANCE[ds]:.1f})")
+        for m, disp in MODELS:
+            cells = {x: runs(a, ds, m, x) for x in arms}
+            # Skip a row whose only filled cells are borrowed from another model: a
+            # "BN local" row made entirely of eegnet runs would describe nothing.
+            if not any(r for r, aliased in cells.values() if not aliased):
+                continue
+            fed = {x: summary(cells[x][0])[0] for x in FEDERATED}
+            fed = {k: v for k, v in fed.items() if v == v}
+            best = max(fed, key=fed.get) if fed else None
+            line = f"  {disp:28s}"
+            for x in arms:
+                mu, sd, n = summary(cells[x][0])
+                c = txt_cell(mu, sd, n, cells[x][1])
+                line += f"{c:>13}"
+            print(line + (f"   best federated: {ARM_NAME[best]}" if best else ""))
+        print()
+
+
+def contrasts(a, ds: str, m: str):
+    r = {x: runs(a, ds, m, x)[0] for x in FEDERATED}
+    return (paired(r["fedper"], r["shared"]),
+            paired(r["localtrunk"], r["shared"]),
+            paired(r["localtrunk"], r["fedper"]))
+
+
+def print_contrasts(a) -> None:
+    print("Paired differences between the federated arms, mean ± sd over matched "
+          "seeds.")
+    print("(u) = fewer than two matching seeds, unpaired difference of means.\n")
+    print(f"{'':30s}{'FedPer-shared':>16}{'loc.trunk-shared':>18}"
+          f"{'loc.trunk-FedPer':>18}")
+    for ds in a.datasets:
+        print(f"{DS_NAME[ds]}")
+        for m, disp in MODELS:
+            c = contrasts(a, ds, m)
+            if not any(x[2] for x in c):
+                continue
+            line = f"  {disp:28s}"
+            for mu, sd, n, p in c:
+                if not n:
+                    line += f"{'--':>17}"
+                else:
+                    s = f"{mu:+5.1f}" + (f"±{sd:4.1f}" if sd == sd else "     ")
+                    line += f"{s + ('' if p else '(u)'):>17}"
+            print(line)
+        print()
+
+
+def bn_parts(a, ds: str):
+    """(total, normalisation, trunk), each a paired difference.
+
+    total          localtrunk          - shared, BN shared
+    normalisation  shared with BN local - shared with BN shared   (only the BN scope moves)
+    trunk          localtrunk          - shared with BN local    (only the trunk scope
+                                                                   moves; BN local in both)
+    """
+    sh = runs(a, ds, "eegnet", "shared")[0]
+    bn = runs(a, ds, "eegnet_fedbn", "shared")[0]
+    lt = runs(a, ds, "eegnet", "localtrunk")[0]
+    return paired(lt, sh), paired(bn, sh), paired(lt, bn)
+
+
+def print_bn(a) -> None:
+    print("EEGNet: how much of the local-trunk advantage is the BatchNorm scope.")
+    print("total = normalisation + trunk, each a paired difference.\n")
+    print(f"{'':20s}{'total':>14}{'normalisation':>16}{'trunk':>14}")
+    for ds in a.datasets:
+        parts = bn_parts(a, ds)
+        if not all(p[2] for p in parts):
+            continue
+        line = f"{DS_NAME[ds]:20s}"
+        for mu, sd, n, p in parts:
+            line += f"{f'{mu:+5.1f}±{sd:4.1f}':>15}" if sd == sd else f"{mu:+15.1f}"
+        print(line)
+    print()
+
+
+def check(a) -> int:
+    arms = BASELINES + FEDERATED + CONTROL
+    print("seeds found per cell (aliased cells read from eegnet)\n")
+    print(f"{'':32s}" + "".join(f"{x[:10]:>11}" for x in arms))
+    for ds in a.datasets:
+        for m, _ in MODELS:
+            line = f"{ds + '/' + m:32s}"
+            for x in arms:
+                r, al = runs(a, ds, m, x)
+                line += f"{str(len(r)) + ('+' if al else ''):>11}"
+            print(line)
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+#  LaTeX fragments
+# --------------------------------------------------------------------------- #
+def tex_main(a) -> str:
+    arms = BASELINES + FEDERATED + CONTROL
+    ncol = 1 + len(arms)
+    L = ["% generated by analysis/make_tables_v3.py -- do not edit by hand",
+         "% needs booktabs.  bold = best of the three federated arms in the row;",
+         "% dagger = same run as EEGNet, BN shared (a personal trunk makes the BN",
+         "% personal whatever its declared scope); * = fewer than ten seeds.",
+         "\\begin{tabular}{@{}l" + "c" * len(arms) + "@{}}",
+         "\\toprule",
+         " & \\multicolumn{2}{c}{baselines} & \\multicolumn{3}{c}{federated}"
+         " & control \\\\",
+         "\\cmidrule(lr){2-3}\\cmidrule(lr){4-6}\\cmidrule(l){7-7}",
+         " & " + " & ".join(ARM_NAME[x] for x in arms) + " \\\\"]
+    for ds in a.datasets:
+        L.append("\\midrule")
+        L.append(f"\\multicolumn{{{ncol}}}{{@{{}}l}}{{\\emph{{{DS_NAME[ds]}}}, "
+                 f"chance {CHANCE[ds]:.1f}}} \\\\")
+        for m, disp in MODELS:
+            cells = {x: runs(a, ds, m, x) for x in arms}
+            if not any(r for r, _ in cells.values()):
+                continue
+            fed = {x: summary(cells[x][0])[0] for x in FEDERATED}
+            fed = {k: v for k, v in fed.items() if v == v}
+            best = max(fed, key=fed.get) if fed else None
+            row = disp
+            for x in arms:
+                mu, sd, n = summary(cells[x][0])
+                row += " & " + tex_cell(mu, sd, n, a.style, bold=(x == best),
+                                        dagger=cells[x][1])
+            L.append(row + " \\\\")
+    L += ["\\bottomrule", "\\end{tabular}"]
+    return "\n".join(L) + "\n"
+
+
+def tex_contrasts(a) -> str:
+    L = ["% generated by analysis/make_tables_v3.py -- do not edit by hand",
+         "% paired differences over matched seeds, mean with s.d. as subscript;",
+         "% u = unpaired (fewer than two matching seeds).",
+         "\\begin{tabular}{@{}lccc@{}}",
+         "\\toprule",
+         " & FedPer $-$ shared & local trunk $-$ shared & local trunk $-$ FedPer \\\\"]
+    for ds in a.datasets:
+        rows = []
+        for m, disp in MODELS:
+            c = contrasts(a, ds, m)
+            if not any(x[2] for x in c):
+                continue
+            rows.append(disp + " & " + " & ".join(tex_diff(*x) for x in c) + " \\\\")
+        if rows:
+            L.append("\\midrule")
+            L.append(f"\\multicolumn{{4}}{{@{{}}l}}{{\\emph{{{DS_NAME[ds]}}}}} \\\\")
+            L += rows
+    L += ["\\bottomrule", "\\end{tabular}"]
+    return "\n".join(L) + "\n"
+
+
+def tex_bn(a) -> str:
+    L = ["% generated by analysis/make_tables_v3.py -- do not edit by hand",
+         "% EEGNet only.  total = local trunk - shared (BN shared);",
+         "% normalisation = shared with BN local - shared with BN shared;",
+         "% trunk = local trunk - shared with BN local.  Paired over seeds.",
+         "\\begin{tabular}{@{}lcccc@{}}",
+         "\\toprule",
+         " & shared, BN local & total & normalisation & trunk \\\\",
+         "\\midrule"]
+    for ds in a.datasets:
+        parts = bn_parts(a, ds)
+        if not all(p[2] for p in parts):
+            continue
+        mu, sd, n = summary(runs(a, ds, "eegnet_fedbn", "shared")[0])
+        L.append(DS_NAME[ds] + " & " + tex_cell(mu, sd, n, a.style) + " & "
+                 + " & ".join(tex_diff(*p) for p in parts) + " \\\\")
+    L += ["\\bottomrule", "\\end{tabular}"]
+    return "\n".join(L) + "\n"
+
+
+def emit_tex(a) -> int:
+    os.makedirs(a.tex, exist_ok=True)
+    frags = {"tab_main.tex": tex_main(a),
+             "tab_contrasts.tex": tex_contrasts(a),
+             "tab_bn.tex": tex_bn(a)}
+    for name, body in frags.items():
+        with open(os.path.join(a.tex, name), "w") as f:
+            f.write(body)
+    preview = "\n".join([
+        r"\documentclass{article}",
+        r"\usepackage[margin=1.5cm,landscape]{geometry}\usepackage{booktabs}",
+        r"\begin{document}",
+        *[f"\\section*{{{n.replace('_', chr(92) + '_')}}}\n{{\\small\\input{{{n}}}}}"
+          f"\\clearpage" for n in frags],
+        r"\end{document}",
+    ])
+    with open(os.path.join(a.tex, "preview_tables.tex"), "w") as f:
+        f.write(preview + "\n")
+    print(f"wrote {len(frags)} fragment(s) to {a.tex}/")
+    for n in frags:
+        print("   " + n)
+    print(f"\ncompile-check:  cd {a.tex} && pdflatex preview_tables.tex")
+    print("each fragment is a bare tabular, safe to \\input inside a table; "
+          "tab_main is wide, use table* in a two-column layout")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+def main() -> int:
+    p = argparse.ArgumentParser()
+    p.add_argument("--root", default="fl_final_v3")
+    p.add_argument("--central-root", default="centralized_v3")
+    p.add_argument("--datasets", nargs="+", default=list(DEFAULT_DATASETS),
+                   choices=list(ALL_DATASETS))
+    p.add_argument("--style", default="sub", choices=["sub", "pm"],
+                   help="'sub' writes 56.4 with the s.d. as a subscript, narrower "
+                        "for a two-column paper; 'pm' writes 56.4 \\pm 1.9.")
+    p.add_argument("--tex", default=None,
+                   help="write booktabs fragments to this directory")
+    p.add_argument("--check", action="store_true",
+                   help="count the seeds found per cell instead of printing numbers")
+    a = p.parse_args()
+
+    if a.check:
+        return check(a)
+    if a.tex:
+        return emit_tex(a)
+    print_main(a)
+    print_contrasts(a)
+    print_bn(a)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
