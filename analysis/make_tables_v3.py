@@ -167,7 +167,7 @@ def runs(a, ds: str, model: str, arm: str) -> Tuple[Runs, bool]:
     src = ALIAS.get((model, arm), model)
     # The baselines keep their selected point, the epoch or round with the best
     # validation loss.  Only the federated arms follow --report.
-    rep = "selected" if arm in ("CEN", "local") else a.report
+    rep = "selected" if arm == "CEN" else a.report
     r = (cen_runs(a.central_root, ds, src, rep) if arm == "CEN"
          else fed_runs(a.root, ds, src, arm, rep))
     return r, src != model
