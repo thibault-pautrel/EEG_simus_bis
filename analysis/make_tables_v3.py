@@ -3,12 +3,26 @@
 """
 All v3 tables: the trunk x head campaign, its baselines, and the BatchNorm control.
 
-WHAT IS READ.  Federated: fl_final_v3/<ds>/<model>/<arm>/<agg>/seed<S>/fl_results.json,
-field `final_metrics.global_test_acc`.  Centralised: centralized_v3/<ds>/<model>/seed<S>/
-centralized_results.json, field `test_metrics.accuracy`.  Both are the SELECTED point --
-the round or the epoch reaching the best validation loss -- so the two sides are the same
-estimator on two disjoint splits.  The grid cells (bs*_lr*) and the sweep cells
-(sweep_lr*) sit in the same trees and are never matched.
+WHAT IS REPORTED: THE LAST ROUND, AND THE LAST EPOCH (--report last, the default).
+The model at the end of training, with no selection step.  The end itself is set by the
+stopping rule, 150 rounds or epochs without a better validation loss, so the test split
+never decides anything.  Reporting the selected round instead put some cells up to ten
+points below their own learning curve: the validation loss can reach its minimum early
+and then climb while the accuracy keeps rising, because the model grows confident faster
+than it grows accurate.
+
+  federated    fl_final_v3/<ds>/<model>/<arm>/<agg>/seed<S>/fl_results.json,
+               field `last_round_metrics.global_test_acc` (fallback: the last entry of
+               `round_history.global_test_acc`).
+  centralised  centralized_v3/<ds>/<model>/seed<S>/last_epoch_test.json, written by
+               experiments/eval_last_epoch.py.  The centralised runner evaluated the test
+               split only at the epoch selected on validation loss, so the last epoch has
+               to be re-evaluated from its checkpoint.  A seed without that file is
+               MISSING from the table rather than silently replaced by its selected-epoch
+               number: that would mix two reporting rules in one column.
+
+--report selected restores the previous rule, for comparison.  The grid cells (bs*_lr*)
+and the sweep cells (sweep_lr*) sit in the same trees and are never matched.
 
 THE ARMS.  The network is split into a trunk (the representation) and a head (the linear
 classifier), and each half is either aggregated or kept on the client.
@@ -103,25 +117,46 @@ def _seed(path: str) -> Optional[int]:
     return int(m.group(1)) if m else None
 
 
-def fed_runs(root: str, ds: str, model: str, arm: str) -> Runs:
+def fed_acc(d: dict, report: str) -> Optional[float]:
+    """Pooled test accuracy (%) of one federated run, at the reported point."""
+    if report == "selected":
+        a = (d.get("final_metrics") or {}).get("global_test_acc")
+    else:
+        a = (d.get("last_round_metrics") or {}).get("global_test_acc")
+        if not isinstance(a, (int, float)):
+            h = (d.get("round_history") or {}).get("global_test_acc")
+            a = h[-1] if isinstance(h, list) and h else None
+    return 100.0 * float(a) if isinstance(a, (int, float)) else None
+
+
+def fed_runs(root: str, ds: str, model: str, arm: str, report: str = "last") -> Runs:
     out: Runs = {}
     for p in glob.glob(f"{root}/{ds}/{model}/{arm}/*/seed*/fl_results.json"):
         d, s = _load(p), _seed(p)
         if d is None or s is None:
             continue
-        a = (d.get("final_metrics") or {}).get("global_test_acc")
-        if isinstance(a, (int, float)):
-            out[s] = 100.0 * float(a)
+        a = fed_acc(d, report)
+        if a is not None:
+            out[s] = a
     return out
 
 
-def cen_runs(root: str, ds: str, model: str) -> Runs:
+def cen_runs(root: str, ds: str, model: str, report: str = "last") -> Runs:
     out: Runs = {}
-    for p in glob.glob(f"{root}/{ds}/{model}/seed*/centralized_results.json"):
+    if report == "selected":
+        for p in glob.glob(f"{root}/{ds}/{model}/seed*/centralized_results.json"):
+            d, s = _load(p), _seed(p)
+            if d is None or s is None:
+                continue
+            a = (d.get("test_metrics") or {}).get("accuracy")
+            if isinstance(a, (int, float)):
+                out[s] = 100.0 * float(a) if a <= 1.0 else float(a)
+        return out
+    for p in glob.glob(f"{root}/{ds}/{model}/seed*/last_epoch_test.json"):
         d, s = _load(p), _seed(p)
         if d is None or s is None:
             continue
-        a = (d.get("test_metrics") or {}).get("accuracy")
+        a = d.get("test_acc")
         if isinstance(a, (int, float)):
             out[s] = 100.0 * float(a) if a <= 1.0 else float(a)
     return out
@@ -130,8 +165,8 @@ def cen_runs(root: str, ds: str, model: str) -> Runs:
 def runs(a, ds: str, model: str, arm: str) -> Tuple[Runs, bool]:
     """(accuracy per seed, True when read from an aliased model)."""
     src = ALIAS.get((model, arm), model)
-    r = (cen_runs(a.central_root, ds, src) if arm == "CEN"
-         else fed_runs(a.root, ds, src, arm))
+    r = (cen_runs(a.central_root, ds, src, a.report) if arm == "CEN"
+         else fed_runs(a.root, ds, src, arm, a.report))
     return r, src != model
 
 
@@ -196,8 +231,9 @@ def txt_cell(mu: float, sd: float, n: int, dagger: bool = False,
 # --------------------------------------------------------------------------- #
 def print_main(a) -> None:
     arms = BASELINES + FEDERATED + CONTROL
-    print("Test accuracy, mean ± sd over seeds, at the round/epoch selected on "
-          "validation loss.")
+    print("Test accuracy, mean ± sd over seeds, at the "
+          + ("LAST round / epoch." if a.report == "last"
+             else "round / epoch selected on validation loss."))
     print("* incomplete cell\n")
     head = f"{'':30s}" + "".join(f"{ARM_NAME[x]:>13}" for x in arms)
     print(head)
@@ -411,6 +447,10 @@ def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--root", default="fl_final_v3")
     p.add_argument("--central-root", default="centralized_v3")
+    p.add_argument("--report", default="last", choices=["last", "selected"],
+                   help="'last': the model at the end of training, last round and last "
+                        "epoch. 'selected': the round/epoch with the best validation "
+                        "loss, the previous rule.")
     p.add_argument("--datasets", nargs="+", default=list(DEFAULT_DATASETS),
                    choices=list(ALL_DATASETS))
     p.add_argument("--style", default="sub", choices=["sub", "pm"],
