@@ -47,6 +47,7 @@ h1_of() {
     Cho2017)      echo 16 ;;
     Weibo2014)    echo 20 ;;
     Schirrmeister2017) echo 16 ;;
+    PhysionetMI)       echo 16 ;;
     *) echo "" ;;
   esac
 }

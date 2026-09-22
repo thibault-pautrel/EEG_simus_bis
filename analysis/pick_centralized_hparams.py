@@ -35,7 +35,7 @@ import re
 import statistics as st
 from typing import Dict, List, Optional, Tuple
 
-DATASETS = ("BNCI2014_001", "Cho2017", "Weibo2014", "Schirrmeister2017")
+DATASETS = ("BNCI2014_001", "Cho2017", "Weibo2014", "Schirrmeister2017", "PhysionetMI")
 CELL = re.compile(r"bs(?P<bs>\d+)_lr(?P<lr>[0-9.eE+-]+)$")
 
 

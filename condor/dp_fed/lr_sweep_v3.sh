@@ -103,6 +103,7 @@ arch() {
     Cho2017)           echo "16 6e-5" ;;
     Weibo2014)         echo "20 2e-5" ;;
     Schirrmeister2017) echo "16 4e-6" ;;
+    PhysionetMI)       echo "16 6e-5" ;;
     *) echo "" ;;
   esac
 }
@@ -131,6 +132,8 @@ batch_of() {
     BNCI2014_001/eegnet_nonorm)      echo "128" ;;
     Cho2017/eegnet_nonorm)           echo "16" ;;
     Weibo2014/eegnet_nonorm)         echo "32" ;;
+    PhysionetMI/spdnet)              echo "8" ;;
+    PhysionetMI/eegnet)              echo "8" ;;
     *) echo "" ;;
   esac
 }

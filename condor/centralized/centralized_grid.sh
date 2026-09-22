@@ -75,7 +75,7 @@ arch() {
     Cho2017)           echo "16 6e-5" ;;
     Weibo2014)         echo "20 2e-5" ;;
     Schirrmeister2017) echo "16 4e-6" ;;
-    PhysionetMI)       echo "16 1e-4" ;;
+    PhysionetMI)       echo "16 6e-5" ;;
     *) echo "" ;;
   esac
 }

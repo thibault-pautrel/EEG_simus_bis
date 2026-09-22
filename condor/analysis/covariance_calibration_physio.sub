@@ -1,0 +1,44 @@
+# file: condor/analysis/covariance_calibration.sub
+#
+# ReEig threshold calibration -- one condor job per dataset, 3 in total, no training.
+#
+# Produces epsilon_1 and epsilon_2 per dataset, written to
+# covariance_analysis/<dataset>/covariance_analysis.{json,txt}. depth_ablation.sh reads
+# those files, so this must finish before the depth campaign is submitted.
+#
+# epsilon_2 is taken over the eigenvalues left strictly free by epsilon_1, which is what
+# guarantees epsilon_2 > epsilon_1 -- and that inequality is what makes a second block
+# more than a congruence: with semi-orthogonal weights the spectrum after a block is
+# contained in the spectrum before it, so a non-increasing threshold leaves the second
+# ReEig acting as the identity.
+#
+# TWO-STEP SUBMIT:
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/analysis
+#     bash covariance_calibration.sh --list > combos_calib_physio.txt      # 3 lines
+#     condor_submit covariance_calibration.sub
+#
+# THEN READ, before submitting the depth campaign:
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis
+#     cat covariance_analysis/*/covariance_analysis.txt
+#
+# What to check: the "%clamp1" column, i.e. what the FIRST ReEig actually clamps after
+# the congruence. Near zero means the nonlinearity is inert on this data and the depth
+# question is moot -- the network is already a congruence followed by LogEig, and that
+# would itself be worth reporting.
+universe              = vanilla
+executable            = /bin/bash
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/analysis/covariance_calibration.sh $(D)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+#+MaxRuntime           = 3600
+# MAX_SUBJECTS=3 reproduces the setting the campaign's thresholds were calibrated with,
+# so the re-calibrated eps_1 is comparable to the one the existing runs used.
+environment = "FORCE=1 PCT=15 MAX_SUBJECTS=3"
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/analysis/logs/calib_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/analysis/logs/calib_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/analysis/logs/calib_$(Cluster).log
+queue D from combos_calib_physio.txt

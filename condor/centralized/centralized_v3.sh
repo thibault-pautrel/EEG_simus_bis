@@ -78,7 +78,7 @@ lookup_hparams() {
     Weibo2014:spdnet)         HIDDEN=20; EPS=2e-5 ;;&
     Cho2017:spdnet)           HIDDEN=16; EPS=6e-5 ;;&
     Schirrmeister2017:spdnet) HIDDEN=16; EPS=4e-6 ;;&
-    PhysionetMI:spdnet)       HIDDEN=16; EPS=1e-4 ;;&
+    PhysionetMI:spdnet)       HIDDEN=16; EPS=6e-5 ;;&
     # -- optimisation, FILL IN from the grid -----------------------------------
     # Selected on validation loss by analysis/pick_centralized_hparams.py.  The four
     # rows still commented are the ones where the grid picked an EDGE cell along a
@@ -95,6 +95,9 @@ lookup_hparams() {
     Cho2017:eegnet_nonorm)           BATCH=16; LR=1e-3 ;;
     Weibo2014:eegnet_nonorm)         BATCH=32; LR=1e-3 ;;
     Schirrmeister2017:eegnet_nonorm) BATCH=16; LR=1e-3 ;; 
+    PhysionetMI:spdnet)              BATCH=8; LR=0.003 ;;
+    PhysionetMI:eegnet)              BATCH=8; LR=0.001 ;;
+    *) ;;
     *) ;;
   esac
   case "$1" in
