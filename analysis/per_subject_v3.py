@@ -46,10 +46,12 @@ import re
 import statistics as st
 from typing import Dict, List, Optional, Tuple
 
-ALL_DATASETS = ("BNCI2014_001", "Cho2017", "Weibo2014", "Schirrmeister2017")
-DEFAULT_DATASETS = ("BNCI2014_001", "Cho2017", "Weibo2014")
+ALL_DATASETS = ("BNCI2014_001", "Cho2017", "Weibo2014", "Schirrmeister2017",
+                "PhysionetMI")
+DEFAULT_DATASETS = ("BNCI2014_001", "Cho2017", "Weibo2014", "PhysionetMI")
 DS_NAME = {"BNCI2014_001": "BNCI2014-001", "Cho2017": "Cho2017",
-           "Weibo2014": "Weibo2014", "Schirrmeister2017": "Schirrmeister2017"}
+           "Weibo2014": "Weibo2014", "Schirrmeister2017": "Schirrmeister2017",
+           "PhysionetMI": "PhysionetMI"}
 MODELS = (("spdnet", "SPDNet"), ("eegnet", "EEGNet"))
 ARMS = ("shared", "fedper", "localtrunk", "local", "shared_rnd")
 FEDERATED = ("shared", "fedper", "localtrunk")
@@ -63,7 +65,7 @@ PAIRS_LOCAL = (("shared", "local"), ("fedper", "local"), ("localtrunk", "local")
 TEX_NAME = {"shared": "Shared", "fedper": "Local head", "localtrunk": "Local trunk",
             "local": "Local only", "shared_rnd": "Random trunk"}
 DS_SHORT = {"BNCI2014_001": "BNCI", "Cho2017": "Cho", "Weibo2014": "Weibo",
-            "Schirrmeister2017": "Schirr."}
+            "Schirrmeister2017": "Schirr.", "PhysionetMI": "Physio"}
 
 SEED = re.compile(r"/seed(\d+)/")
 

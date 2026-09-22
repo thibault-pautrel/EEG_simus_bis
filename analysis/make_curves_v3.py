@@ -58,10 +58,11 @@ import os
 import statistics as st
 from typing import Dict, List, Optional, Sequence, Tuple
 
-ALL_DATASETS = ("BNCI2014_001", "Weibo2014", "Schirrmeister2017", "Cho2017")
-DEFAULT_DATASETS = ("BNCI2014_001", "Cho2017", "Weibo2014")
+ALL_DATASETS = ("BNCI2014_001", "Weibo2014", "Schirrmeister2017", "Cho2017",
+                "PhysionetMI")
+DEFAULT_DATASETS = ("BNCI2014_001", "Cho2017", "Weibo2014", "PhysionetMI")
 CHANCE = {"BNCI2014_001": 25.0, "Cho2017": 50.0,
-          "Weibo2014": 14.286, "Schirrmeister2017": 25.0}
+          "Weibo2014": 14.286, "Schirrmeister2017": 25.0, "PhysionetMI": 25.0}
 # eegnet_nonorm stays selectable with --models, but is out of the default figures.
 MODELS = {"spdnet": "SPDNet", "eegnet": "EEGNet", "eegnet_nonorm": "EEGNet, no norm."}
 DEFAULT_MODELS = ("spdnet", "eegnet")

@@ -1,0 +1,69 @@
+# file: condor/dp_fed/federated_v3.sub
+#
+# THE v3 FEDERATED CAMPAIGN -- the trunk x head factorial. 720 jobs with the defaults, no
+# DP, no GPU, one job per (dataset, model, arm, seed).
+#
+# Results go to fl_final_v3/, a separate tree, so fl_final_v2 stays intact and the two
+# protocols can be compared rather than silently mixed.
+#
+# PREREQUISITES, all three mandatory. The script refuses to run with an empty table rather
+# than falling back to a default: a fallback would let 720 jobs run at a batch size or a
+# rate nobody selected, and the output would look perfectly normal.
+#   1. condor/centralized/centralized_grid.sub has finished and batch_of() is filled from
+#      analysis/pick_centralized_hparams.py.
+#   2. condor/dp_fed/lr_sweep_v3.sub has finished and lr_of() is filled from
+#      analysis/pick_lr.py. Keep batch_of() identical to the one in lr_sweep_v3.sh, or the
+#      campaign runs at a batch size the rate was not selected for.
+#   3. condor/centralized/centralized_v3.sub has run, so there is a centralised reference
+#      to put beside the federated numbers.
+#
+# SUBMIT:
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed
+#     mkdir -p logs
+#     bash federated_v3.sh --list > combos_physio.txt
+#     condor_submit federated_v3.sub
+#
+# SUBSETS, when the pool is busy. MODELS and ARMS must be set in BOTH places, when
+# generating the list and in the job environment, or the jobs will run the defaults:
+#     ARMS="shared localtrunk" bash federated_v3.sh --list > combos_physio.txt
+#     sed -i 's/^#environment = "ARMS=.*/environment = "ARMS=shared localtrunk"/' federated_v3.sub
+#
+# SCARCE-DATA VARIANT, same rule about setting CAP in both places:
+#     CAP=50 bash federated_v3.sh --list > combos_physio.txt
+#     sed -i 's/^#environment = "CAP=50"/environment = "CAP=50"/' federated_v3.sub
+#
+# CHECK ONE RUN OF THE NEW ARM FIRST, and check the scope rather than the exit code:
+#     bash federated_v3.sh BNCI2014_001 spdnet localtrunk 7
+#     grep -m1 "PERSONAL TRUNK" \
+#       ../../fl_final_v3/BNCI2014_001/spdnet/localtrunk/projavg/seed7/run.log
+#     grep -m1 "local-TRUNK" \
+#       ../../fl_final_v3/BNCI2014_001/spdnet/localtrunk/projavg/seed7/run.log
+# The second line must show that only the classifier weight and bias are aggregated. If it
+# lists BiMap keys, the trunk is being shared and the arm is the standard one under
+# another name.
+#     python3 -c "
+#     import json; c=json.load(open('.../seed7/fl_results.json'))
+#     print(c['config']['fl_local_trunk'], c['selection']['metric'])
+#     print(c['fl_info']['n_clients'], 'hit_budget', c['selection']['hit_budget'])"
+# n_clients must read 9 on BNCI2014_001, and hit_budget False -- True means the run never
+# plateaued and ROUNDS has to go up before the number is reported.
+universe              = vanilla
+executable            = /bin/bash
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/federated_v3.sh $(D) $(M) $(ARM) $(S)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+# 1500 rounds with one local epoch each. Early stopping at patience 150 normally ends the
+# run long before, but the ceiling has to accommodate a cell that genuinely keeps moving.
+#+MaxRuntime           = 86400
+environment = "ROUNDS=3000"
+#environment = "ARMS=shared fedper localtrunk local"
+#environment = "CAP=50"
+#environment = "FORCE=1"
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/v3_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/v3_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/v3_$(Cluster).log
+queue D, M, ARM, S from combos_physio.txt

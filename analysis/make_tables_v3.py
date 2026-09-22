@@ -69,12 +69,14 @@ import re
 import statistics as st
 from typing import Dict, List, Optional, Sequence, Tuple
 
-ALL_DATASETS = ("BNCI2014_001", "Weibo2014", "Schirrmeister2017", "Cho2017")
-DEFAULT_DATASETS = ("BNCI2014_001", "Cho2017", "Weibo2014")
+ALL_DATASETS = ("BNCI2014_001", "Weibo2014", "Schirrmeister2017", "Cho2017",
+                "PhysionetMI")
+DEFAULT_DATASETS = ("BNCI2014_001", "Cho2017", "Weibo2014", "PhysionetMI")
 CHANCE = {"BNCI2014_001": 25.0, "Cho2017": 50.0,
-          "Weibo2014": 14.3, "Schirrmeister2017": 25.0}
+          "Weibo2014": 14.3, "Schirrmeister2017": 25.0, "PhysionetMI": 25.0}
 DS_NAME = {"BNCI2014_001": "BNCI2014-001", "Cho2017": "Cho2017",
-           "Weibo2014": "Weibo2014", "Schirrmeister2017": "Schirrmeister2017"}
+           "Weibo2014": "Weibo2014", "Schirrmeister2017": "Schirrmeister2017",
+           "PhysionetMI": "PhysionetMI"}
 
 # (directory, display).  Order is the row order of every table.
 # EEGNet without normalisation (eegnet_nonorm) and with its BatchNorm kept local

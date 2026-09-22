@@ -116,7 +116,7 @@ def plot(summary: pd.DataFrame, gap: pd.DataFrame, out: str, metric: str):
                 ax.errorbar(s["frac"], s["mean"], yerr=s["std"], capsize=3,
                             label=arm, **style[arm])
             ax.set_title(f"{d} / {m}", fontsize=10)
-            ax.set_xticks([0.25, 0.5, 0.75, 1.0])
+            ax.set_xticks(sorted(summary["frac"].unique()))
             ax.grid(alpha=0.3)
             if j == 0:
                 ax.set_ylabel(metric)
@@ -141,7 +141,7 @@ def plot(summary: pd.DataFrame, gap: pd.DataFrame, out: str, metric: str):
                             marker="o", label=m)
         ax.axhline(0, color="k", lw=0.8)
         ax.set_title(d, fontsize=10)
-        ax.set_xticks([0.25, 0.5, 0.75, 1.0])
+        ax.set_xticks(sorted(gap["frac"].unique()))
         ax.set_xlabel("fraction of training data per client")
         ax.grid(alpha=0.3)
     axes[0][0].set_ylabel("fedper - local (paired by seed)")

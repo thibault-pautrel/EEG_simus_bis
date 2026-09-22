@@ -144,6 +144,8 @@ lr_of() {
     BNCI2014_001/eegnet_nonorm)      echo "0.01" ;;
     Cho2017/eegnet_nonorm)           echo "0.003" ;;
     Weibo2014/eegnet_nonorm)         echo "0.01" ;;
+    PhysionetMI/spdnet)              echo "0.01" ;;
+    PhysionetMI/eegnet)              echo "0.003" ;;
     BNCI2014_001/eegnet)             echo "0.01" ;;
     BNCI2014_001/eegnet_fedbn)       echo "0.003" ;;
     Weibo2014/eegnet_fedbn)          echo "0.003" ;;

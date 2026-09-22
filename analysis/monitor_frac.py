@@ -77,19 +77,25 @@ def status_of(path: str, stale_min: float):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--root", default=os.path.join(BASE, "fl_final_v3"))
-    p.add_argument("--combos", default=os.path.join(BASE, "condor/dp_fed/frac_combos.txt"))
+    p.add_argument("--combos", nargs="+",
+                   default=[os.path.join(BASE, "condor/dp_fed/frac_combos.txt"),
+                            os.path.join(BASE, "condor/dp_fed/frac10_combos.txt")])
     p.add_argument("--stale-min", type=float, default=30.0,
                    help="Minutes without a write to run.log before a job counts as stale.")
     p.add_argument("--show", nargs="*", default=["running", "failed", "stale"],
                    help="Statuses whose jobs are listed one by one.")
     args = p.parse_args()
 
-    combos = []
-    with open(args.combos) as fh:
-        for line in fh:
-            parts = line.split()
-            if len(parts) == 5:
-                combos.append(tuple(parts))
+    combos, seen = [], set()
+    for path in args.combos:
+        if not os.path.isfile(path):
+            continue
+        with open(path) as fh:
+            for line in fh:
+                parts = tuple(line.split())
+                if len(parts) == 5 and parts not in seen:
+                    seen.add(parts)
+                    combos.append(parts)
 
     groups = defaultdict(Counter)
     total = Counter()
