@@ -3,25 +3,27 @@
 """
 All v3 tables: the trunk x head campaign, its baselines, and the BatchNorm control.
 
-WHAT IS REPORTED: THE LAST ROUND, AND THE LAST EPOCH (--report last, the default).
-The model at the end of training, with no selection step.  The end itself is set by the
-stopping rule, 150 rounds or epochs without a better validation loss, so the test split
-never decides anything.  Reporting the selected round instead put some cells up to ten
-points below their own learning curve: the validation loss can reach its minimum early
-and then climb while the accuracy keeps rising, because the model grows confident faster
-than it grows accurate.
+WHAT IS REPORTED.
+  federated runs, local only included (--report last, the default): the LAST round, i.e.
+      the model at the end of training, with no selection step.  The end is set by the
+      stopping rule, 150 rounds without a better validation loss, so the test split never
+      decides anything.  In local only each client stops on its own validation loss and
+      is evaluated with its final model; the run ends when the last client has stopped.
+      Reporting the selected round instead put some cells up to ten points below their
+      own learning curve: the validation loss can reach its minimum early and then climb
+      while the accuracy keeps rising, because the model grows confident faster than it
+      grows accurate.
+  centralised: always the epoch with the best validation loss, the checkpoint the
+      centralised runner evaluated on the test split.
 
   federated    fl_final_v3/<ds>/<model>/<arm>/<agg>/seed<S>/fl_results.json,
                field `last_round_metrics.global_test_acc` (fallback: the last entry of
                `round_history.global_test_acc`).
-  centralised  centralized_v3/<ds>/<model>/seed<S>/last_epoch_test.json, written by
-               experiments/eval_last_epoch.py.  The centralised runner evaluated the test
-               split only at the epoch selected on validation loss, so the last epoch has
-               to be re-evaluated from its checkpoint.  A seed without that file is
-               MISSING from the table rather than silently replaced by its selected-epoch
-               number: that would mix two reporting rules in one column.
+  centralised  centralized_v3/<ds>/<model>/seed<S>/centralized_results.json,
+               field `test_metrics.accuracy`.
 
---report selected restores the previous rule, for comparison.  The grid cells (bs*_lr*)
+--report selected puts the federated runs at the round selected on validation loss, for
+comparison; it does not touch the centralised column.  The grid cells (bs*_lr*)
 and the sweep cells (sweep_lr*) sit in the same trees and are never matched.
 
 THE ARMS.  The network is split into a trunk (the representation) and a head (the linear
@@ -58,6 +60,8 @@ Standard library only.
     python3 analysis/make_tables_v3.py --check
     python3 analysis/make_tables_v3.py --tex paper_tabs
     python3 analysis/make_tables_v3.py --tex paper_tabs --bn      # adds tab_bn.tex
+    python3 analysis/make_tables_v3.py --models eegnet eegnet_nonorm --tex paper_tabs_nonorm
+    python3 analysis/make_tables_v3.py --arms CEN shared fedper localtrunk local shared_rnd
 """
 from __future__ import annotations
 
@@ -69,30 +73,49 @@ import re
 import statistics as st
 from typing import Dict, List, Optional, Sequence, Tuple
 
-ALL_DATASETS = ("BNCI2014_001", "Weibo2014", "Schirrmeister2017", "Cho2017",
+ALL_DATASETS = ("BNCI2014_001", "Weibo2014", "Cho2017", "Schirrmeister2017",
                 "PhysionetMI")
-DEFAULT_DATASETS = ("BNCI2014_001", "Cho2017", "Weibo2014", "PhysionetMI")
-CHANCE = {"BNCI2014_001": 25.0, "Cho2017": 50.0,
-          "Weibo2014": 14.3, "Schirrmeister2017": 25.0, "PhysionetMI": 25.0}
+DEFAULT_DATASETS = ALL_DATASETS
+CHANCE = {"BNCI2014_001": 25.0, "Cho2017": 50.0, "Weibo2014": 14.3,
+          "Schirrmeister2017": 25.0, "PhysionetMI": 25.0}
 DS_NAME = {"BNCI2014_001": "BNCI2014-001", "Cho2017": "Cho2017",
            "Weibo2014": "Weibo2014", "Schirrmeister2017": "Schirrmeister2017",
            "PhysionetMI": "PhysionetMI"}
 
 # (directory, display).  Order is the row order of every table.
-# EEGNet without normalisation (eegnet_nonorm) and with its BatchNorm kept local
-# (eegnet_fedbn) were run as controls and are out of the tables.  Their runs are
-# untouched; add a row back here to read them.
-MODELS: Tuple[Tuple[str, str], ...] = (
+# Every model the tables can read.  The paper tables show the first two; EEGNet without
+# normalisation is a control, shown only when asked for with --models.  The FedBN
+# control (eegnet_fedbn) is read by the --bn decomposition only.
+ALL_MODELS: Tuple[Tuple[str, str], ...] = (
     ("spdnet", "SPDNet"),
     ("eegnet", "EEGNet"),
+    ("eegnet_nonorm", "EEGNet, no norm."),
 )
+MODELS: Tuple[Tuple[str, str], ...] = ALL_MODELS[:2]
 
-BASELINES = ("CEN", "local")
+# Column groups, in the order the tables print them: the federated configurations first,
+# then the frozen-trunk control, then the baselines.  --arms selects which columns appear;
+# the default is the paper's, centralised, shared and local head.
 FEDERATED = ("shared", "fedper", "localtrunk")
 CONTROL = ("shared_rnd",)
-ARM_NAME = {"CEN": "centralised", "local": "local", "shared": "shared",
-            "fedper": "FedPer", "localtrunk": "local trunk",
-            "shared_rnd": "random trunk"}
+BASELINES = ("CEN", "local")
+ALL_ARMS = FEDERATED + CONTROL + BASELINES
+DEFAULT_ARMS = ("shared", "fedper", "CEN")
+ARM_NAME = {"CEN": "Central.", "local": "Local only", "shared": "Shared",
+            "fedper": "Local head", "localtrunk": "Local trunk",
+            "shared_rnd": "Random trunk"}
+
+
+def chosen(a, group=ALL_ARMS):
+    """Arms selected with --arms, in table order, restricted to one group."""
+    return [x for x in ALL_ARMS if x in a.arms and x in group]
+
+
+def fed_pairs(a):
+    """(x, y) pairs among the selected federated arms: every later arm minus every
+    earlier one, e.g. local head - shared."""
+    fed = chosen(a, FEDERATED)
+    return [(x, y) for i, y in enumerate(fed) for x in fed[i + 1:]]
 
 # Cells read from another model directory.  Empty now that the FedBN rows are gone; kept
 # so the reading code stays unchanged if an aliased row is ever added back.
@@ -167,8 +190,8 @@ def cen_runs(root: str, ds: str, model: str, report: str = "last") -> Runs:
 def runs(a, ds: str, model: str, arm: str) -> Tuple[Runs, bool]:
     """(accuracy per seed, True when read from an aliased model)."""
     src = ALIAS.get((model, arm), model)
-    # The baselines keep their selected point, the epoch or round with the best
-    # validation loss.  Only the federated arms follow --report.
+    # The centralised baseline keeps its selected epoch; every federated run, local only
+    # included, follows --report.
     rep = "selected" if arm == "CEN" else a.report
     r = (cen_runs(a.central_root, ds, src, rep) if arm == "CEN"
          else fed_runs(a.root, ds, src, arm, rep))
@@ -235,10 +258,10 @@ def txt_cell(mu: float, sd: float, n: int, dagger: bool = False,
 #  Console views
 # --------------------------------------------------------------------------- #
 def print_main(a) -> None:
-    arms = BASELINES + FEDERATED + CONTROL
-    print("Test accuracy, mean ± sd over seeds.  Federated arms: "
+    arms = chosen(a)
+    print("Test accuracy, mean ± sd over seeds.  Federated runs, local only included: "
           + ("last round" if a.report == "last" else "round selected on validation loss")
-          + ".  Centralised and local: point selected on validation loss.")
+          + ".  Centralised: epoch selected on validation loss.")
     print("* incomplete cell\n")
     head = f"{'':30s}" + "".join(f"{ARM_NAME[x]:>13}" for x in arms)
     print(head)
@@ -249,9 +272,9 @@ def print_main(a) -> None:
             cells = {x: runs(a, ds, m, x) for x in arms}
             if not any(r for r, aliased in cells.values() if not aliased):
                 continue
-            fed = {x: summary(cells[x][0])[0] for x in FEDERATED}
+            fed = {x: summary(cells[x][0])[0] for x in chosen(a, FEDERATED)}
             fed = {k: v for k, v in fed.items() if v == v}
-            best = max(fed, key=fed.get) if fed else None
+            best = max(fed, key=fed.get) if len(fed) > 1 else None
             line = f"  {disp:28s}"
             for x in arms:
                 mu, sd, n = summary(cells[x][0])
@@ -262,18 +285,19 @@ def print_main(a) -> None:
 
 
 def contrasts(a, ds: str, m: str):
-    r = {x: runs(a, ds, m, x)[0] for x in FEDERATED}
-    return (paired(r["fedper"], r["shared"]),
-            paired(r["localtrunk"], r["shared"]),
-            paired(r["localtrunk"], r["fedper"]))
+    r = {x: runs(a, ds, m, x)[0] for x in chosen(a, FEDERATED)}
+    return [paired(r[x], r[y]) for x, y in fed_pairs(a)]
 
 
 def print_contrasts(a) -> None:
+    pairs = fed_pairs(a)
+    if not pairs:
+        return
     print("Paired differences between the federated arms, mean ± sd over matched "
           "seeds.")
     print("(u) = fewer than two matching seeds, unpaired difference of means.\n")
-    print(f"{'':30s}{'FedPer-shared':>16}{'loc.trunk-shared':>18}"
-          f"{'loc.trunk-FedPer':>18}")
+    print(f"{'':30s}" + "".join(f"{ARM_NAME[x] + ' - ' + ARM_NAME[y]:>26}"
+                                for x, y in pairs))
     for ds in a.datasets:
         print(f"{DS_NAME[ds]}")
         for m, disp in MODELS:
@@ -283,10 +307,10 @@ def print_contrasts(a) -> None:
             line = f"  {disp:28s}"
             for mu, sd, n, p in c:
                 if not n:
-                    line += f"{'--':>17}"
+                    line += f"{'--':>26}"
                 else:
                     s = f"{mu:+5.1f}" + (f"±{sd:4.1f}" if sd == sd else "     ")
-                    line += f"{s + ('' if p else '(u)'):>17}"
+                    line += f"{s + ('' if p else '(u)'):>26}"
             print(line)
         print()
 
@@ -321,7 +345,7 @@ def print_bn(a) -> None:
 
 
 def check(a) -> int:
-    arms = BASELINES + FEDERATED + CONTROL
+    arms = chosen(a)
     print("seeds found per cell (aliased cells read from eegnet)\n")
     print(f"{'':32s}" + "".join(f"{x[:10]:>11}" for x in arms))
     for ds in a.datasets:
@@ -338,45 +362,60 @@ def check(a) -> int:
 #  LaTeX fragments
 # --------------------------------------------------------------------------- #
 def tex_main(a) -> str:
-    arms = BASELINES + FEDERATED + CONTROL
+    arms = chosen(a)
     ncol = 1 + len(arms)
+    groups = [(lbl, chosen(a, g)) for lbl, g in
+              (("federated", FEDERATED), ("control", CONTROL), ("baselines", BASELINES))]
+    groups = [(lbl, g) for lbl, g in groups if g]
+    head, rules, col = [], [], 2
+    for i, (lbl, g) in enumerate(groups):
+        head.append(f"\\multicolumn{{{len(g)}}}{{c}}{{{lbl}}}")
+        trim = "lr" if 0 < i < len(groups) - 1 else ("r" if i == 0 else "l")
+        if len(groups) == 1:
+            trim = "lr"
+        rules.append(f"\\cmidrule({trim}){{{col}-{col + len(g) - 1}}}")
+        col += len(g)
     L = ["% generated by analysis/make_tables_v3.py -- do not edit by hand",
-         "% needs booktabs.  bold = best of the three federated arms in the row;",
+         "% needs booktabs.  bold = best of the federated configurations in the row;",
          "% * = fewer than ten seeds.",
          "\\begin{tabular}{@{}l" + "c" * len(arms) + "@{}}",
          "\\toprule",
-         " & \\multicolumn{2}{c}{baselines} & \\multicolumn{3}{c}{federated}"
-         " & control \\\\",
-         "\\cmidrule(lr){2-3}\\cmidrule(lr){4-6}\\cmidrule(l){7-7}",
+         " & " + " & ".join(head) + " \\\\",
+         "".join(rules),
          " & " + " & ".join(ARM_NAME[x] for x in arms) + " \\\\"]
     for ds in a.datasets:
-        L.append("\\midrule")
-        L.append(f"\\multicolumn{{{ncol}}}{{@{{}}l}}{{\\emph{{{DS_NAME[ds]}}}, "
-                 f"chance {CHANCE[ds]:.1f}}} \\\\")
+        rows = []
         for m, disp in MODELS:
             cells = {x: runs(a, ds, m, x) for x in arms}
             if not any(r for r, aliased in cells.values() if not aliased):
                 continue
-            fed = {x: summary(cells[x][0])[0] for x in FEDERATED}
+            fed = {x: summary(cells[x][0])[0] for x in chosen(a, FEDERATED)}
             fed = {k: v for k, v in fed.items() if v == v}
-            best = max(fed, key=fed.get) if fed else None
+            best = max(fed, key=fed.get) if len(fed) > 1 else None
             row = disp
             for x in arms:
                 mu, sd, n = summary(cells[x][0])
                 row += " & " + tex_cell(mu, sd, n, a.style, bold=(x == best),
                                         dagger=cells[x][1])
-            L.append(row + " \\\\")
+            rows.append(row + " \\\\")
+        if rows:
+            L.append("\\midrule")
+            L.append(f"\\multicolumn{{{ncol}}}{{@{{}}l}}{{\\emph{{{DS_NAME[ds]}}}, "
+                     f"chance {CHANCE[ds]:.1f}}} \\\\")
+            L += rows
     L += ["\\bottomrule", "\\end{tabular}"]
     return "\n".join(L) + "\n"
 
 
 def tex_contrasts(a) -> str:
+    pairs = fed_pairs(a)
     L = ["% generated by analysis/make_tables_v3.py -- do not edit by hand",
          "% paired differences over matched seeds, mean with s.d. as subscript;",
          "% u = unpaired (fewer than two matching seeds).",
-         "\\begin{tabular}{@{}lccc@{}}",
+         "\\begin{tabular}{@{}l" + "c" * len(pairs) + "@{}}",
          "\\toprule",
-         " & FedPer $-$ shared & local trunk $-$ shared & local trunk $-$ FedPer \\\\"]
+         " & " + " & ".join(f"{ARM_NAME[x]} $-$ {ARM_NAME[y]}" for x, y in pairs)
+         + " \\\\"]
     for ds in a.datasets:
         rows = []
         for m, disp in MODELS:
@@ -386,7 +425,8 @@ def tex_contrasts(a) -> str:
             rows.append(disp + " & " + " & ".join(tex_diff(*x) for x in c) + " \\\\")
         if rows:
             L.append("\\midrule")
-            L.append(f"\\multicolumn{{4}}{{@{{}}l}}{{\\emph{{{DS_NAME[ds]}}}}} \\\\")
+            L.append(f"\\multicolumn{{{1 + len(pairs)}}}{{@{{}}l}}"
+                     f"{{\\emph{{{DS_NAME[ds]}}}}} \\\\")
             L += rows
     L += ["\\bottomrule", "\\end{tabular}"]
     return "\n".join(L) + "\n"
@@ -414,8 +454,9 @@ def tex_bn(a) -> str:
 
 def emit_tex(a) -> int:
     os.makedirs(a.tex, exist_ok=True)
-    frags = {"tab_main.tex": tex_main(a),
-             "tab_contrasts.tex": tex_contrasts(a)}
+    frags = {"tab_main.tex": tex_main(a)}
+    if fed_pairs(a):
+        frags["tab_contrasts.tex"] = tex_contrasts(a)
     if a.bn:
         frags["tab_bn.tex"] = tex_bn(a)
     else:
@@ -449,13 +490,21 @@ def emit_tex(a) -> int:
 
 # --------------------------------------------------------------------------- #
 def main() -> int:
+    global MODELS
     p = argparse.ArgumentParser()
     p.add_argument("--root", default="fl_final_v3")
     p.add_argument("--central-root", default="centralized_v3")
+    p.add_argument("--arms", nargs="+", default=list(DEFAULT_ARMS),
+                   choices=list(ALL_ARMS),
+                   help="columns to show; the default is the paper's, shared, local "
+                        "head and centralised")
+    p.add_argument("--models", nargs="+", default=[m for m, _ in MODELS],
+                   choices=[m for m, _ in ALL_MODELS],
+                   help="rows to read; the default is the paper's, SPDNet and EEGNet")
     p.add_argument("--report", default="last", choices=["last", "selected"],
-                   help="'last': the model at the end of training, last round and last "
-                        "epoch. 'selected': the round/epoch with the best validation "
-                        "loss, the previous rule.")
+                   help="federated runs, local only included: 'last' round (default) or "
+                        "round 'selected' on validation loss.  The centralised column "
+                        "always keeps its selected epoch.")
     p.add_argument("--datasets", nargs="+", default=list(DEFAULT_DATASETS),
                    choices=list(ALL_DATASETS))
     p.add_argument("--style", default="sub", choices=["sub", "pm"],
@@ -470,6 +519,7 @@ def main() -> int:
     p.add_argument("--check", action="store_true",
                    help="count the seeds found per cell instead of printing numbers")
     a = p.parse_args()
+    MODELS = tuple(md for md in ALL_MODELS if md[0] in a.models)
 
     if a.check:
         return check(a)

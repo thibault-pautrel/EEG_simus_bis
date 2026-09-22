@@ -46,13 +46,16 @@ import re
 import statistics as st
 from typing import Dict, List, Optional, Tuple
 
-ALL_DATASETS = ("BNCI2014_001", "Cho2017", "Weibo2014", "Schirrmeister2017",
+ALL_DATASETS = ("BNCI2014_001", "Weibo2014", "Cho2017", "Schirrmeister2017",
                 "PhysionetMI")
-DEFAULT_DATASETS = ("BNCI2014_001", "Cho2017", "Weibo2014", "PhysionetMI")
+DEFAULT_DATASETS = ALL_DATASETS
 DS_NAME = {"BNCI2014_001": "BNCI2014-001", "Cho2017": "Cho2017",
            "Weibo2014": "Weibo2014", "Schirrmeister2017": "Schirrmeister2017",
            "PhysionetMI": "PhysionetMI"}
-MODELS = (("spdnet", "SPDNet"), ("eegnet", "EEGNet"))
+# The paper shows SPDNet and EEGNet; EEGNet without normalisation is a control, read only
+# when asked for with --models.
+MODELS = (("spdnet", "SPDNet"), ("eegnet", "EEGNet"),
+          ("eegnet_nonorm", "EEGNet, no norm."))
 ARMS = ("shared", "fedper", "localtrunk", "local", "shared_rnd")
 FEDERATED = ("shared", "fedper", "localtrunk")
 ARM_NAME = {"shared": "shared", "fedper": "FedPer", "localtrunk": "loc.trunk",
@@ -62,6 +65,13 @@ PAIRS = (("fedper", "shared"), ("localtrunk", "shared"), ("localtrunk", "fedper"
 # Each federated configuration against the purely local baseline: does exchanging
 # anything at all beat not exchanging anything, subject by subject?
 PAIRS_LOCAL = (("shared", "local"), ("fedper", "local"), ("localtrunk", "local"))
+DEFAULT_ARMS = ("shared", "fedper")
+SELECTED = set(DEFAULT_ARMS)          # set from --arms in main()
+
+
+def _keep(pairs):
+    """The pairs whose two arms are both selected with --arms."""
+    return tuple((x, y) for x, y in pairs if x in SELECTED and y in SELECTED)
 TEX_NAME = {"shared": "Shared", "fedper": "Local head", "localtrunk": "Local trunk",
             "local": "Local only", "shared_rnd": "Random trunk"}
 DS_SHORT = {"BNCI2014_001": "BNCI", "Cho2017": "Cho", "Weibo2014": "Weibo",
@@ -116,7 +126,7 @@ def read_cell(root: str, ds: str, model: str, arm: str) -> Cell:
         m = SEED.search(p)
         if d is None or m is None:
             continue
-        # The local baseline keeps its selected round; the federated arms follow --report.
+        # --local-report sets the point read for local only; the other arms follow --report.
         accs = _per_client(d, LOCAL_REPORT if arm == "local" else REPORT)
         subs = (d.get("fl_info") or {}).get("client_subjects")
         if not isinstance(accs, list) or not isinstance(subs, list) \
@@ -177,8 +187,8 @@ def print_sizes(a) -> None:
               f"total {sum(per):.0f}")
         moving = [s for s in subjects if len(sizes[s]) > 1]
         if moving:
-            print(f"  NOTE: the count varies across runs for {len(moving)} subject(s): "
-                  + ", ".join(moving) + ". The split is not identical everywhere.")
+            print(f"  (varies with the seed for {len(moving)} subject(s): the split is "
+                  "drawn at random over all subjects pooled, once per seed)")
 
 
 def subject_means(cell: Cell) -> Dict[str, float]:
@@ -213,7 +223,8 @@ def print_dataset(a, ds: str) -> None:
     for m, disp in MODELS:
         if m not in a.models:
             continue
-        cells = {x: read_cell(a.root, ds, m, x) for x in ARMS}
+        cells = {x: (read_cell(a.root, ds, m, x) if x in SELECTED else {})
+                 for x in ARMS}
         if not any(cells[x] for x in FEDERATED if (m, x) not in ALIAS):
             continue
         subjects = sorted({s for c in cells.values() for s in c}, key=_sort_key)
@@ -246,7 +257,7 @@ def print_dataset(a, ds: str) -> None:
         print(row + "   (subjects weighted equally)")
         print("  best federated arm per subject: "
               + ", ".join(f"{ARM_NAME[k]} {v}" for k, v in best_count.most_common()))
-        for x, y in PAIRS + PAIRS_LOCAL:
+        for x, y in _keep(PAIRS + PAIRS_LOCAL):
             if cells[x] and cells[y]:
                 g, e, n = wins(cells[x], cells[y])
                 p = sign_test(g, n - e)
@@ -297,7 +308,9 @@ def write_tex(a, outdir: str) -> None:
 
     n_subj = {}
     rows = []
-    for block in (PAIRS, PAIRS_LOCAL):
+    for block in (_keep(PAIRS), _keep(PAIRS_LOCAL)):
+        if not block:
+            continue
         rows.append(None)                                 # a rule between the blocks
         for x, y in block:
             parts = []
@@ -341,13 +354,16 @@ def main() -> int:
     p.add_argument("--root", default="fl_final_v3")
     p.add_argument("--datasets", nargs="+", default=list(DEFAULT_DATASETS),
                    choices=list(ALL_DATASETS))
-    p.add_argument("--models", nargs="+", default=[m for m, _ in MODELS],
+    p.add_argument("--arms", nargs="+", default=list(DEFAULT_ARMS), choices=list(ARMS),
+                   help="configurations to read and compare; the default is the paper's, "
+                        "shared and local head")
+    p.add_argument("--models", nargs="+", default=["spdnet", "eegnet"],
                    choices=[m for m, _ in MODELS])
     p.add_argument("--report", default="last", choices=["last", "selected"],
                    help="last round (default) or round selected on validation loss")
     p.add_argument("--local-report", default="last", choices=["last", "selected"],
-                   help="point read for the local-only baseline. 'last' (default) is "
-                        "the rule of every federated run and of the results table")
+                   help="point read for the local-only baseline. 'last' (default) is the "
+                        "rule of every federated run and of the results table")
     p.add_argument("--csv", default=None,
                    help="write every (dataset, model, arm, subject, seed) accuracy")
     p.add_argument("--sizes", action="store_true",
@@ -355,9 +371,10 @@ def main() -> int:
     p.add_argument("--tex", default=None,
                    help="write tab_subjects.tex (win counts) to this directory")
     a = p.parse_args()
-    global REPORT, LOCAL_REPORT
+    global REPORT, LOCAL_REPORT, SELECTED
     REPORT = a.report
     LOCAL_REPORT = a.local_report
+    SELECTED = set(a.arms)
 
     if a.sizes:
         print_sizes(a)
