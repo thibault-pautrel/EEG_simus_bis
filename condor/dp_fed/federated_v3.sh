@@ -72,6 +72,12 @@ LOCAL_EPOCHS=1             # fixed for the whole campaign, never swept
 CAP=${CAP:-0}
 CAP_SUFFIX=""; [ "$CAP" -gt 0 ] && CAP_SUFFIX="_cap${CAP}"
 
+# Data-fraction sweep.  FRACS="0.25 0.5 0.75" makes --list emit a 5th column, and each
+# run keeps that fraction of its TRAINING trials under an `_fracNN` arm name.  Subsets are
+# stratified and nested across fractions.  Exclusive with CAP.
+FRACS=${FRACS:-}
+if [ -n "$FRACS" ] && [ "$CAP" -gt 0 ]; then echo "FATAL: CAP and FRACS are exclusive"; exit 1; fi
+
 # ---- the protocol, identical centralised and federated ---------------------
 SELECT=${SELECT:-val_loss}
 SCHED=plateau
@@ -156,12 +162,18 @@ arm_applies() {                     # $1 = model, $2 = arm
 }
 
 emit_combos() {
-  local d m a s
+  local d m a s f
   for d in "${DATASETS[@]}"; do
     for m in ${MODELS}; do
       for a in ${ARMS}; do
         arm_applies "$m" "$a" || continue
-        for s in "${SEEDS[@]}"; do echo "$d $m $a $s"; done
+        for s in "${SEEDS[@]}"; do
+          if [ -n "$FRACS" ]; then
+            for f in $FRACS; do echo "$d $m $a $s $f"; done
+          else
+            echo "$d $m $a $s"
+          fi
+        done
       done
     done
   done
@@ -226,7 +238,7 @@ arm_args() {                        # $1 = arm, $2 = model
 }
 
 run_one() {
-  local DATASET="$1" MODEL="$2" ARM="$3" SEED="$4"
+  local DATASET="$1" MODEL="$2" ARM="$3" SEED="$4" FRAC="${5:-}"
 
   arm_applies "$MODEL" "$ARM" || {
     echo "SKIP  ${DATASET} ${MODEL} ${ARM}: identical to the eegnet run of the same arm"
@@ -261,12 +273,19 @@ run_one() {
     [ "$BC" -lt "$B" ] && B="$BC"
   fi
 
-  local OUT="$RESULTS_ROOT/${DATASET}/${MODEL}/${ARM}${CAP_SUFFIX}/${AGG}/seed${SEED}"
+  local SUFFIX="$CAP_SUFFIX" FRAC_ARGS=()
+  if [ -n "$FRAC" ]; then
+    [ "$CAP" -gt 0 ] && { echo "FATAL: CAP and FRAC are exclusive"; return 1; }
+    SUFFIX="_frac$(awk -v f="$FRAC" 'BEGIN{printf "%d", f*100+0.5}')"
+    FRAC_ARGS=(--train-fraction-per-client "$FRAC")
+  fi
+
+  local OUT="$RESULTS_ROOT/${DATASET}/${MODEL}/${ARM}${SUFFIX}/${AGG}/seed${SEED}"
   mkdir -p "$OUT"
   if [ -z "${FORCE:-}" ] && [ -f "$OUT/fl_results.json" ]; then
-    echo "SKIP  ${DATASET} ${MODEL}/${ARM}${CAP_SUFFIX} seed=${SEED}"; return 0
+    echo "SKIP  ${DATASET} ${MODEL}/${ARM}${SUFFIX} seed=${SEED}"; return 0
   fi
-  echo "RUN   ${DATASET} ${MODEL}/${ARM}${CAP_SUFFIX} seed=${SEED}"
+  echo "RUN   ${DATASET} ${MODEL}/${ARM}${SUFFIX} seed=${SEED}"
   echo "      B=${B} lr=${LR} spc=${SPC} T=${ROUNDS} select=${SELECT}  $(date -Is)"
 
   python experiments/run_federated_experiment.py \
@@ -279,7 +298,7 @@ run_one() {
     --lr-schedule "$SCHED" --lr-min "$LR_MIN" \
     --lr-plateau-patience "$PATIENCE" --lr-plateau-factor "$PLATEAU_FACTOR" \
     --early-stop-patience "$STOP" \
-    "${MODEL_ARGS[@]}" "${ARM_ARGS[@]}" "${CAP_ARGS[@]}" \
+    "${MODEL_ARGS[@]}" "${ARM_ARGS[@]}" "${CAP_ARGS[@]}" "${FRAC_ARGS[@]}" \
     --experiment-name "v3_${DATASET}" \
     --save-dir "$OUT" > "$OUT/run.log" 2>&1
   local rc=$?
@@ -288,14 +307,14 @@ run_one() {
   return $rc
 }
 
-if [ "$#" -eq 4 ]; then run_one "$1" "$2" "$3" "$4"; exit $?; fi
+if [ "$#" -eq 4 ] || [ "$#" -eq 5 ]; then run_one "$@"; exit $?; fi
 
 N=$(emit_combos | wc -l)
 echo "=== v3 campaign -> ${RESULTS_ROOT}   ${N} runs   T=${ROUNDS}  $(date -Is) ==="
 rc=0; i=0
-while read -r D M A S; do
+while read -r D M A S F; do
   i=$((i+1)); echo "[$i/$N]"
-  run_one "$D" "$M" "$A" "$S" || rc=$?
+  run_one "$D" "$M" "$A" "$S" ${F:+"$F"} || rc=$?
 done < <(emit_combos)
 echo "DONE rc=$rc"
 exit "$rc"

@@ -171,6 +171,16 @@ def run_federated_experiment(
         from federated.subsample import cap_client_train
         cap_client_train(clients, cap, config.seed, verbose=verbose)
 
+    frac = float(getattr(config, "fl_train_fraction_per_client", 1.0) or 1.0)
+    if not 0.0 < frac <= 1.0:
+        raise ValueError(f"train fraction must be in (0, 1], got {frac}")
+    if frac < 1.0:
+        if cap > 0:
+            raise ValueError("--max-train-per-client and --train-fraction-per-client "
+                             "are exclusive")
+        from federated.subsample import fraction_client_train
+        fraction_client_train(clients, frac, config.seed, verbose=verbose)
+
     # n_channels / n_timepoints / sampling_rate are shared across clients; the label
     # space is not (see _global_n_classes).
     data_info = clients[0].info
@@ -551,6 +561,10 @@ def _build_arg_parser():
                         "validation and test are untouched. The subset depends only on "
                         "the seed and the client index, so every arm and the tangent "
                         "baseline see exactly the same trials.")
+    p.add_argument("--train-fraction-per-client", type=float, default=1.0,
+                   help="Keep this fraction of each client's training trials (1.0 = "
+                        "all). Stratified by class, nested across fractions, "
+                        "deterministic in (seed, client index).")
     p.add_argument("--freeze-trunk", dest="freeze_trunk", action="store_true",
                    help="Pin the feature extractor at its initialisation and train only "
                         "the classifier head. The random-feature control: it measures how "
@@ -671,6 +685,7 @@ def main():
         local_fc_mode=args.local_fc_mode,
         fl_freeze_trunk=args.freeze_trunk,
         fl_max_train_per_client=args.max_train_per_client,
+        fl_train_fraction_per_client=args.train_fraction_per_client,
         spdnet_hidden_dims=args.hidden_dims,
         spdnet_epsilons=args.epsilons,
         spdnet_track_clipping=args.track_clipping,

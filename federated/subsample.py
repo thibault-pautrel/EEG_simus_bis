@@ -122,3 +122,63 @@ def cap_client_train(clients: Sequence[Any], cap: int, seed: int,
                 counts = {c: kept.count(c) for c in sorted(set(labels))}
                 msg += f"  classes {counts}"
             print(msg)
+def fraction_indices(n: int, frac: float, seed: int, client_index: int,
+                     labels: Optional[Sequence[int]] = None) -> Sequence[int]:
+    """Indices kept for one client when keeping a FRACTION of its training trials.
+
+    Stratified: each class keeps round(frac * n_c) trials, at least one.  NESTED across
+    fractions: each class pool is shuffled once from (seed, client_index), and a prefix is
+    kept, so the 25% subset is contained in the 50% one, itself in the 75% one.
+    """
+    if frac >= 1.0:
+        return range(n)
+    rng = random.Random(1000 * int(seed) + int(client_index))
+    if labels is None or len(labels) != n:
+        perm = list(range(n))
+        rng.shuffle(perm)
+        return sorted(perm[:max(1, int(round(frac * n)))])
+    by_class: dict = {}
+    for i, c in enumerate(labels):
+        by_class.setdefault(c, []).append(i)
+    kept: List[int] = []
+    for c in sorted(by_class):
+        pool = list(by_class[c])
+        rng.shuffle(pool)
+        kept.extend(pool[:max(1, int(round(frac * len(pool))))])
+    return sorted(kept)
+
+
+def fraction_client_train(clients: Sequence[Any], frac: float, seed: int,
+                          verbose: bool = True) -> None:
+    """Keep a fraction of every client's training trials, in place.
+
+    Same contract as cap_client_train: n_samples is updated, the batch size is kept
+    (clamped to the subset size).
+    """
+    if frac >= 1.0:
+        return
+    from torch.utils.data import DataLoader, Subset
+
+    for i, c in enumerate(clients):
+        loader = getattr(c, "train_loader", None)
+        if loader is None:
+            continue
+        ds = loader.dataset
+        labels = dataset_labels(ds)
+        if labels is None and verbose:
+            print(f"[frac] client {i}: labels not readable, UNSTRATIFIED draw")
+        idx = fraction_indices(len(ds), frac, seed, i, labels)
+        if len(idx) == len(ds):
+            continue
+        batch = min(int(getattr(loader, "batch_size", 32) or 32), len(idx))
+        c.train_loader = DataLoader(Subset(ds, list(idx)), batch_size=batch,
+                                    shuffle=True, drop_last=False)
+        if hasattr(c, "n_samples"):
+            c.n_samples = len(idx)
+        if verbose:
+            msg = (f"[frac] client {i}: train {len(ds)} -> {len(idx)} trials "
+                   f"({frac:.0%}, batch {batch})")
+            if labels is not None:
+                kept = [labels[j] for j in idx]
+                msg += f"  classes { {k: kept.count(k) for k in sorted(set(labels))} }"
+            print(msg)

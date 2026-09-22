@@ -254,6 +254,10 @@ class FLConfig(ExperimentConfig):
     # about the deployment case where a new user provides a few dozen trials.
     fl_max_train_per_client: int = 0
 
+    # Keep this FRACTION of each client's training trials (1.0 = all).  Stratified and
+    # nested across fractions.  Exclusive with fl_max_train_per_client.
+    fl_train_fraction_per_client: float = 1.0
+
     # Plateau schedule and early stopping mirror the centralised protocol so that the
     # federated and centralised runs differ in the federation and nothing else.
     # lr_plateau_patience, lr_plateau_factor, lr_min and selection_metric are defined

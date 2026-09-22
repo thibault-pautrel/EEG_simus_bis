@@ -1,0 +1,11 @@
+# file: condor/dp_fed/federated_v3_frac.sub
+universe       = vanilla
+executable     = /bin/bash
+initialdir     = /uds_data/listic/thibaultp/EEG_simus_bis
+arguments      = condor/dp_fed/federated_v3.sh $(D) $(M) $(A) $(S) $(F)
+output         = condor/logs/frac/$(D)_$(M)_$(A)_f$(F)_s$(S).out
+error          = condor/logs/frac/$(D)_$(M)_$(A)_f$(F)_s$(S).err
+log            = condor/logs/frac/federated_v3_frac.log
+request_cpus   = 2
+request_memory = 8GB
+queue D, M, A, S, F from condor/dp_fed/frac_combos.txt
