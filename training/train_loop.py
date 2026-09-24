@@ -32,6 +32,7 @@ from torch.optim import Optimizer
 from torch.utils.data import DataLoader
 from typing import Dict, Tuple, Any
 from tqdm import tqdm
+import math
 import warnings
 
 # Handle imports for both package usage and standalone testing
@@ -95,6 +96,20 @@ def setup_training(
         )
         print("Using Adam optimizer")
     
+    schedule = str(getattr(config, 'lr_schedule', 'plateau')).lower()
+    if schedule in ('cosine', 'none'):
+        # No scheduler object.  For 'cosine' the rate is set at the start of every epoch
+        # by epoch_lr(), a function of the epoch index alone: nothing reads validation.
+        if schedule == 'cosine':
+            print(f"Cosine schedule: {lr:g} -> {config.lr_min:g} over {config.epochs} "
+                  f"epochs")
+        else:
+            print(f"Constant rate {lr:g}")
+        return optimizer, None
+    if schedule != 'plateau':
+        raise ValueError(f"lr_schedule={schedule!r} is not supported centrally "
+                         "(use 'plateau', 'cosine' or 'none')")
+
     # ReduceLROnPlateau on the SAME metric that drives selection and early stopping,
     # with the patience, factor and floor taken from the config rather than hard-coded,
     # so the centralised schedule and compute_round_lr() in federated/server.py are the
@@ -118,6 +133,20 @@ def setup_training(
           f"improvement, floor {getattr(config, 'lr_min', 1e-4)}")
 
     return optimizer, scheduler
+
+def epoch_lr(base_lr: float, epoch: int, total_epochs: int, lr_min: float) -> float:
+    """Cosine rate of epoch `epoch` (1-indexed).
+
+    Same formula as federated/server.py:compute_round_lr, with t = (epoch-1)/(E-1):
+    the first epoch runs at base_lr, the last at lr_min.  Both tiers therefore decay
+    identically, in epochs for one and in rounds for the other.
+    """
+    if total_epochs <= 1:
+        return base_lr
+    t = (epoch - 1) / (total_epochs - 1)
+    lr = lr_min + (base_lr - lr_min) * 0.5 * (1.0 + math.cos(math.pi * t))
+    return max(lr, lr_min)
+
 
 def train_epoch(
     model: nn.Module,
@@ -201,7 +230,8 @@ def train_model(
     device: torch.device,
     checkpoint_manager: Any,  # CheckpointManager
     evaluator: Any,  # Evaluator
-    is_spdnet: bool = False
+    is_spdnet: bool = False,
+    test_loader: Any = None,
 ) -> Dict[str, Any]:
     """
     Main training loop.
@@ -237,6 +267,8 @@ def train_model(
         'val_loss': [],
         'val_acc': [],
         'val_f1_macro': [],
+        'test_loss': [],
+        'test_acc': [],
         'learning_rate': [],
         'epoch': []
     }
@@ -258,6 +290,12 @@ def train_model(
     best_epoch = None
     patience_counter = 0
     early_stopping_patience = int(getattr(config, 'early_stopping_patience', 150))
+    schedule = str(getattr(config, 'lr_schedule', 'plateau')).lower()
+    report_rule = str(getattr(config, 'report_rule', 'selected')).lower()
+    if report_rule == 'last' and early_stopping_patience > 0:
+        raise ValueError("report_rule='last' needs early_stopping_patience=0: with "
+                         "early stopping, the last epoch is chosen by the validation "
+                         "data.")
     
     # Resume from checkpoint if exists
     start_epoch = checkpoint_manager.load_latest(model, optimizer, device)
@@ -295,10 +333,15 @@ def train_model(
              if early_stopping_patience == 0 else ""))
     print(f"{'='*70}\n")
     
-    # Training loop
+    # Training loop.  `epoch` is defined even when a resumed run has nothing left to do.
+    epoch = start_epoch - 1
     for epoch in range(start_epoch, config.epochs + 1):
         print(f"\nEpoch {epoch}/{config.epochs}")
         print("-" * 50)
+        if schedule == 'cosine':
+            lr_now = epoch_lr(config.learning_rate, epoch, config.epochs, config.lr_min)
+            for group in optimizer.param_groups:
+                group['lr'] = lr_now
         
         # Training
         train_loss, train_acc = train_epoch(
@@ -319,6 +362,15 @@ def train_model(
             device=device,
             desc=f"Epoch {epoch} [Val]"
         )
+
+        # Test curve, for the figures only.  Nothing reads it: no schedule, no stopping,
+        # no selection.
+        if test_loader is not None:
+            test_loss, test_acc, _ = evaluator.evaluate(
+                model=model, dataloader=test_loader, criterion=criterion,
+                device=device, desc=f"Epoch {epoch} [Test]")
+        else:
+            test_loss, test_acc = float('nan'), float('nan')
         
         # Update history
         history['epoch'].append(epoch)
@@ -327,11 +379,14 @@ def train_model(
         history['val_loss'].append(val_loss)
         history['val_acc'].append(val_acc)
         history['val_f1_macro'].append(val_metrics['f1_macro'])
+        history.setdefault('test_loss', []).append(test_loss)
+        history.setdefault('test_acc', []).append(test_acc)
         history['learning_rate'].append(optimizer.param_groups[0]['lr'])
         
         # Learning-rate scheduling on the SELECTION metric, so the schedule and the
         # stopping rule cannot disagree about what counts as progress.
-        scheduler.step(val_loss if lower_is_better else val_acc)
+        if scheduler is not None:
+            scheduler.step(val_loss if lower_is_better else val_acc)
         
         # Print epoch summary
         print(f"Train - Loss: {train_loss:.4f}, Acc: {train_acc:.4f}")
@@ -417,6 +472,12 @@ def train_model(
         'best_val_acc': best_val_acc,
         'best_val_f1': best_val_f1,
         'best_epoch': best_epoch,
+        # Metrics of the LAST epoch: the model report_rule='last' evaluates, and the
+        # score the sweeps rank on.
+        'final_val_loss': history['val_loss'][-1] if history['val_loss'] else float('nan'),
+        'final_val_acc': history['val_acc'][-1] if history['val_acc'] else float('nan'),
+        'lr_schedule': schedule,
+        'report_rule': report_rule,
         'final_epoch': epoch,
         'stopped_early': bool(early_stopping_patience > 0
                               and patience_counter >= early_stopping_patience),

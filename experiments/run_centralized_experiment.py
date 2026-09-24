@@ -301,7 +301,8 @@ def run_centralized_experiment(
         device=device,
         checkpoint_manager=checkpoint_manager,
         evaluator=evaluator,
-        is_spdnet=is_spdnet
+        is_spdnet=is_spdnet,
+        test_loader=test_loader,
     )
     
     # Final evaluation on test set.
@@ -314,10 +315,14 @@ def run_centralized_experiment(
     print("Final Test Evaluation")
     print(f"{'='*70}\n")
 
-    print(f"Reloading the checkpoint selected on "
-          f"{training_results.get('selection_metric', 'val_loss')} "
-          f"(epoch {training_results.get('best_epoch')})")
-    checkpoint_manager.load_best(model, device=device)
+    if str(getattr(config, 'report_rule', 'selected')) == 'last':
+        # The model in memory IS the last epoch: no checkpoint is reloaded.
+        print(f"Evaluating the LAST epoch ({training_results['final_epoch']})")
+    else:
+        print(f"Reloading the checkpoint selected on "
+              f"{training_results.get('selection_metric', 'val_loss')} "
+              f"(epoch {training_results.get('best_epoch')})")
+        checkpoint_manager.load_best(model, device=device)
     test_results = evaluator.evaluate_and_save(
         model=model,
         dataloader=test_loader,
@@ -349,6 +354,14 @@ def run_centralized_experiment(
             'best_val_f1': training_results.get('best_val_f1'),
             'best_epoch': training_results.get('best_epoch'),
             'final_epoch': training_results['final_epoch'],
+            'final_val_loss': training_results.get('final_val_loss'),
+            'final_val_acc': training_results.get('final_val_acc'),
+            'lr_schedule': training_results.get('lr_schedule'),
+            'report_rule': training_results.get('report_rule'),
+            'train_loss_history': training_results['history']['train_loss'],
+            'test_acc_history': training_results['history'].get('test_acc'),
+            'test_loss_history': training_results['history'].get('test_loss'),
+            'lr_history': training_results['history']['learning_rate'],
             'epochs_budget': config.epochs,
             'stopped_early': training_results.get('stopped_early'),
             # True means the budget ran out before the stopping rule fired: the run has
@@ -475,6 +488,15 @@ def _build_arg_parser():
     p.add_argument("--lr-min", type=float, default=1e-4,
                    help="Floor for the plateau schedule. Matches the federated --lr-min "
                         "so the two protocols decay into the same regime.")
+    p.add_argument("--lr-schedule", type=str, default="plateau",
+                   choices=["plateau", "cosine", "none"],
+                   help="'cosine' decays from --learning-rate to --lr-min over --epochs, "
+                        "as a function of the epoch index alone.")
+    p.add_argument("--report", type=str, default="selected",
+                   choices=["selected", "last"],
+                   help="Model evaluated on the test set: the epoch selected on "
+                        "--selection-metric, or the last epoch. 'last' requires "
+                        "--early-stopping-patience 0.")
     p.add_argument("--val-size", type=float, default=0.1)
     p.add_argument("--test-size", type=float, default=0.15)
 
@@ -526,6 +548,7 @@ def main():
         selection_metric=args.selection_metric,
         lr_plateau_patience=args.lr_plateau_patience,
         lr_plateau_factor=args.lr_plateau_factor, lr_min=args.lr_min,
+        lr_schedule=args.lr_schedule, report_rule=args.report,
         val_size=args.val_size, test_size=args.test_size, resample=args.resample,
         seed=args.seed, data_split_seed=args.seed, device=args.device,
         save_root=args.save_root,

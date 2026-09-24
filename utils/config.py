@@ -154,6 +154,17 @@ class ExperimentConfig:
     lr_plateau_factor: float = 0.5
     lr_min: float = 1e-4
 
+    # Schedule of the centralised run.  'plateau' is the historical ReduceLROnPlateau.
+    # 'cosine' decays from learning_rate to lr_min over config.epochs, as a function of
+    # the epoch index alone, with the formula of federated/server.py:compute_round_lr.
+    # FLConfig redeclares this field with its own default.
+    lr_schedule: str = 'plateau'
+
+    # Which model is evaluated on the test set.  'selected': the epoch/round with the
+    # best selection_metric (historical).  'last': the last epoch/round.  'last' requires
+    # early stopping to be off, or "last" would depend on the validation data.
+    report_rule: str = 'selected'
+
     # ==================== Loss ====================
     loss_type: str = 'cross_entropy'    # 'cross_entropy' | 'focal'
     label_smoothing: float = 0.0
@@ -196,6 +207,11 @@ class ExperimentConfig:
         if self.selection_metric not in ('val_loss', 'val_acc'):
             raise ValueError(f"Unknown selection_metric: {self.selection_metric!r} "
                              "(must be 'val_loss' or 'val_acc')")
+        if self.lr_schedule not in ('none', 'cosine', 'step', 'plateau'):
+            raise ValueError(f"Unknown lr_schedule: {self.lr_schedule!r}")
+        if self.report_rule not in ('selected', 'last'):
+            raise ValueError(f"Unknown report_rule: {self.report_rule!r} "
+                             "(must be 'selected' or 'last')")
         if self.early_stopping_patience < 0:
             raise ValueError("early_stopping_patience must be non-negative, got "
                              f"{self.early_stopping_patience}")
@@ -262,7 +278,9 @@ class ExperimentConfig:
         for key, default in (('selection_metric', 'val_loss'),
                              ('lr_plateau_patience', 20),
                              ('lr_plateau_factor', 0.5),
-                             ('lr_min', 1e-4)):
+                             ('lr_min', 1e-4),
+                             ('lr_schedule', 'plateau'),
+                             ('report_rule', 'selected')):
             if config_dict.get(key) == default:
                 config_dict.pop(key, None)
         return hashlib.md5(

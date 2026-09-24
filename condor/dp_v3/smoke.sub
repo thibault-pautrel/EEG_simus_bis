@@ -1,0 +1,25 @@
+# file: condor/dp_v3/smoke.sub
+#
+# The four smoke tests of the DP-v3 code, one job each.
+#
+#   cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_v3
+#   mkdir -p logs
+#   bash smoke.sh --list > smoke_tests.txt      # 4 lines
+#   condor_submit smoke.sub
+#   grep -h -E '^(PASS|FAIL)' logs/smoke_*.out
+#
+# Every job must end with PASS before the campaign starts.
+universe              = vanilla
+executable            = /bin/bash
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_v3/smoke.sh $(TEST)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+initialdir = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_v3
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_v3/logs/smoke_$(TEST)_$(Cluster).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_v3/logs/smoke_$(TEST)_$(Cluster).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_v3/logs/smoke_$(Cluster).log
+queue TEST from smoke_tests.txt

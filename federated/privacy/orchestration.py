@@ -113,6 +113,7 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
                   f"federated head={federate_classifier})")
     C = float(C)
 
+    realized_eps_ours = None            # set only on a PriRFed-accounted run
     override = getattr(config, "dp_sigma_override", None)
     override = None if override is None else float(override)
 
@@ -138,6 +139,21 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
         if verbose:
             print(f"[DP] sigma OVERRIDE = {sigma:.4g}; realized eps at this sigma = "
                   f"{realized_eps:.4g} (target was {target_eps})")
+    elif str(getattr(config, "dp_accounting", "ours")) == "prirfed":
+        # PriRFed baseline: the SAME mechanism (C, B, q, tau, T), with sigma set by
+        # PriRFed's Theorem 7 at rho = 1.  realized_eps is the budget PriRFed claims.
+        # realized_eps_ours is what our accountant certifies at that sigma.
+        from federated.privacy.prirfed_accountant import calibrate_sigma_prirfed
+        sigma, realized_eps, _info = calibrate_sigma_prirfed(
+            C=C, B=B, m_star=m_star, tau=tau, T=T,
+            target_eps=target_eps, target_delta=target_delta, rho=1.0, h=h)
+        realized_eps_ours = SubsampledGaussianAccountant(
+            mu0_from_clip(C, B, sigma), q, h=h).epsilon(target_delta, n_steps)
+        sigma_source = "prirfed_thm7"
+        if verbose:
+            print(f"[DP] PriRFed accounting: sigma = {sigma:.4g} for eps = "
+                  f"{realized_eps:.4g}; our accountant certifies eps = "
+                  f"{realized_eps_ours:.4g} at this sigma")
     else:
         sigma, realized_eps = calibrate_sigma(
             C=C, B=B, m_star=m_star, n_steps=n_steps,
@@ -189,6 +205,8 @@ def setup_dp(config: Any, clients: Sequence[Any], model: nn.Module,
         "target_eps": target_eps, "delta": target_delta,
         "realized_eps": realized_eps,
         "sigma_source": sigma_source,
+        "dp_accounting": str(getattr(config, "dp_accounting", "ours")),
+        "realized_eps_ours": realized_eps_ours,
         "federate_classifier": federate_classifier,
         "local_fc": bool(getattr(config, "fl_local_fc", False)),
         "local_fc_mode": local_fc_mode,

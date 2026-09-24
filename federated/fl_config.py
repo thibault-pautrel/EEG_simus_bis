@@ -179,6 +179,11 @@ class FLConfig(ExperimentConfig):
     # accumulates over the composition, so it must scale with mu0.  Leave at 0.01.
     dp_accountant_h: float = 0.01
 
+    # Accounting that sets sigma.  'ours': the exact T*tau-fold composition.  'prirfed':
+    # PriRFed's Theorem 7 (rho = 1, best-cased with our per-round accountant), for the
+    # comparison baseline.  The mechanism is the same in both; only sigma differs.
+    dp_accounting: str = "ours"
+
     # vmap per-sample gradients for purely Euclidean models (EEGNet), self-validated
     # against the microbatch loop on first use.  SPDNet always uses the loop (custom
     # autograd in ReEig/LogEig/BiMap does not compose with vmap).
@@ -452,6 +457,8 @@ class FLConfig(ExperimentConfig):
             raise ValueError("dp_sigma_override must be positive or zero")
         if self.dp_accountant_h <= 0:
             raise ValueError("dp_accountant_h must be positive")
+        if self.dp_accounting not in ("ours", "prirfed"):
+            raise ValueError("dp_accounting must be 'ours' or 'prirfed'")
 
         # SPD batch norm is unsound under DP: BatchNormSPDMean's running Frechet mean
         # is updated on the private batch, so substituting one record perturbs EVERY

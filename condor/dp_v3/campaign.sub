@@ -1,0 +1,27 @@
+# file: condor/dp_v3/campaign.sub
+#
+# One submit file for every stage of the DP-v3 campaign.  JOBS names the job list.
+#
+#   cd /uds_data/listic/thibaultp/EEG_simus_bis
+#   python experiments/sweeps/make_jobs.py --stage central_sweep
+#   condor_submit condor/dp_v3/campaign.sub JOBS=condor/dp_v3/jobs/central_sweep.txt
+#   ... wait for the queue to empty ...
+#   python experiments/sweeps/select_stage.py --stage central_sweep
+#
+# Each line of the job list is one run.  With a single queue variable, HTCondor puts
+# the whole line into ARGS.
+universe              = vanilla
+executable            = /bin/bash
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_v3/run_job.sh $(ARGS)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+#environment = "FORCE=1"
+initialdir = /uds_data/listic/thibaultp/EEG_simus_bis
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_v3/logs/$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_v3/logs/$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_v3/logs/$(Cluster).log
+queue ARGS from $(JOBS)

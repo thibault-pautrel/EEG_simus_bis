@@ -230,6 +230,10 @@ def run_federated_experiment(
     # and `last_round_metrics` in the results file keeps the old number available.
     sel_key, sel_min = server.selection_rule()
     stop_patience = int(getattr(config, 'early_stop_patience', 0) or 0)
+    report_rule = str(getattr(config, 'report_rule', 'selected'))
+    if report_rule == 'last' and stop_patience > 0:
+        raise ValueError("report_rule='last' needs early_stop_patience=0: with early "
+                         "stopping, the last round is chosen by the validation data.")
     best_val = float('inf') if sel_min else -float('inf')
     stale = 0
     for round_num in range(1, config.fl_rounds + 1):
@@ -300,7 +304,10 @@ def run_federated_experiment(
     sel_round, sel_metrics = server.get_selected_round(
         report_metrics=("global_test_acc", "global_test_f1"),
     )
-    final_metrics = server.get_metrics_at_round(sel_round) or last_round_metrics
+    if report_rule == 'last':
+        final_metrics = last_round_metrics
+    else:
+        final_metrics = server.get_metrics_at_round(sel_round) or last_round_metrics
 
     server.save_global_model(os.path.join(save_dir, "global_model_final.pt"))
     with open(os.path.join(save_dir, "fl_history.json"), "w") as f:
@@ -327,7 +334,8 @@ def run_federated_experiment(
         # head: `final_metrics` there measures the model BEFORE the heads are fitted,
         # i.e. with a random classifier, and is kept only for reference.
         "personalized_metrics": personalized_metrics,
-        "final_metrics": final_metrics,                    # <- reported (selected round)
+        "report_rule": report_rule,
+        "final_metrics": final_metrics,                    # <- reported (see report_rule)
         "last_round_metrics": last_round_metrics,          # <- reference / convergence
         "selection": {
             "metric": sel_key,
@@ -494,6 +502,15 @@ def _build_arg_parser():
                         "per-sample federated gradient norms, pooled across clients, "
                         "measured ONCE on the public split of the initial global model "
                         "and held fixed. inf disables clipping.")
+    p.add_argument("--report", type=str, default="selected",
+                   choices=["selected", "last"],
+                   help="Round whose metrics are reported: the one selected on "
+                        "--selection-metric, or the last one. 'last' requires "
+                        "--early-stop-patience 0.")
+    p.add_argument("--dp-accounting", type=str, default="ours",
+                   choices=["ours", "prirfed"],
+                   help="Accounting that calibrates sigma to (eps, delta). 'prirfed': "
+                        "PriRFed Theorem 7 at rho = 1, for the comparison baseline.")
     p.add_argument("--dp-sigma-override", type=float, default=None,
                    help="Train at this EXACT noise std sigma instead of calibrating to "
                         "(eps, delta) -- e.g. PriRFed's Theorem-7 sigma_A. This is a "
@@ -680,6 +697,8 @@ def main():
         dp_target_delta=args.dp_target_delta,
         dp_clip_C=args.dp_clip_C,
         dp_sigma_override=args.dp_sigma_override,
+        dp_accounting=args.dp_accounting,
+        report_rule=args.report,
         dp_warmup_source=args.dp_warmup_source,
         dp_bn_mode=args.dp_bn_mode,
         local_fc_mode=args.local_fc_mode,
