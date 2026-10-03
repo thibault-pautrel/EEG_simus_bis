@@ -69,7 +69,15 @@ def collect(stage: str) -> Dict[Tuple, List[dict]]:
     """key -> list of run records of a final stage (finished runs only)."""
     gen, _ = STAGES[stage]
     out: Dict[Tuple, List[dict]] = defaultdict(list)
-    for job in gen(selector()):
+    try:
+        jobs = list(gen(selector()))
+    except (FileNotFoundError, KeyError) as e:
+        # A selection the stage needs is missing, or predates the current protocol
+        # (for instance a private selection written before per-eps tuning).  The
+        # stage is then reported as empty, and its cells print as '---'.
+        print(f"   ({stage}: not available yet -- {type(e).__name__}: {e})")
+        return out
+    for job in jobs:
         rec = run_record(job)
         if rec is not None:
             out[key_of(job)].append(rec)

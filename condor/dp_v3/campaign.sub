@@ -8,6 +8,11 @@
 #   ... wait for the queue to empty ...
 #   python experiments/sweeps/select_stage.py --stage central_sweep
 #
+# Resources: the peak memory observed over every run of the campaign is 6.5 GB, and
+# disk use is a few MB.  10 GB (about 1.5 x the peak) and 1 GB keep a safe margin
+# while matching far more slots than the former 32 GB / 8 GB requests, which only 61
+# slots of the pool could satisfy.
+#
 # Each line of the job list is one run.  With a single queue variable, HTCondor puts
 # the whole line into ARGS.
 universe              = vanilla
@@ -17,8 +22,8 @@ transfer_executable   = false
 should_transfer_files = NO
 getenv                = False
 request_cpus          = 4
-request_memory        = 32000
-request_disk          = 8000000
+request_memory        = 10000
+request_disk          = 1000000
 #environment = "FORCE=1"
 initialdir = /uds_data/listic/thibaultp/EEG_simus_bis
 output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_v3/logs/$(Cluster)_$(Process).out

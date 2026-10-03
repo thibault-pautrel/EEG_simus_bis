@@ -171,9 +171,19 @@ PRIV_RETAVG_LR = RETAVG_LR + (1e-1, 2e-1)
 # Batch sizes added for a single group, when its selected B sits at the edge of the
 # common grid with a real trend (gap > 1 SE).  First pass: both arms on Weibo2014
 # selected B = 256.  512 is below the smallest Weibo client (m_star = 815).
+#
+# Second pass, on accuracy with per-eps tuning: groups with a real trend at the edge
+# (gap > 1 SE) at one budget or more.  An extension applies to every eps, so that the
+# grid stays identical across budgets.  Cho2017 EEGNet is left as is: every cell sits
+# at chance (50 to 51 %), and its "trends" are noise.
 PRIV_B_EXTRA = {
-    ("Weibo2014", "spdnet_projavg"): (512,),
-    ("Weibo2014", "eegnet_nobn_fedavg"): (512,),
+    ("Weibo2014", "spdnet_projavg"): (512, 16),
+    ("Weibo2014", "eegnet_nobn_fedavg"): (512, 32),
+    ("BNCI2014_001", "spdnet_projavg"): (512,),
+    ("BNCI2014_001", "eegnet_nobn_fedavg"): (32,),
+}
+PRIV_LR_EXTRA = {
+    ("Cho2017", "spdnet_projavg"): (5e-1,),
 }
 
 # Re-check of the rate at the selected horizon.  (lr, B) is swept at one horizon and T
@@ -407,7 +417,8 @@ def g_priv_sweep(sel: Selector) -> Iterator[Job]:
                 grid = PRIV_GRID[FED_ARMS[arm][0]]
                 T = _t_fed(sel, ds, arm)
                 batch_sizes = tuple(grid["B"]) + PRIV_B_EXTRA.get((ds, arm), ())
-                for lr in grid["lr"]:
+                rates = tuple(grid["lr"]) + PRIV_LR_EXTRA.get((ds, arm), ())
+                for lr in rates:
                     for B in batch_sizes:
                         for s in SWEEP_SEEDS:
                             yield fed_job(ds, arm, "full", lr, B, T, s, eps=eps)
