@@ -31,6 +31,7 @@ from dpv3_results import (
     CHANCE, DATASETS, DS_LABEL, EPS_FINAL, EPS_PRIRFED, N_SEEDS, collect, collect_by_T,
     mean_sd,
 )
+from experiments.sweeps.protocol import HALF_ARMS  # noqa: E402  (path set by dpv3_results)
 
 CENTRAL_MODELS = (("spdnet", "SPDNet"), ("eegnet_bn", "EEGNet (BN)"),
                   ("eegnet_nobn", "EEGNet (no BN)"))
@@ -138,25 +139,30 @@ def table_central(metric: str) -> str:
 def table_fed(metric: str) -> str:
     nonpriv = collect("final_fed", PART)
     priv = collect("final_priv", PART)
+    # At half participation only the arms of HALF_ARMS are run: no empty rows.
+    arms = FED_ARMS if PART == "full" else tuple(a for a in FED_ARMS if a[0] in HALF_ARMS)
+    tuning = ("Learning rate and batch size are tuned separately for every privacy level, "
+              "on validation accuracy." if PART == "full" else
+              "Learning rate, batch size and $T$ are those of full participation.")
     columns = [None] + list(EPS_FINAL)                 # None = non-private
     lines, partial = [], False
     for i, ds in enumerate(DATASETS):
         grid = []
-        for arm, _ in FED_ARMS:
+        for arm, _ in arms:
             row = []
             for eps in columns:
                 src = nonpriv if eps is None else priv
                 row.append(cell_of(src.get((ds, arm, eps, "ours"), []), metric))
             grid.append(row)
-        col_marks = [marks([grid[r][c] for r in range(len(FED_ARMS))])
+        col_marks = [marks([grid[r][c] for r in range(len(arms))])
                      for c in range(len(columns))]
-        for r, (arm, label) in enumerate(FED_ARMS):
+        for r, (arm, label) in enumerate(arms):
             texts = []
             for c in range(len(columns)):
                 t, p = fmt(grid[r][c], col_marks[c][r])
                 texts.append(t)
                 partial |= p
-            first = (f"\\multirow{{{len(FED_ARMS)}}}{{*}}{{{chance_label(ds)}}}"
+            first = (f"\\multirow{{{len(arms)}}}{{*}}{{{chance_label(ds)}}}"
                      if r == 0 else "")
             lead = first + "\n" if first else ""
             lines.append(f"{lead}  & {label} & " + " & ".join(texts) + " \\\\")
@@ -166,8 +172,7 @@ def table_fed(metric: str) -> str:
     cap = caption(f"Federated {metric_name(metric)} (\\%) at {PART_LABEL[PART]} client "
                   "participation, "
                   f"mean $\\pm$ standard deviation over {N_SEEDS} seeds, last round, "
-                  "$\\delta = 10^{-5}$. Learning rate and batch size are tuned "
-                  "separately for every privacy level, on validation accuracy. "
+                  "$\\delta = 10^{-5}$. " + tuning + " "
                   f"{mark_note('column within a dataset')}", partial)
     return "\n".join([
         "\\begin{table}[h]", "\\centering", f"\\caption{{{cap}}}", "\\label{tab:final" + ("" if PART == "full" else "-half") + "}",
@@ -179,6 +184,8 @@ def table_fed(metric: str) -> str:
 
 
 def table_prirfed(metric: str) -> str:
+    if PART != "full" and "spdnet_retavg" not in HALF_ARMS:
+        raise FileNotFoundError("PriRFed is not run at half participation")
     priv = collect("final_priv", PART)
     prir = collect("final_prirfed", PART)
     eps = EPS_PRIRFED[0]
