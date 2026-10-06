@@ -28,10 +28,11 @@ import os
 from typing import Dict, List, Optional, Sequence, Tuple
 
 from dpv3_results import (
-    CHANCE, DATASETS, DS_LABEL, EPS_FINAL, EPS_PRIRFED, N_SEEDS, collect, mean_sd,
+    CHANCE, DATASETS, DS_LABEL, EPS_FINAL, EPS_PRIRFED, N_SEEDS, collect, collect_by_T,
+    mean_sd,
 )
 
-CENTRAL_MODELS = (("spdnet", "SPDNet"), ("eegnet_bn", "EEGNet"),
+CENTRAL_MODELS = (("spdnet", "SPDNet"), ("eegnet_bn", "EEGNet (BN)"),
                   ("eegnet_nobn", "EEGNet (no BN)"))
 FED_ARMS = (("spdnet_projavg", "SPDNet \\textsc{ProjAvg}"),
             ("spdnet_rlavg", "SPDNet \\textsc{RLAvg}"),
@@ -51,12 +52,26 @@ def cell_of(runs: List[dict], metric: str) -> Cell:
     return m, s, len(vals)
 
 
+MARK_MODE = "best"        # set from --marks in main()
+PART = "full"             # set from --part in main()
+PART_LABEL = {"full": "full", "half": "half"}
+
+
 def marks(cells: Sequence[Cell]) -> List[str]:
-    """'best' / 'second' / '' per cell, compared on the displayed decimal."""
+    """'best' / 'second' / '' per cell, compared on the displayed decimal.
+
+    --marks best (default) keeps only the bold best: the aggregation rules sit within a
+    standard deviation of each other, and an underline would suggest a ranking the
+    seeds do not support.  --marks both restores the underline, --marks none drops both.
+    """
+    if MARK_MODE == "none":
+        return [""] * len(cells)
     shown = [round(c[0], 1) if c else None for c in cells]
     distinct = sorted({v for v in shown if v is not None}, reverse=True)
     best = distinct[0] if distinct else None
     second = distinct[1] if len(distinct) > 1 else None
+    if MARK_MODE == "best":
+        second = None
     return ["best" if v is not None and v == best else
             "second" if v is not None and v == second else "" for v in shown]
 
@@ -81,6 +96,13 @@ def chance_label(ds: str) -> str:
             f"${CHANCE[ds]:.1f}$}}")
 
 
+def mark_note(scope: str) -> str:
+    if MARK_MODE == "none":
+        return ""
+    note = f"Best per {scope} in bold"
+    return note + (", second best underlined." if MARK_MODE == "both" else ".")
+
+
 def caption(text: str, partial: bool) -> str:
     return text + (" " + DAGGER_NOTE if partial else "")
 
@@ -102,8 +124,8 @@ def table_central(metric: str) -> str:
             partial |= p
         rows.append(f"{chance_label(ds)} & " + " & ".join(texts) + " \\\\[2pt]")
     cap = caption(f"Centralized {metric_name(metric)} (\\%), mean $\\pm$ standard "
-                  f"deviation over {N_SEEDS} seeds, last epoch. Best per dataset in "
-                  "bold, second best underlined.", partial)
+                  f"deviation over {N_SEEDS} seeds, last epoch. {mark_note('dataset')}",
+                  partial)
     head = " & ".join(["Dataset"] + [lab for _, lab in CENTRAL_MODELS])
     return "\n".join([
         "\\begin{table}[h]", "\\centering", f"\\caption{{{cap}}}",
@@ -114,8 +136,8 @@ def table_central(metric: str) -> str:
 
 
 def table_fed(metric: str) -> str:
-    nonpriv = collect("final_fed")
-    priv = collect("final_priv")
+    nonpriv = collect("final_fed", PART)
+    priv = collect("final_priv", PART)
     columns = [None] + list(EPS_FINAL)                 # None = non-private
     lines, partial = [], False
     for i, ds in enumerate(DATASETS):
@@ -141,12 +163,14 @@ def table_fed(metric: str) -> str:
         if i < len(DATASETS) - 1:
             lines.append("\\midrule")
     eps_head = " & ".join(f"$\\varepsilon = {e:g}$" for e in EPS_FINAL)
-    cap = caption(f"Federated {metric_name(metric)} (\\%) at full client participation, "
+    cap = caption(f"Federated {metric_name(metric)} (\\%) at {PART_LABEL[PART]} client "
+                  "participation, "
                   f"mean $\\pm$ standard deviation over {N_SEEDS} seeds, last round, "
-                  "$\\delta = 10^{-5}$. Best per column within a dataset in bold, second "
-                  "best underlined, ties marked jointly.", partial)
+                  "$\\delta = 10^{-5}$. Learning rate and batch size are tuned "
+                  "separately for every privacy level, on validation accuracy. "
+                  f"{mark_note('column within a dataset')}", partial)
     return "\n".join([
-        "\\begin{table}[h]", "\\centering", f"\\caption{{{cap}}}", "\\label{tab:final}",
+        "\\begin{table}[h]", "\\centering", f"\\caption{{{cap}}}", "\\label{tab:final" + ("" if PART == "full" else "-half") + "}",
         "\\small", "\\begin{tabular}{ll" + "r" * len(columns) + "}", "\\toprule",
         f"& & & \\multicolumn{{{len(EPS_FINAL)}}}{{c}}{{Private}} \\\\",
         f"\\cmidrule(lr){{4-{3 + len(EPS_FINAL)}}}",
@@ -155,8 +179,8 @@ def table_fed(metric: str) -> str:
 
 
 def table_prirfed(metric: str) -> str:
-    priv = collect("final_priv")
-    prir = collect("final_prirfed")
+    priv = collect("final_priv", PART)
+    prir = collect("final_prirfed", PART)
     eps = EPS_PRIRFED[0]
     rows, partial = [], False
     for ds in DATASETS:
@@ -178,13 +202,15 @@ def table_prirfed(metric: str) -> str:
     cap = caption(f"Comparison with PriRFed on SPDNet at $\\varepsilon = {eps:g}$, "
                   f"$\\delta = 10^{{-5}}$, {metric_name(metric)} (\\%) over {N_SEEDS} "
                   "seeds. PriRFed is \\textsc{RetAvg} run at the noise its own "
-                  "accounting requires, best-cased with our per-round accountant. "
+                  "accounting requires (with the most favourable per-round bound), "
+                  "with the learning rate and batch size tuned for our \\textsc{RetAvg} "
+                  "at the same budget. "
                   "The last column is the ratio of the noise levels, "
                   "$\\sigma_{\\mathrm{PriRFed}} / \\sigma_{\\mathrm{ours}}$, "
                   "at the same $(C, B, q, \\tau, T)$.", partial)
     return "\n".join([
         "\\begin{table}[h]", "\\centering", f"\\caption{{{cap}}}",
-        "\\label{tab:prirfed}", "\\small", "\\begin{tabular}{lrrrr}", "\\toprule",
+        "\\label{tab:prirfed" + ("" if PART == "full" else "-half") + "}", "\\small", "\\begin{tabular}{lrrrr}", "\\toprule",
         "& \\multicolumn{2}{c}{Ours} & PriRFed & \\\\",
         "\\cmidrule(lr){2-3}\\cmidrule(lr){4-4}",
         "Dataset & \\textsc{ProjAvg} & \\textsc{RetAvg} & \\textsc{RetAvg} & "
@@ -192,18 +218,62 @@ def table_prirfed(metric: str) -> str:
         "\\end{table}"])
 
 
+def table_ablation(metric: str) -> str:
+    """Private ProjAvg at T_fed/2, T_fed and 2 T_fed (rows: dataset, columns: horizon)."""
+    if PART != "full":
+        raise FileNotFoundError("the horizon ablation is a full-participation table")
+    data = collect_by_T("priv_T_ablation")
+    if not data:
+        raise FileNotFoundError("priv_T_ablation has no finished run yet")
+    rows, partial = [], False
+    eps = None
+    for ds in DATASETS:
+        keys = sorted(k for k in data if k[0] == ds)
+        if not keys:
+            continue
+        eps = keys[0][2]
+        cells = [cell_of(data[k], metric) for k in keys]
+        texts = []
+        for k, c, mk in zip(keys, cells, marks(cells)):
+            t, p = fmt(c, mk)
+            sig = [r["sigma"] for r in data[k] if r.get("sigma")]
+            sig_txt = f" \\scriptsize($\\sigma={mean_sd(sig)[0]:.3f}$)" if sig else ""
+            texts.append(f"$T={k[3]}$: {t}{sig_txt}")
+            partial |= p
+        rows.append(f"{chance_label(ds)} & " + " & ".join(texts) + " \\\\[2pt]")
+    cap = caption(f"Horizon under privacy: SPDNet \\textsc{{ProjAvg}} at "
+                  f"$\\varepsilon = {eps:g}$, $\\delta = 10^{{-5}}$, {metric_name(metric)} "
+                  f"(\\%) over {N_SEEDS} seeds. The middle column is the horizon $T$ "
+                  "calibrated without noise and used in every private run. The other two "
+                  "halve and double it at fixed learning rate and batch size, with the "
+                  "noise $\\sigma$ recalibrated to the same budget.", partial)
+    return "\n".join([
+        "\\begin{table}[h]", "\\centering", f"\\caption{{{cap}}}",
+        "\\label{tab:T-ablation}", "\\small", "\\begin{tabular}{llll}", "\\toprule",
+        "Dataset & $T_{\\mathrm{fed}}/2$ & $T_{\\mathrm{fed}}$ & $2\\,T_{\\mathrm{fed}}$ \\\\",
+        "\\midrule", *rows, "\\bottomrule", "\\end{tabular}", "\\end{table}"])
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--out", default="paper_tables")
     p.add_argument("--metric", default="acc", choices=["acc", "f1"])
+    p.add_argument("--part", default="full", choices=["full", "half"],
+                   help="participation level of the federated tables")
+    p.add_argument("--marks", default="best", choices=["best", "both", "none"],
+                   help="bold best only (default), bold and underline, or no marks")
     a = p.parse_args()
+    global MARK_MODE, PART
+    MARK_MODE = a.marks
+    PART = a.part
     os.makedirs(a.out, exist_ok=True)
 
     written = []
     for name, build in (("table_central.tex", table_central),
                         ("table_fed.tex", table_fed),
-                        ("table_prirfed.tex", table_prirfed)):
+                        ("table_prirfed.tex", table_prirfed),
+                        ("table_T_ablation.tex", table_ablation)):
         try:
             tex = build(a.metric)
         except FileNotFoundError as e:           # a selection file is still missing

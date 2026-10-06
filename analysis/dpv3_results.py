@@ -65,8 +65,13 @@ def key_of(job) -> Tuple:
     return (job.ds, job.arm, job.eps, job.accounting)
 
 
-def collect(stage: str) -> Dict[Tuple, List[dict]]:
-    """key -> list of run records of a final stage (finished runs only)."""
+def collect(stage: str, part: str = "full") -> Dict[Tuple, List[dict]]:
+    """key -> list of run records of a final stage (finished runs only).
+
+    Federated runs are kept for ONE participation level (`part`), so full and half
+    participation never mix in a cell.  Centralised runs carry part='central' and are
+    always kept.
+    """
     gen, _ = STAGES[stage]
     out: Dict[Tuple, List[dict]] = defaultdict(list)
     try:
@@ -78,6 +83,8 @@ def collect(stage: str) -> Dict[Tuple, List[dict]]:
         print(f"   ({stage}: not available yet -- {type(e).__name__}: {e})")
         return out
     for job in jobs:
+        if job.entry == "fed" and job.part != part:
+            continue
         rec = run_record(job)
         if rec is not None:
             out[key_of(job)].append(rec)
@@ -89,3 +96,19 @@ def mean_sd(values: List[float]) -> Tuple[float, float]:
     if not values:
         return float("nan"), float("nan")
     return st.mean(values), (st.stdev(values) if len(values) > 1 else 0.0)
+
+
+def collect_by_T(stage: str) -> Dict[Tuple, List[dict]]:
+    """(dataset, arm, eps, T) -> run records, for a stage that varies the horizon."""
+    gen, _ = STAGES[stage]
+    out: Dict[Tuple, List[dict]] = defaultdict(list)
+    try:
+        jobs = list(gen(selector()))
+    except (FileNotFoundError, KeyError) as e:
+        print(f"   ({stage}: not available yet -- {type(e).__name__}: {e})")
+        return out
+    for job in jobs:
+        rec = run_record(job)
+        if rec is not None:
+            out[(job.ds, job.arm, job.eps, job.T)].append(rec)
+    return out

@@ -72,9 +72,20 @@ EPS_PRIRFED = (20.0,)
 # (lr, B) of the private arms, and the private RetAvg rate, are tuned at EVERY budget.
 EPS_TUNE = EPS_FINAL
 assert set(EPS_PRIRFED) <= set(EPS_TUNE), "PriRFed inherits a rate tuned at its eps"
-# Half participation ({"half": 0.5}) was dropped from the campaign.  Adding it back
-# here restores it in fed_retavg, priv_retavg and every final stage, with T = T_fed.
-PARTICIPATION = {"full": 1.0}
+# Half participation: no re-tuning of T, nor of (lr, B) for ProjAvg, RLAvg and EEGNet,
+# which inherit the full-participation choices.  Only RetAvg gets its own rate per
+# level (fed_retavg, priv_retavg), because its feasible range depends on the drift.
+PARTICIPATION = {"full": 1.0, "half": 0.5}
+# Arms run at half participation.  Lean design: the two tuned arms only, which inherit
+# everything from full participation, so half participation needs no new sweep.  Add
+# "spdnet_retavg" (and its rlavg sibling if wanted) to bring in the RetAvg rate sweeps
+# at half participation and the PriRFed comparison.
+HALF_ARMS = ("spdnet_projavg", "eegnet_nobn_fedavg")
+
+
+def parts_for(arm: str) -> Tuple[str, ...]:
+    """Participation levels an arm is run at."""
+    return tuple(p for p in PARTICIPATION if p == "full" or arm in HALF_ARMS)
 
 CENTRAL_MODELS = ("spdnet", "eegnet_bn", "eegnet_nobn")
 
@@ -411,7 +422,7 @@ def g_fed_retavg(sel: Selector) -> Iterator[Job]:
     for ds in DATASETS:
         B = sel("fed_sweep")[ds]["spdnet_projavg"]["B"]
         T = _t_fed(sel, ds, "spdnet_retavg")
-        for part in PARTICIPATION:
+        for part in parts_for("spdnet_retavg"):
             for lr in RETAVG_LR:
                 for s in SWEEP_SEEDS:
                     yield fed_job(ds, "spdnet_retavg", part, lr, B, T, s)
@@ -436,7 +447,7 @@ def g_priv_retavg(sel: Selector) -> Iterator[Job]:
         for ds in DATASETS:
             B = sel("priv_sweep")[ds][ekey("spdnet_projavg", eps)]["B"]
             T = _t_fed(sel, ds, "spdnet_retavg")
-            for part in PARTICIPATION:
+            for part in parts_for("spdnet_retavg"):
                 for lr in PRIV_RETAVG_LR + PRIV_RETAVG_LR_EXTRA.get(ds, ()):
                     for s in SWEEP_SEEDS:
                         yield fed_job(ds, "spdnet_retavg", part, lr, B, T, s, eps=eps)
@@ -468,7 +479,7 @@ def g_final_fed(sel: Selector) -> Iterator[Job]:
     sweep, ret = sel("fed_recheck"), sel("fed_retavg")
     for ds in DATASETS:
         for arm in FED_ARMS:
-            for part in PARTICIPATION:
+            for part in parts_for(arm):
                 lr, B = _arm_cfg(ds, arm, part, sweep, ret)
                 for s in FINAL_SEEDS:
                     yield fed_job(ds, arm, part, lr, B, _t_fed(sel, ds, arm), s)
@@ -479,7 +490,7 @@ def g_final_priv(sel: Selector) -> Iterator[Job]:
     for eps in EPS_FINAL:
         for ds in DATASETS:
             for arm in FED_ARMS:
-                for part in PARTICIPATION:
+                for part in parts_for(arm):
                     lr, B = _priv_cfg(ds, arm, part, eps, sweep, ret)
                     for s in FINAL_SEEDS:
                         yield fed_job(ds, arm, part, lr, B, _t_fed(sel, ds, arm), s,
@@ -492,11 +503,39 @@ def g_final_prirfed(sel: Selector) -> Iterator[Job]:
     arm = "spdnet_retavg"
     for eps in EPS_PRIRFED:
         for ds in DATASETS:
-            for part in PARTICIPATION:
+            for part in parts_for(arm):
                 lr, B = _priv_cfg(ds, arm, part, eps, sweep, ret)
                 for s in FINAL_SEEDS:
                     yield fed_job(ds, arm, part, lr, B, _t_fed(sel, ds, arm), s,
                                   eps=eps, accounting="prirfed")
+
+
+# ---------------------------------------------------------------------------- #
+#  Ablation: horizon under DP
+# ---------------------------------------------------------------------------- #
+# T_fed is calibrated without noise and inherited by the private runs.  At fixed eps a
+# longer horizon means more noise per step, so the private optimum in T may differ.
+# This ablation reruns the private ProjAvg arm at T_fed/2 and 2 T_fed, with (lr, B)
+# fixed at their tuned values for that eps, on the final seeds.  The T_fed point is the
+# final_priv run itself (same directory), so it is reused, never recomputed.
+ABLATION_DATASETS = ("BNCI2014_001", "Weibo2014")
+ABLATION_ARM = "spdnet_projavg"
+ABLATION_EPS = 20.0
+ABLATION_T_FACTORS = (0.5, 1.0, 2.0)
+
+
+def g_priv_T_ablation(sel: Selector) -> Iterator[Job]:
+    sweep = sel("priv_sweep")
+    for ds in DATASETS:
+        if ds not in ABLATION_DATASETS:
+            continue
+        cfg = sweep[ds][ekey(ABLATION_ARM, ABLATION_EPS)]
+        t_fed = _t_fed(sel, ds, ABLATION_ARM)
+        for f in ABLATION_T_FACTORS:
+            T = t_fed if f == 1.0 else _round10(f * t_fed)
+            for s in FINAL_SEEDS:
+                yield fed_job(ds, ABLATION_ARM, "full", cfg["lr"], cfg["B"], T, s,
+                              eps=ABLATION_EPS)
 
 
 # Recheck stage -> the sweep stage whose (lr, B) it confirms or corrects.
@@ -517,4 +556,5 @@ STAGES = {
     "final_fed": (g_final_fed, None),
     "final_priv": (g_final_priv, None),
     "final_prirfed": (g_final_prirfed, None),
+    "priv_T_ablation": (g_priv_T_ablation, None),
 }

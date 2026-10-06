@@ -50,6 +50,19 @@ def mean_curve(curves: Sequence[List[float]]) -> Optional[Tuple[List[float],
     return [st.mean(c) for c in cols], sd, len(curves)
 
 
+def smooth(ys: List[float], k: int) -> List[float]:
+    """Centred moving average over k rounds (k <= 1: unchanged).  Shortened windows at
+    both ends, so the curve keeps its length and still ends on the last round."""
+    if k <= 1:
+        return list(ys)
+    h = k // 2
+    out = []
+    for i in range(len(ys)):
+        w = ys[max(0, i - h):i + h + 1]
+        out.append(sum(w) / len(w))
+    return out
+
+
 def pts(xs, ys, stride):
     out = list(zip(xs, ys))[::stride]
     if out and out[-1][0] != xs[-1]:
@@ -81,8 +94,10 @@ def figure(a, ds: str, series) -> Optional[str]:
     body = []
     for label, style, (mu, sd, n) in means:
         xs = list(range(1, len(mu) + 1))
+        mu, sd = smooth(mu, a.smooth), smooth(sd, a.smooth)
         if a.band:
-            body.append("    \\addplot[fill=black, fill opacity=0.07, draw=none, "
+            colour = style.split(",")[0]
+            body.append(f"    \\addplot[fill={colour}, fill opacity=0.12, draw=none, "
                         "forget plot] coordinates {" + band(xs, mu, sd, stride)
                         + "} \\closedcycle;")
         body.append(f"    \\addplot[{style}] coordinates {{{coords(xs, mu, stride)}}};")
@@ -115,7 +130,12 @@ def main() -> int:
     p.add_argument("--prirfed", action="store_true",
                    help="add PriRFed (RetAvg at PriRFed's noise) to the SPDNet figures")
     p.add_argument("--band", action="store_true", help="shade mean +/- s.d.")
+    p.add_argument("--part", default="full", choices=["full", "half"],
+                   help="participation level to draw")
     p.add_argument("--logx", action="store_true")
+    p.add_argument("--smooth", type=int, default=1,
+                   help="centred moving average over this many rounds (display only); "
+                        "the caption must say so when > 1")
     p.add_argument("--points", type=int, default=250,
                    help="approximate points per curve; keeps the .tex small")
     p.add_argument("--seeds", type=int, default=10,
@@ -123,9 +143,9 @@ def main() -> int:
     a = p.parse_args()
     os.makedirs(a.out, exist_ok=True)
 
-    nonpriv = collect("final_fed")
-    priv = collect("final_priv")
-    prir = collect("final_prirfed") if a.prirfed else {}
+    nonpriv = collect("final_fed", a.part)
+    priv = collect("final_priv", a.part)
+    prir = collect("final_prirfed", a.part) if a.prirfed else {}
 
     written = []
     for ds in DATASETS:
