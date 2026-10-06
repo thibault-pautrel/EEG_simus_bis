@@ -167,6 +167,11 @@ PRIV_GRID = {
 # sat at 6e-2, the top of the grid.  Rates past the feasible range simply fail and are
 # excluded as infeasible.
 PRIV_RETAVG_LR = RETAVG_LR + (1e-1, 2e-1)
+# Per-dataset extension of the private RetAvg rates, applied to every eps.  Cho2017 at
+# eps = 10 selected 2e-1, the top of the grid, with a gap of 2.5 SE (B = 256 there, so
+# few local steps and little drift).  At the other budgets 2e-1 is already infeasible:
+# 5e-1 will fail there quickly and be excluded.
+PRIV_RETAVG_LR_EXTRA = {"Cho2017": (5e-1,)}
 
 # Batch sizes added for a single group, when its selected B sits at the edge of the
 # common grid with a real trend (gap > 1 SE).  First pass: both arms on Weibo2014
@@ -180,7 +185,9 @@ PRIV_B_EXTRA = {
     ("Weibo2014", "spdnet_projavg"): (512, 16),
     ("Weibo2014", "eegnet_nobn_fedavg"): (512, 32),
     ("BNCI2014_001", "spdnet_projavg"): (512,),
-    ("BNCI2014_001", "eegnet_nobn_fedavg"): (32,),
+    # Third pass: B = 32 still at the edge on BNCI2014_001 (1.7 and 1.5 SE at eps = 10
+    # and 20).  EEGNet is the competitor: it gets the same treatment as SPDNet.
+    ("BNCI2014_001", "eegnet_nobn_fedavg"): (32, 16),
 }
 PRIV_LR_EXTRA = {
     ("Cho2017", "spdnet_projavg"): (5e-1,),
@@ -430,7 +437,7 @@ def g_priv_retavg(sel: Selector) -> Iterator[Job]:
             B = sel("priv_sweep")[ds][ekey("spdnet_projavg", eps)]["B"]
             T = _t_fed(sel, ds, "spdnet_retavg")
             for part in PARTICIPATION:
-                for lr in PRIV_RETAVG_LR:
+                for lr in PRIV_RETAVG_LR + PRIV_RETAVG_LR_EXTRA.get(ds, ()):
                     for s in SWEEP_SEEDS:
                         yield fed_job(ds, "spdnet_retavg", part, lr, B, T, s, eps=eps)
 
