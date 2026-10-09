@@ -93,8 +93,9 @@ def fmt(c: Cell, mark: str = "") -> Tuple[str, bool]:
 
 
 def chance_label(ds: str) -> str:
-    return (f"\\shortstack[l]{{{DS_LABEL[ds]}\\\\\\footnotesize chance "
-            f"${CHANCE[ds]:.1f}$}}")
+    label = DS_LABEL.get(ds, ds.replace("_", "\\_"))
+    chance = CHANCE.get(ds, float("nan"))
+    return f"\\shortstack[l]{{{label}\\\\\\footnotesize chance ${chance:.1f}$}}"
 
 
 def mark_note(scope: str) -> str:
@@ -225,40 +226,60 @@ def table_prirfed(metric: str) -> str:
         "\\end{table}"])
 
 
+ABLATION_LABEL = {"spdnet_projavg": "SPDNet", "eegnet_nobn_fedavg": "EEGNet (no BN)"}
+
+
 def table_ablation(metric: str) -> str:
-    """Private ProjAvg at T_fed/2, T_fed and 2 T_fed (rows: dataset, columns: horizon)."""
+    """Private runs at T_fed/2, T_fed and 2 T_fed: one row per dataset, model and budget."""
     if PART != "full":
         raise FileNotFoundError("the horizon ablation is a full-participation table")
     data = collect_by_T("priv_T_ablation")
     if not data:
         raise FileNotFoundError("priv_T_ablation has no finished run yet")
     rows, partial = [], False
-    eps = None
-    for ds in DATASETS:
-        keys = sorted(k for k in data if k[0] == ds)
-        if not keys:
-            continue
-        eps = keys[0][2]
-        cells = [cell_of(data[k], metric) for k in keys]
-        texts = []
-        for k, c, mk in zip(keys, cells, marks(cells)):
-            t, p = fmt(c, mk)
-            sig = [r["sigma"] for r in data[k] if r.get("sigma")]
-            sig_txt = f" \\scriptsize($\\sigma={mean_sd(sig)[0]:.3f}$)" if sig else ""
-            texts.append(f"$T={k[3]}$: {t}{sig_txt}")
-            partial |= p
-        rows.append(f"{chance_label(ds)} & " + " & ".join(texts) + " \\\\[2pt]")
-    cap = caption(f"Horizon under privacy: SPDNet \\textsc{{ProjAvg}} at "
-                  f"$\\varepsilon = {eps:g}$, $\\delta = 10^{{-5}}$, {metric_name(metric)} "
-                  f"(\\%) over {N_SEEDS} seeds. The middle column is the horizon $T$ "
-                  "calibrated without noise and used in every private run. The other two "
-                  "halve and double it at fixed learning rate and batch size, with the "
-                  "noise $\\sigma$ recalibrated to the same budget.", partial)
+    datasets = [ds for ds in DATASETS if any(k[0] == ds for k in data)]
+    for i, ds in enumerate(datasets):
+        groups = [(arm, eps) for arm in ABLATION_LABEL
+                  for eps in sorted({k[2] for k in data if k[0] == ds and k[1] == arm},
+                                    reverse=True)]
+        for j, (arm, eps) in enumerate(groups):
+            keys = sorted((k for k in data if k[0] == ds and k[1] == arm and k[2] == eps),
+                          key=lambda k: k[3])
+            cells = [cell_of(data[k], metric) for k in keys]
+            texts = []
+            for k, c, mk in zip(keys, cells, marks(cells)):
+                t, p = fmt(c, mk)
+                sig = [r["sigma"] for r in data[k] if r.get("sigma")]
+                sig_txt = (f" \\scriptsize($\\sigma={mean_sd(sig)[0]:.3f}$)" if sig
+                           else "")
+                texts.append(f"{t}{sig_txt}")
+                partial |= p
+            first = (f"\\multirow{{{len(groups)}}}{{*}}{{{chance_label(ds)}}}"
+                     if j == 0 else "")
+            model = ABLATION_LABEL[arm] if (j == 0 or groups[j - 1][0] != arm) else ""
+            horizons = "/".join(str(k[3]) for k in keys)
+            rows.append(f"{first} & {model} & ${eps:g}$ & {horizons} & "
+                        + " & ".join(texts) + " \\\\")
+            if j < len(groups) - 1 and groups[j + 1][0] != arm:
+                rows.append("\\cmidrule(lr){2-7}")
+        if i < len(datasets) - 1:
+            rows.append("\\midrule")
+    cap = caption(f"Horizon under privacy, $\\delta = 10^{{-5}}$, {metric_name(metric)} (\\%) "
+                  f"over {N_SEEDS} seeds. SPDNet uses \\textsc{{ProjAvg}}. The middle column "
+                  "is the horizon $T_{\\mathrm{fed}}$ calibrated without noise and used in "
+                  "every private run. The other two halve and double it at the learning rate "
+                  "and batch size tuned for that budget, with the noise $\\sigma$ "
+                  "recalibrated. $\\sigma$ is the noise on the averaged minibatch gradient, "
+                  "so it also depends on the batch size, which differs across budgets.",
+                  partial)
     return "\n".join([
         "\\begin{table}[h]", "\\centering", f"\\caption{{{cap}}}",
-        "\\label{tab:T-ablation}", "\\small", "\\begin{tabular}{llll}", "\\toprule",
-        "Dataset & $T_{\\mathrm{fed}}/2$ & $T_{\\mathrm{fed}}$ & $2\\,T_{\\mathrm{fed}}$ \\\\",
-        "\\midrule", *rows, "\\bottomrule", "\\end{tabular}", "\\end{table}"])
+        "\\label{tab:T-ablation}", "\\small",
+        "\\begin{adjustbox}{max width=\\linewidth}",
+        "\\begin{tabular}{lllllll}", "\\toprule",
+        "Dataset & Model & $\\varepsilon$ & $T$ & $T_{\\mathrm{fed}}/2$ & "
+        "$T_{\\mathrm{fed}}$ & $2\\,T_{\\mathrm{fed}}$ \\\\", "\\midrule", *rows,
+        "\\bottomrule", "\\end{tabular}", "\\end{adjustbox}", "\\end{table}"])
 
 
 def main() -> int:
@@ -293,7 +314,7 @@ def main() -> int:
     preview = "\n".join([
         "\\documentclass{article}",
         "\\usepackage[margin=2cm]{geometry}",
-        "\\usepackage{amsmath,booktabs,multirow}",
+        "\\usepackage{amsmath,booktabs,multirow,adjustbox}",
         "\\begin{document}",
         *[f"\\input{{{n}}}" for n in written],
         "\\end{document}"])

@@ -44,13 +44,28 @@ JOBS_DIR = os.path.join(BASE, "condor", "dp_v3", "jobs")
 # ---------------------------------------------------------------------------- #
 #  Data, clients, architecture
 # ---------------------------------------------------------------------------- #
-DATASETS = ("BNCI2014_001", "Cho2017", "Weibo2014")
+DATASETS = ("BNCI2014_001", "Cho2017", "Weibo2014", "PhysionetMI")
+# DPV3_DATASETS restricts every stage, job list and table to a subset, for instance
+# while one dataset is still being tuned:  DPV3_DATASETS=BNCI2014_001,Cho2017,Weibo2014
+if os.environ.get("DPV3_DATASETS"):
+    DATASETS = tuple(d.strip() for d in os.environ["DPV3_DATASETS"].split(",") if d.strip())
 
 # 3 / 26 / 5 clients.  Half participation samples ceil(n/2) = 2 / 13 / 3 per round.
-SUBJECTS_PER_CLIENT = {"BNCI2014_001": 3, "Cho2017": 2, "Weibo2014": 2}
+# PhysionetMI: 106 subjects, about 67 training trials each, grouped two by two into
+# 53 clients of 121 to 149 training trials.
+SUBJECTS_PER_CLIENT = {"BNCI2014_001": 3, "Cho2017": 2, "Weibo2014": 2, "PhysionetMI": 2}
 
 # SPDNet (BiMap dimension d, ReEig floor), fixed from the previous centralised table.
-SPDNET_ARCH = {"BNCI2014_001": (16, 8e-5), "Cho2017": (16, 6e-5), "Weibo2014": (20, 2e-5)}
+# PhysionetMI: d = 16 as for Cho2017 (64 channels as well); SPDNet then has 1 572
+# parameters, against 2 900 for EEGNet.  ReEig floor calibrated earlier by the same rule
+# (15th percentile of the trace-normalized spectra).
+SPDNET_ARCH = {"BNCI2014_001": (16, 8e-5), "Cho2017": (16, 6e-5), "Weibo2014": (20, 2e-5),
+               "PhysionetMI": (16, 6e-5)}
+
+# Batch sizes replacing the federated and private grids of a dataset whose clients are
+# small.  A private batch must not exceed the smallest client (m_star is about 121 on
+# PhysionetMI), so the grid stops at 96 and goes down to 16 instead.
+B_GRID_OVERRIDE = {"PhysionetMI": (16, 32, 64, 96)}
 
 # ---------------------------------------------------------------------------- #
 #  Protocol constants
@@ -246,6 +261,10 @@ def _round10(x: float) -> int:
 def _model_args(model: str, ds: str) -> Tuple[str, ...]:
     if model == "spdnet":
         d, reeig = SPDNET_ARCH[ds]
+        if reeig is None:
+            raise ValueError(f"SPDNet ReEig floor of {ds} is not calibrated: run "
+                             "experiments/sweeps/calibrate_reeig.py and set it in "
+                             "SPDNET_ARCH")
         return ("--model", "spdnet", "--hidden-dim", str(d), "--epsilon", _g(reeig))
     norm = {"eegnet_bn": "batch", "eegnet_nobn": "none"}[model]
     return ("--model", "eegnet", "--eegnet-norm-type", norm)
@@ -384,7 +403,7 @@ def g_fed_sweep(sel: Selector) -> Iterator[Job]:
             extra = FED_GRID_EXTRA.get((ds, arm), {})
             T = _round10(FED_T_SWEEP_FACTOR * _t_cent(sel, ds, arm))
             for lr in tuple(grid["lr"]) + tuple(extra.get("lr", ())):
-                for B in tuple(grid["B"]) + tuple(extra.get("B", ())):
+                for B in B_GRID_OVERRIDE.get(ds, tuple(grid["B"]) + tuple(extra.get("B", ()))):
                     for s in SWEEP_SEEDS:
                         yield fed_job(ds, arm, "full", lr, B, T, s)
 
@@ -434,7 +453,8 @@ def g_priv_sweep(sel: Selector) -> Iterator[Job]:
             for arm in TUNED_ARMS:
                 grid = PRIV_GRID[FED_ARMS[arm][0]]
                 T = _t_fed(sel, ds, arm)
-                batch_sizes = tuple(grid["B"]) + PRIV_B_EXTRA.get((ds, arm), ())
+                batch_sizes = B_GRID_OVERRIDE.get(
+                    ds, tuple(grid["B"]) + PRIV_B_EXTRA.get((ds, arm), ()))
                 rates = tuple(grid["lr"]) + PRIV_LR_EXTRA.get((ds, arm), ())
                 for lr in rates:
                     for B in batch_sizes:
@@ -519,23 +539,28 @@ def g_final_prirfed(sel: Selector) -> Iterator[Job]:
 # fixed at their tuned values for that eps, on the final seeds.  The T_fed point is the
 # final_priv run itself (same directory), so it is reused, never recomputed.
 ABLATION_DATASETS = ("BNCI2014_001", "Weibo2014")
-ABLATION_ARM = "spdnet_projavg"
-ABLATION_EPS = 20.0
+# Both architectures, so the ablation also checks that EEGNet, whose non-private horizon
+# is longer, is not penalized by it under privacy.
+ABLATION_ARMS = ("spdnet_projavg", "eegnet_nobn_fedavg")
+# Run at every budget of the paper.  Each (dataset, eps) keeps its tuned (lr, B).
+ABLATION_EPS = (20.0, 10.0, 5.0)
 ABLATION_T_FACTORS = (0.5, 1.0, 2.0)
 
 
 def g_priv_T_ablation(sel: Selector) -> Iterator[Job]:
     sweep = sel("priv_sweep")
-    for ds in DATASETS:
-        if ds not in ABLATION_DATASETS:
-            continue
-        cfg = sweep[ds][ekey(ABLATION_ARM, ABLATION_EPS)]
-        t_fed = _t_fed(sel, ds, ABLATION_ARM)
-        for f in ABLATION_T_FACTORS:
-            T = t_fed if f == 1.0 else _round10(f * t_fed)
-            for s in FINAL_SEEDS:
-                yield fed_job(ds, ABLATION_ARM, "full", cfg["lr"], cfg["B"], T, s,
-                              eps=ABLATION_EPS)
+    for arm in ABLATION_ARMS:
+        for eps in ABLATION_EPS:
+            for ds in DATASETS:
+                if ds not in ABLATION_DATASETS:
+                    continue
+                cfg = sweep[ds][ekey(arm, eps)]
+                t_fed = _t_fed(sel, ds, arm)
+                for f in ABLATION_T_FACTORS:
+                    T = t_fed if f == 1.0 else _round10(f * t_fed)
+                    for s in FINAL_SEEDS:
+                        yield fed_job(ds, arm, "full", cfg["lr"], cfg["B"], T, s,
+                                      eps=eps)
 
 
 # Recheck stage -> the sweep stage whose (lr, B) it confirms or corrects.

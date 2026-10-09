@@ -23,9 +23,11 @@ from experiments.sweeps.protocol import (  # noqa: E402
     DATASETS, EPS_FINAL, EPS_PRIRFED, FINAL_SEEDS, STAGES, selector,
 )
 
-CHANCE = {"BNCI2014_001": 25.0, "Cho2017": 50.0, "Weibo2014": 100.0 / 7}
+CHANCE = {"BNCI2014_001": 25.0, "Cho2017": 50.0, "Weibo2014": 100.0 / 7,
+          "PhysionetMI": 25.0}
 DS_LABEL = {"BNCI2014_001": "BNCI2014\\_001", "Cho2017": "Cho2017",
-            "Weibo2014": "Weibo2014"}
+            "Weibo2014": "Weibo2014",
+            "PhysionetMI": "PhysionetMI"}
 N_SEEDS = len(FINAL_SEEDS)
 RESULT_FILE = {"central": "centralized_results.json", "fed": "fl_results.json"}
 

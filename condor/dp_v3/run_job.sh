@@ -22,8 +22,24 @@ export MNE_DATA=/uds_data/listic/thibaultp/mne_data
 export MNE_DATASETS_BNCI_PATH=/uds_data/listic/thibaultp/mne_data
 export MNE_DATASETS_GIGADB_PATH=/uds_data/listic/thibaultp/mne_data
 export MNE_DATASETS_WEIBO_PATH=/uds_data/listic/thibaultp/mne_data
+# PhysionetMI is served by MNE's EEGBCI fetcher, and its data were downloaded under the
+# project directory, not under mne_data.  Without this variable, and with the per-job
+# MNE configuration below, MOABB fell back to another path and every job tried to
+# download the dataset at once.
+export MNE_DATASETS_EEGBCI_PATH=/mustfs/MUST-DATA/listic/thibaultp/EEG_simus_bis/mne_data
+export MNE_DATASETS_PHYSIONET_MI_PATH=/mustfs/MUST-DATA/listic/thibaultp/EEG_simus_bis/mne_data
 export TMPDIR=/uds_data/listic/thibaultp/tmp
 export PYTHONUNBUFFERED=1
+
+# One MNE configuration directory per job.  MNE and MOABB rewrite
+# ~/.mne/mne-python.json when they start.  With hundreds of jobs starting together, one
+# job read the shared file while another was rewriting it, found invalid JSON and
+# failed.  The dataset paths come from the MNE_* variables above, which take precedence
+# over the file, so a private, empty configuration is enough.
+mkdir -p "$TMPDIR"
+MNE_HOME_JOB=$(mktemp -d "$TMPDIR/mnehome.XXXXXX")
+export _MNE_FAKE_HOME_DIR="$MNE_HOME_JOB"
+trap 'rm -rf "$MNE_HOME_JOB"' EXIT
 
 case "$ENTRY" in
   central) SCRIPT=experiments/run_centralized_experiment.py; DONE=centralized_results.json ;;
