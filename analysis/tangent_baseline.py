@@ -86,6 +86,18 @@ def _tangent(x: np.ndarray, trace_normalize: bool = True) -> np.ndarray:  # noqa
     return np.concatenate([diag, off], axis=1)
 
 
+def _riemann_tangent(fit: np.ndarray, xs: List[np.ndarray]) -> List[np.ndarray]:
+    """Tangent space at the Riemannian (affine-invariant) mean of `fit`, the classical
+    TS+LR features (pyriemann), after the same trace normalisation as SPDNet."""
+    from pyriemann.tangentspace import TangentSpace
+
+    def tn(x):
+        x = np.asarray(x, dtype=np.float64)
+        return x / np.clip(np.trace(x, axis1=-2, axis2=-1)[:, None, None], 1e-8, None)
+    ts = TangentSpace(metric="riemann").fit(tn(fit))
+    return [ts.transform(tn(x)) for x in xs]
+
+
 def _dump(loader) -> Tuple[np.ndarray, np.ndarray]:
     xs, ys = [], []
     for x, y in loader:
@@ -140,7 +152,8 @@ _C_GRID = (1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 1e-1, 1.0, 10.0, 1e2, 1e3, 1e4, 1e5)
 def run_one(dataset: str, seed: int, *, device=None,
             grid=_C_GRID, standardize: bool = True,
             max_train_per_client: int = 0,
-            subjects_per_client: int = 0) -> Dict[str, Any]:
+            subjects_per_client: int = 0,
+            reference: str = "identity") -> Dict[str, Any]:
     import torch
     from sklearn.metrics import f1_score
     from data.registry import get_subjects
@@ -161,6 +174,7 @@ def run_one(dataset: str, seed: int, *, device=None,
     cfg = FLConfig(**{k: v for k, v in dict(
         model_type="spdnet", data_type="covariance",
         dataset=dataset, subjects=None, batch_size=batch, seed=seed,
+        data_split_seed=seed,            # the split of the federated runs at this seed
         fl_subjects_per_client=spc, resample=128, task="all_classes",
     ).items() if k in known})
 
@@ -181,18 +195,22 @@ def run_one(dataset: str, seed: int, *, device=None,
         from federated.subsample import cap_client_train
         cap_client_train(clients, int(max_train_per_client), seed, verbose=False)
 
+    raw = [(_dump(c.train_loader), _dump(c.val_loader), _dump(c.test_loader))
+           for c in clients]
     tr, va, te = [], [], []
-    for c in clients:
-        xt, yt = _dump(c.train_loader); xv, yv = _dump(c.val_loader)
-        xs, ys = _dump(c.test_loader)
-        tr.append((_tangent(xt), yt)); va.append((_tangent(xv), yv))
-        te.append((_tangent(xs), ys))
+    for (xt, yt), (xv, yv), (xs, ys) in raw:
+        if reference == "riemann":       # each subject at its own Riemannian mean
+            ft, fv, fs = _riemann_tangent(xt, [xt, xv, xs])
+        else:
+            ft, fv, fs = _tangent(xt), _tangent(xv), _tangent(xs)
+        tr.append((ft, yt)); va.append((fv, yv)); te.append((fs, ys))
 
     out: Dict[str, Any] = {"dataset": dataset, "seed": seed,
                            "n_clients": len(clients),
                            "standardize": bool(standardize),
                            "max_train_per_client": int(max_train_per_client),
                            "subjects_per_client": int(spc),
+                           "reference": reference,
                            "n_features": tr[0][0].shape[1]}
 
     # ---- personalised: one classifier per client, C chosen on its own val split ----
@@ -210,6 +228,14 @@ def run_one(dataset: str, seed: int, *, device=None,
     out["C_grid"] = [float(c) for c in grid]
 
     # ---- pooled: one classifier on everyone's training data ------------------------
+    if reference == "riemann":           # one common reference point, the pooled mean
+        fit = np.concatenate([x for (x, _), _, _ in raw])
+        tr = [(f, y) for f, (_, y) in zip(
+            _riemann_tangent(fit, [x for (x, _), _, _ in raw]), tr)]
+        va = [(f, y) for f, (_, y) in zip(
+            _riemann_tangent(fit, [x for _, (x, _), _ in raw]), va)]
+        te = [(f, y) for f, (_, y) in zip(
+            _riemann_tangent(fit, [x for _, _, (x, _) in raw]), te)]
     Xt = np.concatenate([x for x, _ in tr]); Yt = np.concatenate([y for _, y in tr])
     Xv = np.concatenate([x for x, _ in va]); Yv = np.concatenate([y for _, y in va])
     Xs = np.concatenate([x for x, _ in te]); Ys = np.concatenate([y for _, y in te])
@@ -246,6 +272,11 @@ def main() -> None:
                          "lbfgs still converges, so the comparison isolates the "
                          "transformation rather than the optimiser.")
     ap.set_defaults(standardize=True)
+    ap.add_argument("--reference", default="identity", choices=["identity", "riemann"],
+                    help="Tangent space at the identity after trace normalisation (SPDNet "
+                         "without its BiMap), or at the Riemannian mean of the training "
+                         "covariances (classical TS+LR, per subject for the personalised "
+                         "fit, pooled for the pooled fit).")
     ap.add_argument("--summary", default=None,
                     help="Glob of result files to aggregate and print; nothing is "
                          "computed. e.g. 'fl_final/*/tangent/seed*/tangent.json'")
@@ -287,7 +318,8 @@ def main() -> None:
             print(f"SKIP {d} seed={s}"); continue
         r = run_one(d, s, standardize=args.standardize,
                     max_train_per_client=args.max_train_per_client,
-                    subjects_per_client=args.subjects_per_client)
+                    subjects_per_client=args.subjects_per_client,
+                    reference=args.reference)
         rows.append(r)
         print(f"{d:<14} seed={s:<5} personalised {100*r['personalised_acc']:6.2f}%   "
               f"pooled {100*r['pooled_acc']:6.2f}%   ({r['n_features']} features)")

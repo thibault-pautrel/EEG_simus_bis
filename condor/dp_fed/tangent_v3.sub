@@ -1,0 +1,22 @@
+# file: condor/dp_fed/tangent_v3.sub
+#
+# TS+LR per subject on the v3 splits -- one job per (dataset, seed, reference), 60 jobs.
+#
+# SUBMIT:
+#     cd /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed
+#     mkdir -p logs
+#     bash tangent_v3.sh --list > combos_tangent_v3.txt
+#     condor_submit tangent_v3.sub
+universe              = vanilla
+executable            = /bin/bash
+arguments             = "/uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/tangent_v3.sh $(D) $(S) $(R)"
+transfer_executable   = false
+should_transfer_files = NO
+getenv                = False
+request_cpus          = 4
+request_memory        = 32000
+request_disk          = 8000000
+output = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/tanv3_$(Cluster)_$(Process).out
+error  = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/tanv3_$(Cluster)_$(Process).err
+log    = /uds_data/listic/thibaultp/EEG_simus_bis/condor/dp_fed/logs/tanv3_$(Cluster).log
+queue D, S, R from combos_tangent_v3.txt
