@@ -120,6 +120,10 @@ class ExperimentConfig:
     spdnet_epsilon: float = 1e-4               # ReEig threshold
     spdnet_trace_normalize: bool = True
 
+    # Centralised only: one linear head per subject on a trunk trained on the pooled data
+    # (models/multihead.py), the capacity-matched counterpart of FedPer.
+    head_per_subject: bool = False
+
     # ==================== Training ====================
     epochs: int = 300                   # centralized only; the FL runs use fl_rounds
     learning_rate: float = 1e-3

@@ -127,7 +127,19 @@ def prepare_centralized_data(
         random_state=data_split_seed,
         verbose=True
     )
-    
+
+    # Subject of each trial of each split.  create_splits is deterministic, so splitting
+    # the trial indices with the same arguments gives the same masks.
+    subject_of = None
+    if getattr(config, 'head_per_subject', False):
+        idx = create_splits(X=np.arange(len(y)), y=y, meta=meta, split_type=split_type,
+                            val_size=val_size, test_size=test_size,
+                            random_state=data_split_seed, verbose=False)
+        subj = np.asarray(meta['subject'])
+        subject_of = {k: subj[v[0]] for k, v in idx.items()}
+        for k in split_data:
+            assert np.array_equal(y[idx[k][0]], split_data[k][1])
+
     # Extract metadata info
     n_channels = X.shape[1]
     n_timepoints = X.shape[2]
@@ -148,7 +160,8 @@ def prepare_centralized_data(
         'class_names': class_names,
         'sampling_rate': sampling_rate,
         'dataset_name': dataset_name,
-        'subjects': subjects
+        'subjects': subjects,
+        'subject_of': subject_of,
     }
     
     print(f"\n{'='*70}")
@@ -264,6 +277,27 @@ def run_centralized_experiment(
             **config.get_model_params()
         )
     
+    head_per_subject = bool(getattr(config, 'head_per_subject', False))
+    if head_per_subject:
+        from models.multihead import MultiHead, SubjectLoader, SubjectTagged
+        subject_ids = sorted({int(s) for v in info['subject_of'].values() for s in v})
+        position = {s: k for k, s in enumerate(subject_ids)}
+        model.classifier = MultiHead.from_linear(model.classifier, len(subject_ids))
+        if hasattr(model, 'apply_constraints'):          # EEGNet: max-norm per head
+            from models.multihead import eegnet_constraints
+            model.apply_constraints = eegnet_constraints(model)
+
+        def tag(dataset, loader, split):
+            index = np.array([position[int(s)] for s in info['subject_of'][split]])
+            return SubjectLoader(DataLoader(
+                SubjectTagged(dataset, index), batch_size=loader.batch_size,
+                shuffle=split == 'train', num_workers=config.num_workers,
+                pin_memory=torch.cuda.is_available()), model.classifier)
+        train_loader = tag(train_dataset, train_loader, 'train')
+        val_loader = tag(val_dataset, val_loader, 'val')
+        test_loader = tag(test_dataset, test_loader, 'test')
+        print(f"[head per subject] {len(subject_ids)} heads")
+
     print(f"\nModel: {model.__class__.__name__}")
     print(f"Parameters: {sum(p.numel() for p in model.parameters()):,}")
     
@@ -332,6 +366,11 @@ def run_centralized_experiment(
         run_name=config.run_name
     )
     
+    per_subject = None
+    if head_per_subject:
+        from models.multihead import per_subject_accuracy
+        per_subject = per_subject_accuracy(model, test_loader, device, subject_ids)
+
     # Compile final results
     final_results = {
         'config': config.to_dict(),
@@ -377,6 +416,7 @@ def run_centralized_experiment(
             'precision_macro': test_results['precision_macro'],
             'recall_macro': test_results['recall_macro'],
             'loss': test_results['loss'],
+            'per_subject_accuracy': per_subject,
         },
         'per_class_metrics': {
             'f1': test_results['per_class_f1'],
@@ -432,6 +472,10 @@ def _build_arg_parser():
                    help="SPDNet BiMap output dim (<= n_channels). Default: n_channels//2.")
     p.add_argument("--epsilon", type=float, default=1e-4, help="SPDNet ReEig floor.")
     p.add_argument("--use-batch-norm", action="store_true", help="SPDNet SPD BatchNorm.")
+    p.add_argument("--head-per-subject", action="store_true",
+                   help="One linear head per subject on the pooled trunk "
+                        "(models/multihead.py): the capacity-matched centralised "
+                        "counterpart of FedPer.")
     tn = p.add_mutually_exclusive_group()
     tn.add_argument("--trace-normalize", dest="trace_normalize", action="store_true")
     tn.add_argument("--no-trace-normalize", dest="trace_normalize", action="store_false")
@@ -543,6 +587,7 @@ def main():
         eegnet_norm_groups=args.eegnet_norm_groups,
         spdnet_use_batch_norm=args.use_batch_norm, spdnet_epsilon=args.epsilon,
         spdnet_trace_normalize=args.trace_normalize,
+        head_per_subject=args.head_per_subject,
         batch_size=args.batch_size, epochs=args.epochs, learning_rate=args.learning_rate,
         weight_decay=args.weight_decay, early_stopping_patience=args.early_stopping_patience,
         selection_metric=args.selection_metric,
