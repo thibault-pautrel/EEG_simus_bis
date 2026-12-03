@@ -41,12 +41,15 @@ def _ensure_moabb():
     global _MOABB_READY
     if _MOABB_READY:
         return
-    import mne
     import moabb
-    MNE_DATA_DIR.mkdir(parents=True, exist_ok=True)
-    mne.set_config('MNE_DATA', str(MNE_DATA_DIR), set_env=True)
+    # The environment only: mne.set_config would rewrite ~/.mne/mne-python.json, and
+    # parallel condor jobs writing it at once corrupt it.  The condor scripts export
+    # MNE_DATA and the MNE_DATASETS_*_PATH of every dataset.
+    if 'MNE_DATA' not in os.environ:
+        MNE_DATA_DIR.mkdir(parents=True, exist_ok=True)
+        os.environ['MNE_DATA'] = str(MNE_DATA_DIR)
     moabb.set_log_level("warning")
-    print(f"MNE data directory set to: {MNE_DATA_DIR}")
+    print(f"MNE data directory set to: {os.environ['MNE_DATA']}")
     _MOABB_READY = True
 
 
